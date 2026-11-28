@@ -1,6 +1,6 @@
 # Frelio
 
-Frelio 是 Windows x64 上的本地视频增强控制面板。它将 RIFE 插帧、AnimeJaNai 超分和其他视频处理节点编排为流程，使用 NVIDIA CUDA 原生推理。支持通过 VapourSynth 接入 PotPlayer，或通过 IPC 控制 mpv-AnimeJaNai。
+Frelio 是 Windows x64 上的本地视频增强控制面板。它将 RIFE 插帧、AnimeJaNai 超分和其他视频处理节点编排为流程，使用 NVIDIA CUDA 原生推理。一次配置后，直接在 PotPlayer 或 mpv-AnimeJaNai 中打开视频。Frelio 界面用于修改规则、查看状态，可最小化到托盘，也可在播放时退出。
 
 ## PotPlayer 快速开始
 
@@ -13,7 +13,16 @@ Frelio 是 Windows x64 上的本地视频增强控制面板。它将 RIFE 插帧
 
 ## mpv-AnimeJaNai
 
-将兼容的 mpv-AnimeJaNai 3.12.6 播放器放入 `runtime/`，主程序路径为 `runtime/mpv.exe`。可从 Frelio 打开视频，也可运行 `Frelio.exe --screen 1 --fullscreen "D:\视频\示例.mkv"`。 [mpv-AnimeJaNai 3.12.6](https://github.com/the-database/mpv-AnimeJaNai/releases/tag/3.12.6)
+使用支持 AnimeJaNai 滤镜的 mpv-AnimeJaNai 3.12.6 构建。在 Frelio 的「设置 → mpv-AnimeJaNai」点击「复制配置」，将脚本项加入日常使用的 `mpv.conf`。以下是配置示例，脚本项使用 Frelio 安装目录中的实际路径。
+
+```ini
+vo=gpu-next
+gpu-api=vulkan
+hwdec=nvdec
+script="D:/Apps/Frelio/mpv/frelio.lua"
+```
+
+如果已有 AnimeJaNai 滤镜条目，先将其停用。重启 mpv 后按平时的方式打开视频。脚本读取和 PotPlayer 共用的 `data/rules.json`，在 mpv 中挂载 AnimeJaNai。Frelio 主页显示实际输出和推理后端，mpv 日志也会记录所选流程及原生统计。播放器可以放在自己的目录，快捷键沿用播放器配置。 [已验证的 mpv 构建](https://github.com/the-database/mpv-winbuild/releases/tag/2026-11-15-41868e1757-addons-43698509897)
 
 ## 处理流程
 

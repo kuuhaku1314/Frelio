@@ -13,8 +13,7 @@ from engine import ASSETS, DATA, MODELS, RIFE
 
 MODES = {"auto": "自动", "original": "原画", "rife": "只插帧", "upscale": "只超分", "both": "双增强"}
 DEFAULTS = {
-    "rife": "rife425", "upscale": "performance", "volume": 100,
-    "screen": None, "folder": "", "sync": "auto",
+    "rife": "rife425", "upscale": "performance",
 }
 
 RESOLUTIONS = ((854, 480), (1280, 720), (1920, 1080), (2560, 1440), (3840, 2160))

@@ -24,15 +24,13 @@ def render_slots(plans):
     return "\n".join(lines) + "\n"
 
 
-def stage_backends(plan, stats, failed):
+def stage_backends(stages, stats):
     backends = []
-    for stage in plan.stages if plan else ():
+    for stage in stages:
         model = Path(stage.model).stem
         applied = (f"RIFE v{stage.code} Interpolation" in stats if stage.kind == "rife"
                    else f"Applied Model: {model};" in stats)
-        if failed:
-            backend = "failed"
-        elif f"Native kernels: {model} (" in stats:
+        if f"Native kernels: {model} (" in stats:
             backend = "cuda-native"
         elif applied:
             backend = "unavailable"

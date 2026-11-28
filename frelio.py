@@ -5,17 +5,15 @@ import copy
 import ctypes
 import json
 import os
-from pathlib import Path
-from queue import Empty
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-from controller import Controller, OPTIONS, RULES
 from engine import ASSETS, DATA, MODELS, RIFE, ROOT, atomic_text
+from mpv_direct import read_snapshot as read_mpv_snapshot
 from pipeline_editor import PipelinesPage
 from policy import DEFAULTS, MODES, Policy, rife_filename
+from potplayer.config import SETTINGS_FILE, UNIFIED_CONFIG as RULES, config_path, read_settings
 from potplayer.setup import change_system_filter_registration, filter_status
-from potplayer.telemetry import STATE_DIR as POTPLAYER_STATE_DIR
 from potplayer.telemetry import read_snapshot as read_potplayer_snapshot
 from wintray import DesktopInstance, TrayIcon, set_startup, starts_with_windows
 from ui_theme import (
@@ -53,37 +51,19 @@ from ui_theme import (
 class ConfigStore:
     """Single unified, auto-saving configuration store for all playback frontends."""
 
-    def __init__(self, args):
-        self.args = args
+    def __init__(self):
         self.error = ""
         self.on_change = []
         self.on_toast = None
 
-        DATA.mkdir(exist_ok=True)
-        if not RULES.exists():
-            atomic_text(RULES, (ASSETS / "rules.json").read_text(encoding="utf-8"))
         try:
-            self.policy = Policy(RULES)
+            policy = Policy(config_path())
         except (ValueError, TypeError, KeyError, OSError, AttributeError) as err:
-            self.policy = Policy(ASSETS / "rules.json")
+            policy = Policy(ASSETS / "rules.json")
             self.error = f"自定义配置读取失败，已回退内置模板：{err}"
-        self.doc = copy.deepcopy(self.policy.document)
-
-        self.settings = dict(DEFAULTS)
-        try:
-            saved = json.loads(OPTIONS.read_text(encoding="utf-8"))
-            for key, default in DEFAULTS.items():
-                if key in saved and type(saved[key]) is type(default):
-                    self.settings[key] = saved[key]
-            if type(saved.get("screen")) is int and 0 <= saved["screen"] <= 32:
-                self.settings["screen"] = saved["screen"]
-        except (ValueError, TypeError, OSError):
-            pass
-        self.settings["volume"] = min(100, max(0, self.settings["volume"]))
-
+        self.doc = copy.deepcopy(policy.document)
+        self.settings = read_settings()
         self.filter_ready, self.filter_note = filter_status()
-
-        self.controller = Controller(self.policy, self.settings, args)
 
     def _notify(self, message="已自动保存"):
         for callback in self.on_change:
@@ -97,25 +77,25 @@ class ConfigStore:
             temp = RULES.with_name(f".{RULES.name}.validate.tmp")
             try:
                 temp.write_text(raw, encoding="utf-8")
-                validated = Policy(temp)
+                Policy(temp)
             finally:
                 temp.unlink(missing_ok=True)
             atomic_text(RULES, raw)
-            self.policy = validated
             self.error = ""
-            self.controller.send("settings", validated, dict(self.settings))
             self._notify(toast)
             return True
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as err:
             messagebox.showerror("配置校验失败", str(err))
             return False
 
-    def update_setting(self, key, value, *, apply_live=False):
-        self.settings[key] = value
-        if apply_live:
-            self.controller.send("settings", self.policy, dict(self.settings))
+    def update_setting(self, key, value):
+        updated = {**self.settings, key: value}
+        try:
+            atomic_text(SETTINGS_FILE, json.dumps(updated, ensure_ascii=False, indent=2))
+        except OSError as err:
+            messagebox.showerror("设置保存失败", str(err))
         else:
-            self.controller.send("prefs", {key: value})
+            self.settings = updated
         self._notify("")
 
     def set_enabled(self, enabled):
@@ -133,10 +113,8 @@ class ConfigStore:
     def reload_config(self):
         try:
             reloaded = Policy(RULES)
-            self.policy = reloaded
             self.doc = copy.deepcopy(reloaded.document)
             self.error = ""
-            self.controller.send("settings", reloaded, dict(self.settings))
             self._notify("已重新读取磁盘配置")
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as err:
             messagebox.showerror("重新读取失败", str(err))
@@ -181,17 +159,16 @@ class MetricCard(tk.Frame):
 
 
 class Window:
-    def __init__(self, root, args, activation=0):
+    def __init__(self, root, activation):
         self.root = root
-        self.args = args
         self.closing = False
-        self.latest_mpv = {}
+        self.mpv_snapshot = {}
         self.pot_snapshot = {}
         self.current_page = "home"
         self._poll_counter = 0
         self._toast_after = None
 
-        self.store = ConfigStore(args)
+        self.store = ConfigStore()
         self.store.on_toast = self._show_toast
         self.store.on_change.append(self._on_store_changed)
 
@@ -200,17 +177,9 @@ class Window:
         self.tray = TrayIcon(self.raise_window, self.close, activation, icon_path=ASSETS / "assets" / "frelio.ico")
         root.bind("<Unmap>", self._on_unmap, add=True)
 
-        if args.report_session:
-            self.seek = tk.Canvas(self.root, width=200, height=16, bg=CANVAS_BG, highlightthickness=0)
-            self.seek.place(x=-400, y=-400)
-            root.update_idletasks()
-            args.seek_hwnd = self.seek.winfo_id()
-
-        self._refresh_pot_snapshot()
+        self._refresh_snapshots()
         self.switch_page("home")
         self.root.after(60, self.poll)
-        if args.video is not None:
-            self.root.after(0, self.store.controller.send, "open", args.video, args.start)
 
     # ── Magpie 4-Item Left Navigation + Content Canvas ───────────────────────
 
@@ -223,7 +192,6 @@ class Window:
         apply_theme(root)
 
         root.protocol("WM_DELETE_WINDOW", self.close)
-        root.bind("<F10>", lambda _: self.raise_window())
 
         nav_w = int(round(196 * dpi_scale(root)))
         sidebar = tk.Frame(root, bg=NAV_BG, width=nav_w)
@@ -380,14 +348,17 @@ class Window:
         self.master_toggle.set(enabled)
         ready = self.store.filter_ready
         note = self.store.filter_note
-        if not ready:
-            self.home_ready_lbl.configure(text="▲ 滤镜未就绪", fg=WARN)
+        if self.mpv_snapshot.get("running"):
+            self.filter_warn.pack_forget()
+            self.home_ready_lbl.configure(text="● mpv 已连接", fg=SUCCESS)
+        elif not ready:
+            self.home_ready_lbl.configure(text="▲ PotPlayer 滤镜未就绪", fg=WARN)
             self.filter_warn_lbl.configure(text=note)
             if not self.filter_warn.winfo_manager():
                 self.filter_warn.pack(fill="x", pady=(0, 14), before=self.st_head)
         else:
             self.filter_warn.pack_forget()
-            self.home_ready_lbl.configure(text="● 滤镜已就绪", fg=SUCCESS)
+            self.home_ready_lbl.configure(text="● PotPlayer 滤镜已就绪", fg=SUCCESS)
 
         pipes = self.store.doc.get("pipelines", [])
         self._home_mode_keys = ["auto", "original"] + [p["id"] for p in pipes]
@@ -401,19 +372,20 @@ class Window:
         if self.home_mode_combo.current() != selection:
             self.home_mode_combo.current(selection)
 
-        # Live mpv takes precedence over the external filter.
-        if self.latest_mpv.get("loaded"):
-            self._render_home_mpv()
+        if self.mpv_snapshot.get("running") and (
+            not self.pot_snapshot.get("running")
+            or self.mpv_snapshot["updated_at"] > self.pot_snapshot["updated_at"]
+        ):
+            self._render_playback("mpv", self.mpv_snapshot)
         else:
-            self._render_home_filter_data()
+            self._render_playback("PotPlayer", self.pot_snapshot)
 
-    def _render_home_filter_data(self):
-        snap = self.pot_snapshot
+    def _render_playback(self, player, snap):
         if not snap.get("available") or not snap.get("running"):
             self._show_playback_state("")
             return
 
-        self._show_playback_state("PotPlayer")
+        self._show_playback_state(player)
         inp = snap.get("input") or {}
         out = snap.get("output") or {}
         out_w, out_h = out.get("width"), out.get("height")
@@ -451,57 +423,6 @@ class Window:
         chain_str = "  →  ".join(s.get("display_title", s.get("node", "")) for s in stages)
         self.home_chain_lbl.configure(text=chain_str)
 
-    def _render_home_mpv(self):
-        self._show_playback_state("mpv")
-        st = self.latest_mpv
-        p = st.get("playback") or {}
-        src = st.get("source")
-        plan = st.get("plan")
-        out_p = p.get("video-out-params") or {}
-        out_w, out_h = out_p.get("w"), out_p.get("h")
-        if out_w and out_h:
-            scale = format_scale(src.width, src.height, out_w, out_h) if src else ""
-            self.card_res.set(
-                f"{out_w} × {out_h}",
-                f"源 {src.width}×{src.height} → {scale}" if src else "输出尺寸",
-                fg=ACCENT if (src and out_w > src.width) else TEXT,
-            )
-        else:
-            self.card_res.set("—", "等待输出帧", fg=DIM)
-
-        fps = p.get("estimated-vf-fps")
-        if fps:
-            ratio_f = float(plan.ratio) if plan else 1.0
-            sub = f"源 {src.fps:.2f} fps · {format_hz(src.refresh)}" if src else ""
-            self.card_fps.set(f"{fps:.2f} fps", sub, fg=ACCENT if ratio_f > 1.02 else TEXT)
-        else:
-            self.card_fps.set("—", "等待采样", fg=DIM)
-
-        if plan:
-            self.card_rule.set(self.store.pipeline_name(plan.profile), plan.reason, fg=TEXT)
-        else:
-            self.card_rule.set("—", "", fg=DIM)
-
-        backends = set(st.get("backends") or ())
-        if st.get("failed"):
-            self.card_backend.set("增强失败", "可在诊断页查看详情", fg=DANGER)
-        elif not (plan and plan.stages):
-            self.card_backend.set("原画直通", fg=MUTED)
-        elif backends == {"cuda-native"}:
-            self.card_backend.set("CUDA 原生", fg=SUCCESS)
-        elif "inactive" in backends:
-            self.card_backend.set("原生 CUDA 不可用", fg=WARN)
-        else:
-            self.card_backend.set("正在确认处理方式", fg=WARN)
-
-        chain_str = " > ".join(s.label for s in plan.stages) if (plan and plan.stages) else "未生效（原画直通）"
-        drops = p.get("frame-drop-count")
-        av = p.get("avsync")
-        av_txt = f"{av * 1000:+.1f} ms" if av is not None else "—"
-        self.home_chain_lbl.configure(
-            text=f"处理链：{chain_str}   ·   掉帧 {drops if drops is not None else '—'}   ·   音画差 {av_txt}"
-        )
-
     # ── Page 3: 诊断 ─────────────────────────────────────────────────────────
 
     def _build_diag_page(self, parent):
@@ -536,15 +457,13 @@ class Window:
             "=== Frelio 滤镜状态快照 (data/potplayer/status.json) ===",
             json.dumps(snap.get("raw_status") or {}, indent=2, ensure_ascii=False),
         ]
-        if self.latest_mpv.get("loaded") or self.latest_mpv.get("stats") or self.latest_mpv.get("warning"):
-            st = self.latest_mpv
-            props = {k: v for k, v in (st.get("playback") or {}).items() if k != "video-out-params"}
+        if snap := read_mpv_snapshot():
             blocks += [
                 "",
-                "=== 活跃原生会话统计 ===",
-                st.get("warning") or "",
-                (st.get("stats") or "").strip(),
-                json.dumps(props, indent=2, ensure_ascii=False),
+                "=== mpv 原生 CUDA 日志 ===",
+                snap["error"],
+                snap["native_stats"].strip() or "暂无原生内核日志。",
+                json.dumps(snap["raw_status"], indent=2, ensure_ascii=False),
             ]
         self.diag_text.insert("1.0", "\n".join(blocks))
         self.diag_text.configure(state="disabled")
@@ -611,7 +530,7 @@ class Window:
             def save(_):
                 idx = box.current()
                 if idx >= 0:
-                    self.store.update_setting(setting_key, self._setting_choices[setting_key][idx], apply_live=True)
+                    self.store.update_setting(setting_key, self._setting_choices[setting_key][idx])
 
             box.bind("<<ComboboxSelected>>", save)
             return box
@@ -623,10 +542,6 @@ class Window:
         self._settings_row(
             c1, "自动超分的 HD 模型", "",
             lambda p: make_combo(p, "upscale"),
-        )
-        self._settings_row(
-            c1, "显示同步", "",
-            lambda p: make_combo(p, "sync"),
         )
         def make_startup_toggle(parent):
             self._startup_toggle = FluentToggle(
@@ -657,6 +572,11 @@ class Window:
             filter_buttons, first=True,
         )
         self._settings_row(
+            c2, "mpv-AnimeJaNai", "将脚本配置加入 mpv.conf",
+            lambda p: FluentButton(p, "复制配置", self._copy_mpv_config,
+                                   variant="standard", font_size=9, padx=12, pady=5),
+        )
+        self._settings_row(
             c2, "统一流程配置", str(RULES),
             lambda p: FluentButton(p, "打开文件", lambda: os.startfile(RULES),
                                    variant="standard", font_size=9, padx=12, pady=5),
@@ -666,6 +586,12 @@ class Window:
             lambda p: FluentButton(p, "打开目录", lambda: os.startfile(MODELS.parent),
                                    variant="standard", font_size=9, padx=12, pady=5),
         )
+
+    def _copy_mpv_config(self):
+        script = (ROOT / "mpv" / "frelio.lua").as_posix()
+        self.root.clipboard_clear()
+        self.root.clipboard_append(f'script="{script}"')
+        self._show_toast("已复制脚本配置")
 
     def _change_filter_registration(self, *, unregister=False):
         action = "注销" if unregister else "注册"
@@ -679,11 +605,6 @@ class Window:
         choices = {
             "rife": self._installed_models("rife"),
             "upscale": self._installed_models("upscale", exclude={"sd"}),
-            "sync": {
-                "auto": "自动（高刷重采样 / 音频时钟）",
-                "audio": "音频时钟",
-                "display-resample": "显示时钟 + 重采样",
-            },
         }
         for key, box in self._setting_boxes.items():
             entries = choices[key]
@@ -772,8 +693,9 @@ class Window:
         elif self.root.state() == "withdrawn":
             self.root.deiconify()
 
-    def _refresh_pot_snapshot(self):
+    def _refresh_snapshots(self):
         self.pot_snapshot = read_potplayer_snapshot()
+        self.mpv_snapshot = read_mpv_snapshot()
         self.store.filter_ready = self.pot_snapshot.get("filter_ready", self.store.filter_ready)
         self.store.filter_note = self.pot_snapshot.get("filter_note", self.store.filter_note)
 
@@ -783,26 +705,11 @@ class Window:
         self.tray.dispatch()
         if self.closing:
             return
-        latest = None
-        while True:
-            try:
-                update = self.store.controller.updates.get_nowait()
-            except Empty:
-                break
-            if update.get("action") == "controls":
-                self.raise_window()
-            elif "action" not in update:
-                latest = update
-        if latest is not None:
-            self.latest_mpv = latest
-            if self.current_page == "home":
-                self._render_home()
-
         self._poll_counter += 1
-        if self._poll_counter >= 12:
+        if self._poll_counter >= 12 and self.root.state() != "withdrawn":
             self._poll_counter = 0
-            self._refresh_pot_snapshot()
-            if self.current_page == "home" and not self.latest_mpv.get("loaded"):
+            self._refresh_snapshots()
+            if self.current_page == "home":
                 self._render_home()
 
         self.root.after(60, self.poll)
@@ -812,31 +719,23 @@ class Window:
             return
         self.closing = True
         self.tray.close()
-        self.store.controller.stop.set()
-        self.root.withdraw()
-
-        def finish():
-            if self.store.controller.closed.is_set():
-                self.root.destroy()
-            else:
-                self.root.after(40, finish)
-
-        finish()
+        self.root.destroy()
 
 
 def main():
     parser = argparse.ArgumentParser(prog="Frelio")
-    parser.add_argument("video", type=Path, nargs="?")
-    parser.add_argument("--screen", type=int, choices=range(33), metavar="0–32")
-    parser.add_argument("--fullscreen", action="store_true")
-    parser.add_argument("--start", type=float)
-    parser.add_argument("--mode", choices=MODES, default="auto")
     parser.add_argument("--tray", action="store_true")
-    parser.add_argument("--report-session", type=lambda path: Path(path).resolve(), help=argparse.SUPPRESS)
+    parser.add_argument("--mpv-plan", nargs=5, metavar=("SESSION", "WIDTH", "HEIGHT", "FPS", "HZ"),
+                        help=argparse.SUPPRESS)
     args = parser.parse_args()
-    instance = DesktopInstance(ROOT) if args.video is None else None
+    if args.mpv_plan:
+        from mpv_direct import write_plan
+
+        write_plan(*args.mpv_plan)
+        return
+    instance = DesktopInstance(ROOT)
     try:
-        if instance and instance.exists:
+        if instance.exists:
             if not args.tray:
                 instance.activate()
             return
@@ -844,13 +743,12 @@ def main():
         root = tk.Tk()
         if args.tray:
             root.withdraw()
-        window = Window(root, args, instance.activate_message if instance else 0)
+        window = Window(root, instance.activate_message)
         if args.tray:
             root.after_idle(window.hide_to_tray, 16)
         root.mainloop()
     finally:
-        if instance:
-            instance.close()
+        instance.close()
 
 
 if __name__ == "__main__":

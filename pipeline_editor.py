@@ -9,8 +9,8 @@ import re
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from controller import RULES
 from engine import MODELS
+from potplayer.config import UNIFIED_CONFIG as RULES
 from policy import DEFAULTS, RESOLUTIONS, RIFE_PLAYERS, SD_SIZE, enabled_rules, format_rule_conditions
 from ui_theme import (
     ACCENT,

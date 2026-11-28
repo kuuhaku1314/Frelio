@@ -22,7 +22,6 @@ python -m pip install -r requirements-build.txt
 
 | 路径 | 内容 |
 | --- | --- |
-| `runtime/mpv.exe` | mpv 分支所需的 mpv-AnimeJaNai 3.12.6 播放器。其配套播放器 DLL 放在同级。 |
 | `runtime/animejanai/inference/` | AnimeJaNai 的 `aji.dll`、原生后端 DLL 及其匹配的 CUDA / TensorRT 依赖。 |
 | `runtime/animejanai/onnx/` | 根目录 `rules.json` 所列的 AnimeJaNai 超分 ONNX。 |
 | `runtime/animejanai/rife/` | `rife_v4.25.onnx` 和 `rife_v4.22_lite.onnx`。 |

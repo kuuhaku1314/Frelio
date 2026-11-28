@@ -25,7 +25,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $project 'build/package/Frelio/app-libs') -Destination $payload -Recurse
     $files = @(
         'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'LICENSES/avisynth_filter.txt',
-        'animejanai.py', 'engine.py', 'policy.py', 'rules.json', 'input.conf',
+        'animejanai.py', 'engine.py', 'policy.py', 'rules.json', 'mpv/frelio.lua',
         'docs/PIPELINE.md', 'docs/BUILD.md',
         'potplayer/config.py', 'potplayer/display.py', 'potplayer/frelio.vpy', 'potplayer/pipeline.py',
         'potplayer/runtime.json', 'potplayer/identity.glsl',

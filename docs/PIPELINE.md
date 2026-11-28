@@ -1,13 +1,13 @@
 # 流程接口 v1
 
-Frelio 将源信息和屏幕信息解析成播放计划。`policy.py` 负责选择规则和模型，`animejanai.py` 负责把计划编译成 mpv-AnimeJaNai 槽位并解释原生统计。界面通过 Windows JSON IPC 控制播放器，播放器持有解码、计算和呈现资源。
+Frelio 将源信息和屏幕信息解析成播放计划。`policy.py` 负责选择规则和模型，`animejanai.py` 将计划编译成 AnimeJaNai 槽位并解释原生统计。PotPlayer 的滤镜和 mpv 中的 `mpv/frelio.lua` 分别读取规则。解码、计算和呈现均在播放器链路中完成。
 
 | 接口 | 输入 | 输出 |
 | --- | --- | --- |
 | 规则解析 | `Source(width, height, fps, refresh, display)`、播放模式、用户设置 | `Plan(profile, reason, stages, ratio)` |
 | 原生槽位编译 | 计划、推理偏好、槽位 ID | 独立会话的 `animejanai.conf` |
-| 原生控制 | 槽位 ID、播放器状态 | `vf-command aji slot N`，槽位 0 直通 |
-| 运行状态 | 当前槽位的原生统计、失败事件 | 按节点返回 `cuda-native`、`unavailable`、`pending`、`inactive` 或 `failed` |
+| mpv 滤镜控制 | 当前视频规格、播放计划 | 挂载或移除 `@frelio_aji` |
+| 运行状态 | 当前槽位的原生统计 | 按节点返回 `cuda-native`、`unavailable`、`pending` 或 `inactive` |
 
 `ratio` 是输出帧率除以源帧率的有理数。`Stage` 保存节点类型、模型标识和显示名。RIFE 节点另带上游模型版本码和切镜阈值。计划里的节点是期望配置，实际启用由统计和失败事件确认。
 
@@ -22,6 +22,8 @@ mpv 与 PotPlayer 共用 `data/rules.json` 中的流程和模型。配置使用 
 - `upscale` 支持选择具体模型或自动选择（`source`）。输入宽 ≤ 1280 且高 ≤ 720 使用 SD Compact，其余使用设置中的 HD 模型。另有 `resize`、`crop`、`shader` 和 `vs` 节点。
 - 自动匹配时从上到下选择第一个符合条件的已启用流程。规则集关闭或没有启用的子规则时，该流程匹配所有视频。有启用的子规则时，命中任意一条即可。若全部未命中，则原画直通。
 - mpv 将 `rife` 和 `upscale` 编译为原生 AnimeJaNai 槽位。PotPlayer 可以单独调用 `libaji` 做插帧或超分，紧邻的 `rife → upscale` 在一个节点中执行，两步之间的帧保留在显存。两个播放器用同一方式计算自适应插帧倍率。
+
+mpv 脚本在打开视频或配置变更时请求一次播放计划，之后由 mpv 内部运行滤镜。PotPlayer 在打开视频或重载滤镜时读取配置。
 
 上游槽位支持按顺序运行多个超分模型，以及在整个超分链之前或之后执行一个 RIFE 节点。因此 v1 允许最多四个超分节点和一个首尾 RIFE 节点。各模式通过同一接口生成计划。任意 ONNX 的输入输出、形状和算子需要与所选模型节点及上游后端匹配。
 

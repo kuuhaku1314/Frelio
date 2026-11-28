@@ -13,4 +13,4 @@ Frelio 自有源码采用 MIT 许可证。项目使用下列独立的第三方�
 | vs-placebo | 可选的 VapourSynth GLSL 节点插件。 [项目与许可证](https://github.com/Lypheo/vs-placebo) |
 | Python / PyInstaller | 桌面程序运行时及打包工具。 [Python 许可](https://docs.python.org/3.13/license.html) · [PyInstaller 许可](https://pyinstaller.org/en/stable/license.html) |
 
-源码仓库通过 `.gitignore` 排除本地播放器、运行库和模型。本地完整测试包从工作区复制这些资产。公开分发二进制包时，按包内各资产的条款核对再分发权限，并附上相应的许可证及声明。AnimeJaNai inference 发行页未明确列出相关二进制和模型的再分发条款，这部分仍需向上游核对。
+本地播放器、运行库和模型保存在工作区的运行时目录。本地测试包从该目录复制所需资产，并附带运行库随附的许可文件。
