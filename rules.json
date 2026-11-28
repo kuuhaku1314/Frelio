@@ -1,0 +1,102 @@
+{
+  "schema_version": 3,
+  "enabled": true,
+  "active_pipeline": "auto",
+  "models": {
+    "rife": {
+      "rife425": {"label": "RIFE 4.25", "code": 425},
+      "rife422lite": {"label": "RIFE 4.22 Lite", "code": 4221}
+    },
+    "upscale": {
+      "sd": {"label": "AnimeJaNai SD Compact 2×", "file": "2x_AnimeJaNai_SD_V1beta34_Compact_1x3xHxW_dyn-HW_strong_fp16_op21_dynamo.onnx"},
+      "performance": {"label": "AnimeJaNai HD Performance 2×", "file": "2x_AnimeJaNai_HD_V3.1_Performance_SPANF3_b5f48_unshuffle_fp16.onnx"},
+      "balanced": {"label": "AnimeJaNai HD Balanced 2×", "file": "2x_AnimeJaNai_HD_V3.1_Balanced_SPANF3_b8f64_unshuffle_fp16.onnx"},
+      "sharp": {"label": "AnimeJaNai HD Performance Sharp 2×", "file": "2x_AnimeJaNai_HD_V3.1Sharp1_Performance_SPANF3_b5f48_unshuffle_fp16.onnx"},
+      "balanced_sharp": {"label": "AnimeJaNai HD Balanced Sharp 2×", "file": "2x_AnimeJaNai_HD_V3.1Sharp1_Balanced_SPANF3_b8f64_unshuffle_fp16.onnx"}
+    }
+  },
+  "pipelines": [
+    {
+      "id": "both_4x",
+      "name": "4× 双增强",
+      "enabled": false,
+      "rules_enabled": true,
+      "rules": [
+        {
+          "enabled": true,
+          "if": {"width_max": 1920, "height_max": 1080, "fps_min": 15, "fps_max": 30.001}
+        }
+      ],
+      "nodes": [
+        {"node": "rife", "model": "rife425", "factor": 4, "scene": 0.15, "enabled": true},
+        {"node": "upscale", "model": "source", "enabled": true}
+      ]
+    },
+    {
+      "id": "rife",
+      "name": "只插帧",
+      "enabled": true,
+      "rules_enabled": true,
+      "rules": [
+        {
+          "enabled": true,
+          "if": {"width_max": 1920, "height_max": 1080, "fps_min": 31, "fps_max": 57.999}
+        }
+      ],
+      "nodes": [
+        {"node": "rife", "model": "rife425", "max_fps": 150, "scene": 0.15, "enabled": true}
+      ]
+    },
+    {
+      "id": "upscale",
+      "name": "只超分",
+      "enabled": false,
+      "rules_enabled": true,
+      "rules": [
+        {
+          "enabled": false,
+          "if": {"width_max": 1920, "height_max": 1080}
+        }
+      ],
+      "nodes": [
+        {"node": "upscale", "model": "source", "enabled": true}
+      ]
+    },
+    {
+      "id": "both",
+      "name": "双增强",
+      "enabled": true,
+      "rules_enabled": true,
+      "rules": [
+        {
+          "enabled": true,
+          "if": {"width_max": 1920, "height_max": 1080, "fps_max": 57.999}
+        }
+      ],
+      "nodes": [
+        {"node": "rife", "model": "rife425", "max_fps": 75, "scene": 0.15, "enabled": true},
+        {"node": "upscale", "model": "source", "enabled": true}
+      ]
+    },
+    {
+      "id": "hd_60",
+      "name": "4K 转 1080p 补帧",
+      "enabled": false,
+      "rules_enabled": true,
+      "rules": [
+        {
+          "enabled": true,
+          "if": {"width_min": 1921, "fps_max": 31}
+        },
+        {
+          "enabled": true,
+          "if": {"height_min": 1081, "fps_max": 31}
+        }
+      ],
+      "nodes": [
+        {"node": "resize", "width": 1920, "height": 1080, "method": "spline36", "enabled": true},
+        {"node": "rife", "model": "rife425", "max_fps": 60, "scene": 0.15, "enabled": true}
+      ]
+    }
+  ]
+}

@@ -1,0 +1,138 @@
+diff --git a/filter_common/src/environment.cpp b/filter_common/src/environment.cpp
+index 673a266..596d55d 100644
+--- a/filter_common/src/environment.cpp
++++ b/filter_common/src/environment.cpp
+@@ -8,6 +8,10 @@
+ 
+ namespace SynthFilter {
+ 
++namespace {
++const char moduleAnchor = 0;
++}
++
+ Environment::Environment()
+     : _ini(true) {
+     _wsetlocale(LC_ALL, L".UTF8");
+@@ -22,6 +26,17 @@ Environment::Environment()
+         _useIni = _ini.LoadFile(_iniPath.c_str()) == SI_OK;
+     }
+ 
++    if (!_useIni) {
++        HMODULE module = nullptr;
++        const DWORD flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
++        if (GetModuleHandleExW(flags, reinterpret_cast<LPCWSTR>(&moduleAnchor), &module) &&
++            GetModuleFileNameW(module, processPathStr.data(), static_cast<DWORD>(processPathStr.size())) != 0) {
++            std::filesystem::path modulePath = processPathStr.data();
++            _iniPath = modulePath.replace_filename(FILTER_FILENAME_BASE).replace_extension(L"ini");
++            _useIni = _ini.LoadFile(_iniPath.c_str()) == SI_OK;
++        }
++    }
++
+     if (_useIni) {
+         LoadSettingsFromIni();
+     } else if (_registry.Initialize()) {
+@@ -101,6 +116,7 @@ auto Environment::SetInputFormatEnabled(std::wstring_view formatName, bool enabl
+ 
+ auto Environment::LoadSettingsFromIni() -> void {
+     _scriptPath = _ini.GetValue(L"", SETTING_NAME_SCRIPT_FILE, L"");
++    _vsScriptPath = _ini.GetValue(L"", L"VSScriptPath", L"");
+ 
+     std::ranges::for_each(Format::PIXEL_FORMATS, [this](const Format::PixelFormat &format) {
+         const std::wstring settingName = std::format(L"{}{}", SETTING_NAME_INPUT_FORMAT_PREFIX, format.name);
+diff --git a/filter_common/src/environment.h b/filter_common/src/environment.h
+index 48535b3..537a801 100644
+--- a/filter_common/src/environment.h
++++ b/filter_common/src/environment.h
+@@ -33,6 +33,7 @@ public:
+     }
+ 
+     constexpr auto GetScriptPath() const -> const std::filesystem::path & { return _scriptPath; }
++    constexpr auto GetVSScriptPath() const -> const std::filesystem::path & { return _vsScriptPath; }
+     auto SetScriptPath(const std::filesystem::path &scriptPath) -> void;
+     auto IsInputFormatEnabled(std::wstring_view formatName) const -> bool;
+     auto SetInputFormatEnabled(std::wstring_view formatName, bool enabled) -> void;
+@@ -60,6 +61,7 @@ private:
+     Registry _registry;
+ 
+     std::filesystem::path _scriptPath;
++    std::filesystem::path _vsScriptPath;
+     std::unordered_set<std::wstring_view> _enabledInputFormats;
+     bool _isRemoteControlEnabled = false;
+     int _initialSrcBuffer;
+diff --git a/filter_common/src/filter.h b/filter_common/src/filter.h
+index 6e2cee8..aae1320 100644
+--- a/filter_common/src/filter.h
++++ b/filter_common/src/filter.h
+@@ -15,7 +15,7 @@ class
+ #ifdef AVSF_AVISYNTH
+     __declspec(uuid("e5e2c1a6-c90f-4247-8bf5-604fb180a932"))
+ #else
+-    __declspec(uuid("3ab7506b-fc4a-4144-8ee3-a97fab4f9cb3"))
++    __declspec(uuid("b5955464-4567-4a2d-855d-e2a439354da0"))
+ #endif
+         CSynthFilter
+     : public CVideoTransformFilter
+diff --git a/filter_common/src/prop_settings.h b/filter_common/src/prop_settings.h
+index ebed37c..7a811ab 100644
+--- a/filter_common/src/prop_settings.h
++++ b/filter_common/src/prop_settings.h
+@@ -11,7 +11,7 @@ class
+ #ifdef AVSF_AVISYNTH
+     __declspec(uuid("90c56868-7d47-4aa2-a42d-06406a6db35f"))
+ #else
+-    __declspec(uuid("22366882-6669-4403-a5d7-bfeb53ea88e5"))
++    __declspec(uuid("fc2083e8-eaf1-4b5b-b75a-4606f2ab9812"))
+ #endif
+         CSynthFilterPropSettings : public CBasePropertyPage {
+ 
+diff --git a/filter_common/src/prop_status.h b/filter_common/src/prop_status.h
+index e78e4c3..f29d41a 100644
+--- a/filter_common/src/prop_status.h
++++ b/filter_common/src/prop_status.h
+@@ -11,7 +11,7 @@ class
+ #ifdef AVSF_AVISYNTH
+     __declspec(uuid("e58206ef-c9f2-4f8c-bf0b-975c28552700"))
+ #else
+-    __declspec(uuid("4661947b-f51b-4b22-a023-482426611b1d"))
++    __declspec(uuid("9ed248af-662e-4ed2-a478-12444d239098"))
+ #endif
+         CSynthFilterPropStatus : public CBasePropertyPage {
+ 
+diff --git a/filter_common/src/version.h b/filter_common/src/version.h
+index 1d2436d..41e636a 100644
+--- a/filter_common/src/version.h
++++ b/filter_common/src/version.h
+@@ -26,8 +26,8 @@ namespace SynthFilter {
+     #define FILTER_NAME_BASE      "AviSynth Filter"
+     #define FILTER_FILENAME_BASE  "avisynth_filter"
+ #else
+-    #define FILTER_NAME_BASE      "VapourSynth Filter"
+-    #define FILTER_FILENAME_BASE  "vapoursynth_filter"
++    #define FILTER_NAME_BASE      "Frelio VapourSynth Filter"
++    #define FILTER_FILENAME_BASE  "frelio_vapoursynth_filter"
+ #endif
+ 
+ #define FILTER_NAME_WIDE          WIDEN(FILTER_NAME_BASE)
+diff --git a/vapoursynth_filter/src/frameserver.cpp b/vapoursynth_filter/src/frameserver.cpp
+index 5d1313f..5c490a7 100644
+--- a/vapoursynth_filter/src/frameserver.cpp
++++ b/vapoursynth_filter/src/frameserver.cpp
+@@ -49,10 +49,14 @@ auto AutoReleaseVSFrame::Destroy() -> void {
+ FrameServerCommon::FrameServerCommon() {
+     Environment::GetInstance().Log(L"FrameServerCommon()");
+ 
+-    wchar_t *vsscript_path;
+-    _wdupenv_s(&vsscript_path, nullptr, L"VSSCRIPT_PATH");
+-    const HMODULE vsscript_lib = LoadLibraryExW(vsscript_path != nullptr ? vsscript_path : L"VSScript.dll", nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+-    free(vsscript_path);
++    const auto &configuredPath = Environment::GetInstance().GetVSScriptPath();
++    wchar_t *envPath = nullptr;
++    if (configuredPath.empty()) {
++        _wdupenv_s(&envPath, nullptr, L"VSSCRIPT_PATH");
++    }
++    const wchar_t *libraryPath = configuredPath.empty() ? (envPath != nullptr ? envPath : L"VSScript.dll") : configuredPath.c_str();
++    const HMODULE vsscript_lib = LoadLibraryExW(libraryPath, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
++    free(envPath);
+ 
+     typedef VS_CC const VSSCRIPTAPI *(*getVSScriptAPI_fn)(int);
+     typedef VS_CC const char *(*getVSScriptAPILastError_fn)(void);

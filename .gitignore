@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+/.idea/
+/.vscode/
+/.venv/
+/build/
+/dist/
+/runtime/
+/data/
+/Frelio.exe
+/Frelio.spec
+/app-libs/
+*.dll
+*.ax
+*.onnx
+*.engine
+*.pdb
