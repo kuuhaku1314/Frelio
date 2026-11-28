@@ -17,6 +17,7 @@ PLAYER_DIR = DATA / "potplayer" / "player"
 PLAYER_EXE = PLAYER_DIR / "PotPlayerMini64.exe"
 LIBAJI_DLL = DATA / "potplayer" / "frelio_libaji.dll"
 FILTER = DATA / "potplayer" / "external-filter" / "frelio_vapoursynth_filter_64.ax"
+BUNDLED_VSSCRIPT = ROOT / "runtime" / "vapoursynth" / "Lib" / "site-packages" / "vapoursynth" / "vsscript.dll"
 FILTER_NAME = "Frelio VapourSynth Filter"
 FILTER_CONFIG = FILTER.with_name("frelio_vapoursynth_filter.ini")
 FILTER_SCRIPT = ROOT / "potplayer" / "frelio.vpy"
@@ -27,6 +28,9 @@ VIDEO_SUBTYPES = ("NV12", "YV12", "I420", "IYUV", "P010", "P016", "P210", "P216"
 
 
 def _find_vsscript():
+    if BUNDLED_VSSCRIPT.is_file():
+        return BUNDLED_VSSCRIPT
+
     spec = find_spec("vapoursynth")
     if spec and spec.origin:
         installed = Path(spec.origin).with_name("vsscript.dll")
@@ -42,7 +46,7 @@ def _find_vsscript():
         installed = Path(base) / "Lib" / "site-packages" / "vapoursynth" / "vsscript.dll"
         if installed.is_file():
             return installed
-    raise FileNotFoundError(f"找不到 Python {version} 对应的 VapourSynth 运行时")
+    raise FileNotFoundError(f"找不到内置或系统 Python {version} 对应的 VapourSynth 运行时")
 
 
 def prepare_filter():

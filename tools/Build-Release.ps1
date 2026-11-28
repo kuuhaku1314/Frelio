@@ -45,6 +45,17 @@ try {
         }
     }
 
+    # Bundle portable Python 3.13 + VapourSynth R77 runtime when prepared (zero-install PotPlayer support)
+    $vsRoot = Join-Path $project 'runtime/vapoursynth'
+    if (Test-Path -LiteralPath (Join-Path $vsRoot 'Lib/site-packages/vapoursynth/vsscript.dll')) {
+        Get-ChildItem -LiteralPath $vsRoot -Recurse -File | ForEach-Object {
+            if ($_.FullName -notmatch '\\__pycache__\\' -and $_.Extension -ne '.pdb') {
+                $rel = $_.FullName.Substring($project.Length + 1).Replace('\', '/')
+                Copy-ReleaseFile $rel
+            }
+        }
+    }
+
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [IO.Compression.ZipFile]::CreateFromDirectory($payload, $pending, [IO.Compression.CompressionLevel]::Optimal, $true)
     Move-Item -LiteralPath $pending -Destination $archive -Force

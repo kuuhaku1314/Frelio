@@ -27,6 +27,30 @@ mpv 脚本在打开视频或配置变更时请求一次播放计划，之后由 
 
 上游槽位支持按顺序运行多个超分模型，以及在整个超分链之前或之后执行一个 RIFE 节点。因此 v1 允许最多四个超分节点和一个首尾 RIFE 节点。各模式通过同一接口生成计划。任意 ONNX 的输入输出、形状和算子需要与所选模型节点及上游后端匹配。
 
+## 添加自定义模型
+
+不需要改代码，按下面两步即可在界面与规则中使用自己的模型：
+
+1. **放入模型文件**（可在 Frelio 的「设置 → 本地 ONNX / RIFE 模型目录」直接打开）：
+   - 超分模型（`.onnx`）放入 `runtime/animejanai/onnx/`
+   - RIFE 模型（`.onnx`）放入 `runtime/animejanai/rife/`（文件名须与上游版本码对应，例如 `425` → `rife_v4.25.onnx`、`4221` → `rife_v4.22_lite.onnx`、`4262` → `rife_v4.26_heavy.onnx`）
+2. **在 `data/rules.json` 的 `models` 中登记**（可在 Frelio「设置 → 统一流程配置」点「打开文件」编辑，保存后重新打开 Frelio 或在「处理流程」重新读取配置即可在下拉框中选择）：
+
+```json
+"models": {
+  "rife": {
+    "rife425": {"label": "RIFE 4.25", "code": 425},
+    "rife426heavy": {"label": "RIFE 4.26 Heavy", "code": 4262}
+  },
+  "upscale": {
+    "performance": {"label": "AnimeJaNai HD Performance 2×", "file": "2x_AnimeJaNai_HD_V3.1_Performance_SPANF3_b5f48_unshuffle_fp16.onnx"},
+    "my_model": {"label": "自定义 2× 超分", "file": "2x_MyCustomModel_fp16.onnx"}
+  }
+}
+```
+
+> **兼容性说明**：Frelio 使用 `aji.dll`（`animejanai-inference`）的 CUDA 原生推理内核，新加入的超分 ONNX 需在输入输出格式、形状与算子上匹配上游内核（如 AnimeJaNai 系列及兼容的 FP16 SPAN / Compact 架构）；不兼容的模型会在首帧校验时在主页标记为不可用，详细原因记录在 `data/potplayer/logs/` 或 mpv 日志中。
+
 ## PotPlayer 的 libaji 节点
 
 `potplayer/runtime.json` 记录可选 GLSL 节点所用的 Placebo 插件路径。播放条件使用共享的 `data/rules.json`，由 `potplayer/frelio.vpy` 读取。可在主页手动选择 4× 双增强。

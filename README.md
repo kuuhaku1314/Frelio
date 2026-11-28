@@ -4,7 +4,7 @@ Frelio 是 Windows x64 上的本地视频增强控制面板。它将 RIFE 插帧
 
 ## PotPlayer 快速开始
 
-1. 解压发行包到固定目录并运行 `Frelio.exe`。电脑需要 64 位 PotPlayer、64 位 Python 3.13 和 VapourSynth R77。
+1. 解压发行包到固定目录并运行 `Frelio.exe`。发行包已内置便携版 Python 3.13 与 VapourSynth R77 运行时，无需单独安装 Python 或 VapourSynth，电脑只需自备 64 位 PotPlayer。
 2. 在 Frelio 打开「设置 → Frelio 滤镜」，点击「注册」，同意 Windows 的管理员提示。Windows 会记录解压目录中的 `.ax` 路径，移动目录后请重新注册。
 3. 在 PotPlayer 打开「F5 → 滤镜 → 全局滤镜优先权 → 添加系统滤镜」。添加 **Frelio VapourSynth Filter**，设为「强制使用」。如果列表已有其他 VapourSynth 滤镜，将其设为「不使用」。保存并重启 PotPlayer。
 4. 正常打开视频。Frelio 主页会显示选中的流程、滤镜输出和实际推理后端。
@@ -31,7 +31,7 @@ script="D:/Apps/Frelio/mpv/frelio.lua"
 - RIFE 支持固定倍率、固定帧率与按屏幕刷新率分频。超分节点可以按源尺寸选模型，也可以手动指定。PotPlayer 的相邻「RIFE → 超分」在同一个原生节点内完成，中间帧保留在显存。
 - 最小化可收起到系统托盘。可在设置中开启登录 Windows 时启动。
 
-模型、配置字段和播放器接入方式见 [流程接口](docs/PIPELINE.md)。
+模型、配置字段、添加自定义模型与播放器接入方式见 [流程接口](docs/PIPELINE.md#添加自定义模型)。
 
 ## 构建与许可
 

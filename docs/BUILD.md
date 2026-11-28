@@ -22,6 +22,7 @@ python -m pip install -r requirements-build.txt
 
 | 路径 | 内容 |
 | --- | --- |
+| `runtime/vapoursynth/` | 便携版 64 位 Python 3.13 Embeddable + VapourSynth R77（运行 `./tools/Prepare-VapourSynthRuntime.ps1` 自动准备，使 PotPlayer 发行包零外部 Python 依赖）。 |
 | `runtime/animejanai/inference/` | AnimeJaNai 的 `aji.dll`、原生后端 DLL 及其匹配的 CUDA / TensorRT 依赖。 |
 | `runtime/animejanai/onnx/` | 根目录 `rules.json` 所列的 AnimeJaNai 超分 ONNX。 |
 | `runtime/animejanai/rife/` | `rife_v4.25.onnx` 和 `rife_v4.22_lite.onnx`。 |
