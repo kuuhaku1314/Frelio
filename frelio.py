@@ -40,7 +40,6 @@ from ui_theme import (
     ScrollFrame,
     apply_dark_titlebar,
     apply_theme,
-    build_logo,
     dpi_scale,
     format_hz,
     format_scale,
@@ -219,14 +218,9 @@ class Window:
         sidebar.pack(side="left", fill="y")
         sidebar.pack_propagate(False)
 
-        brand = tk.Frame(sidebar, bg=NAV_BG, padx=16, pady=16)
-        brand.pack(fill="x")
-        build_logo(brand, bg=NAV_BG, size=20).pack(side="left", padx=(2, 10))
-        tk.Label(brand, text="Frelio", bg=NAV_BG, fg=TEXT, font=ui_font(11)).pack(side="left")
-
         self.nav_items = {}
         self.nav_items["home"] = NavItem(sidebar, "⌂", "主页", lambda: self.switch_page("home"))
-        self.nav_items["home"].pack(fill="x")
+        self.nav_items["home"].pack(fill="x", pady=(8, 0))
 
         self.nav_items["pipelines"] = NavItem(sidebar, "✦", "处理流程", lambda: self.switch_page("pipelines"))
         self.nav_items["pipelines"].pack(fill="x")

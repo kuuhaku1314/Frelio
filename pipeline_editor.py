@@ -12,8 +12,8 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from engine import BACKEND_LABELS, USERDATA, USER_MODELS, backend_issue
 from potplayer.config import UNIFIED_CONFIG as RULES
 from policy import (
-    DEFAULTS, DEFAULT_REPAIR_MODELS, DEFAULT_TARGET_FPS, POTPLAYER_OPERATIONS, RESERVED_PIPELINE_IDS,
-    RESOLUTIONS, RIFE_PLAYERS, SD_SIZE,
+    DEFAULTS, DEFAULT_REPAIR_MODELS, DEFAULT_TARGET_FPS, DEFAULT_VFG_MODE, POTPLAYER_OPERATIONS,
+    RESERVED_PIPELINE_IDS, RESOLUTIONS, RIFE_PLAYERS, SD_SIZE, VFG_MODE_LABELS,
     enabled_rules, format_rule_conditions, interpolation_players, mpv_required_operation, nodes_for_player,
 )
 from ui_theme import (
@@ -88,13 +88,17 @@ def _rife_rate_text(spec):
     return f"固定 {spec.get('target_fps') or DEFAULT_TARGET_FPS} fps"
 
 
+def _vfg_label(spec):
+    return f"NVIDIA VFG · {VFG_MODE_LABELS[spec.get('mode', DEFAULT_VFG_MODE)]}"
+
+
 def node_chain_token(spec, doc, settings):
     kind = spec.get("node", "")
     if kind == "rife":
         name = _model_label(doc, kind, spec.get("model", settings.get("rife", DEFAULTS["rife"])))
         return f"{name} ({_rife_rate_text(spec)})"
     if kind == "vfg":
-        return f"NVIDIA VFG ({_rife_rate_text(spec)})"
+        return f"{_vfg_label(spec)} ({_rife_rate_text(spec)})"
     if kind in DEFAULT_REPAIR_MODELS:
         return _model_label(doc, kind, spec.get("model", DEFAULT_REPAIR_MODELS[kind]))
     if kind == "upscale":
@@ -118,7 +122,7 @@ def node_row_label(spec, doc, settings):
         player = RIFE_PLAYER_LABELS[spec.get("player", "all")]
         return f"{prefix}{m_lbl} · {_rife_rate_text(spec)} · {player}"
     if kind == "vfg":
-        return f"{prefix}NVIDIA VFG · {_rife_rate_text(spec)} · PotPlayer"
+        return f"{prefix}{_vfg_label(spec)} · {_rife_rate_text(spec)} · PotPlayer"
     if kind in DEFAULT_REPAIR_MODELS:
         return prefix + _model_label(doc, kind, spec.get("model", DEFAULT_REPAIR_MODELS[kind])) + " · 1×"
     if kind == "upscale":
@@ -803,6 +807,20 @@ class PipelinesPage(tk.Frame):
             )
             widget.grid(row=r, column=1, sticky="ew", pady=5)
 
+        def option_picker(field, options, fallback, on_change=None):
+            keys = list(options)
+            box = ttk.Combobox(drawer, state="readonly", values=list(options.values()), style="Fluent.TCombobox")
+            box.current(keys.index(spec.get(field, fallback)))
+
+            def choose(_):
+                if not set_param(field, keys[box.current()]):
+                    box.current(keys.index(spec.get(field, fallback)))
+                elif on_change:
+                    on_change()
+
+            box.bind("<<ComboboxSelected>>", choose)
+            return box
+
         def model_picker(fallback, on_change=None):
             models = self.store.doc["models"][kind]
             options = {"source": AUTO_UPSCALE_LABEL} if kind == "upscale" else {}
@@ -810,15 +828,7 @@ class PipelinesPage(tk.Frame):
             current = spec.get("model", fallback)
             if current not in options:
                 options[current] = f"{current}（未登记）"
-            keys = list(options)
-            box = ttk.Combobox(drawer, state="readonly", values=list(options.values()), style="Fluent.TCombobox")
-            box.current(keys.index(current))
-            def choose(_):
-                if set_param("model", keys[box.current()]) and on_change:
-                    on_change()
-
-            box.bind("<<ComboboxSelected>>", choose)
-            return box
+            return option_picker("model", options, fallback, on_change)
 
         row_idx = 0
         tk.Label(drawer, text="节点状态", bg=INPUT_BG, fg=MUTED, font=ui_font(9), anchor="w").grid(
@@ -833,20 +843,12 @@ class PipelinesPage(tk.Frame):
 
         if kind in {"rife", "vfg"}:
             if kind == "rife":
-                players = list(RIFE_PLAYER_LABELS)
-                player_box = ttk.Combobox(drawer, state="readonly", values=list(RIFE_PLAYER_LABELS.values()),
-                                          style="Fluent.TCombobox")
-                player_box.set(RIFE_PLAYER_LABELS[spec.get("player", "all")])
-                add_row(row_idx, "适用播放器", player_box)
+                add_row(row_idx, "适用播放器", option_picker("player", RIFE_PLAYER_LABELS, "all"))
                 row_idx += 1
-
-                def on_player(_):
-                    if not set_param("player", players[player_box.current()]):
-                        player_box.set(RIFE_PLAYER_LABELS[spec.get("player", "all")])
-
-                player_box.bind("<<ComboboxSelected>>", on_player)
                 add_row(row_idx, "插帧模型", model_picker(self.store.settings.get("rife", DEFAULTS["rife"])))
-                row_idx += 1
+            else:
+                add_row(row_idx, "模型档位", option_picker("mode", VFG_MODE_LABELS, DEFAULT_VFG_MODE))
+            row_idx += 1
 
             rate_modes = {"max_fps": "按刷新率分频", "target_fps": "固定帧率", 2: "固定 2×", 4: "固定 4×"}
             rate_keys = list(rate_modes)
@@ -1163,15 +1165,15 @@ class PipelinesPage(tk.Frame):
             return
         previous = nodes[:]
         if node["node"] == "rife":
-            replacement = {**node, "node": "vfg"}
+            replacement = {**node, "node": "vfg", "mode": DEFAULT_VFG_MODE}
             replacement.pop("player", None)
             if node.get("player", "all") == "all":
                 nodes[index:index + 1] = [{**node, "player": "mpv"}, replacement]
             else:
                 nodes[index] = replacement
         else:
-            model = node.get("model", self.store.settings.get("rife", DEFAULTS["rife"]))
-            restored = {**node, "node": "rife", "player": "potplayer", "model": model}
+            restored = {**node, "node": "rife", "player": "potplayer"}
+            restored.pop("mode", None)
             if index and nodes[index - 1] == {**restored, "player": "mpv"}:
                 nodes[index - 1:index + 1] = [{**restored, "player": "all"}]
             else:
@@ -1321,7 +1323,8 @@ class PipelinesPage(tk.Frame):
         defaults = {
             "rife": {"node": "rife", "player": player, "model": rife_model,
                      "target_fps": DEFAULT_TARGET_FPS, "scene": 0.15, "enabled": True},
-            "vfg": {"node": "vfg", "target_fps": DEFAULT_TARGET_FPS, "scene": 0.15, "enabled": True},
+            "vfg": {"node": "vfg", "mode": DEFAULT_VFG_MODE, "target_fps": DEFAULT_TARGET_FPS,
+                    "scene": 0.15, "enabled": True},
             "upscale": {"node": "upscale", "model": "source", "enabled": True},
             "resize": {"node": "resize", "width": 1920, "height": 1080, "method": "spline36", "enabled": True},
             "crop": {"node": "crop", "left": 0, "top": 0, "right": 0, "bottom": 0, "enabled": True},

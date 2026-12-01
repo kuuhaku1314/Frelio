@@ -4,8 +4,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from engine import FACTORY_RULES
-from pipeline_editor import PipelinesPage, _slugify_id
-from policy import Policy, nodes_for_player
+from pipeline_editor import PipelinesPage, _slugify_id, node_chain_token, node_row_label
+from policy import DEFAULT_VFG_MODE, VFG_MODE_LABELS, Policy, nodes_for_player
 
 
 class PipelineEditTest(unittest.TestCase):
@@ -61,3 +61,58 @@ class PipelineEditTest(unittest.TestCase):
         node["args"] = {}
         self.policy.validate()
         self.assertIn(node, nodes_for_player(pipe, "potplayer"))
+
+    def test_vfg_modes_validate_and_show_in_node_and_chain(self):
+        page = self.page
+        pipe = page._find_pipeline("upscale")[1]
+        page._add_node("upscale", "vfg")
+        node = pipe["nodes"][-1]
+        self.assertEqual(node.pop("mode"), DEFAULT_VFG_MODE)
+        self.policy.validate()
+        self.assertIn("中（Medium）", node_row_label(node, page.store.doc, {}))
+        for mode, label in VFG_MODE_LABELS.items():
+            node["mode"] = mode
+            self.policy.validate()
+            self.assertIn(label, node_chain_token(node, page.store.doc, {}))
+            self.assertIn(label, node_row_label(node, page.store.doc, {}))
+        for invalid in ("automatic", None, 0, []):
+            node["mode"] = invalid
+            with self.subTest(mode=invalid), self.assertRaisesRegex(ValueError, "VFG 模型档位"):
+                self.policy.validate()
+
+    def test_switching_backend_preserves_order_and_rife_options(self):
+        page = self.page
+        pipe = page._find_pipeline("both")[1]
+        pipe["nodes"] = [
+            {"node": "rife", "model": "rife422lite", "factor": 4, "scene": 0.22},
+            {"node": "upscale", "model": "performance"},
+        ]
+        original = deepcopy(pipe["nodes"])
+        page._switch_potplayer_backend("both", 0)
+        mpv, vfg, upscale = pipe["nodes"]
+        self.assertEqual(mpv, {**original[0], "player": "mpv"})
+        self.assertEqual(vfg["mode"], DEFAULT_VFG_MODE)
+        self.assertEqual(upscale, original[1])
+        vfg["mode"] = "high"
+        page._duplicate_pipeline("both")
+        self.assertEqual(page._find_pipeline("both_copy")[1]["nodes"][1]["mode"], "high")
+        page._commit.return_value = False
+        page._switch_potplayer_backend("both", 1)
+        self.assertEqual(pipe["nodes"][1], vfg)
+        self.assertEqual(pipe["nodes"][1]["mode"], "high")
+        page._commit.return_value = True
+        page._switch_potplayer_backend("both", 1)
+        self.assertEqual(pipe["nodes"], [{**original[0], "player": "all"}, original[1]])
+
+    def test_rejected_quality_change_restores_previously_saved_mode(self):
+        page = self.page
+        page._add_node("upscale", "vfg")
+        pipe = page._find_pipeline("upscale")[1]
+        node = pipe["nodes"][-1]
+        card = SimpleNamespace(pipe=pipe, node_titles={id(node): Mock()}, summary=Mock())
+        self.assertTrue(page._update_spec(card, node, {"mode": "high"}))
+        self.assertIn("高（High）", card.node_titles[id(node)].configure.call_args.kwargs["text"])
+        page._commit.return_value = False
+        self.assertFalse(page._update_spec(card, node, {"mode": "low"}))
+        self.assertEqual(node["mode"], "high")
+        self.assertEqual(card.snapshot, pipe)

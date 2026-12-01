@@ -82,6 +82,7 @@ def _playback_status(raw, modified):
     logs = []
     warnings = []
     runtime_failed = False
+    vfg_mode = ""
     gpu = ""
     stage_titles = {
         "shader": "GLSL 着色器", "resize": "尺寸缩放", "crop": "画面裁剪", "vs": "VapourSynth",
@@ -108,6 +109,11 @@ def _playback_status(raw, modified):
             issue = entry.get("error")
             kernels = set(re.findall(r"Native kernels:\s*([^\s(]+)\s*\(", log))
             expected = {item["kernel"] for item in models}
+            if "nvidia_vfg" in kernels:
+                confirmed_mode = re.search(r"Native kernels: nvidia_vfg \(NVIDIA VFX SDK, (Low|Medium|High),", log)
+                if confirmed_mode:
+                    vfg_mode = confirmed_mode[1]
+                    entry["active_vfg_mode"] = vfg_mode.lower()
             if issue or runtime_error:
                 entry["state"] = "unavailable"
                 entry["display_title"] += " · 未启用" if issue else " · 失败"
@@ -137,8 +143,7 @@ def _playback_status(raw, modified):
         else:
             summary, tone = ("原画直通" if pass_through else "部分节点未启用"), "amber"
     elif confirmed:
-        vfg = any(model["kind"] == "vfg" for stage in stages for model in stage.get("models", ()))
-        summary, tone = "NVIDIA VFG · CUDA" if vfg else "CUDA 原生", "accent"
+        summary, tone = f"NVIDIA VFG {vfg_mode} · CUDA" if vfg_mode else "CUDA 原生", "accent"
     elif native_stages:
         summary, tone = "正在确认处理方式", "amber"
     elif stages and not pass_through:

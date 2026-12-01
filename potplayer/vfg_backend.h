@@ -29,6 +29,7 @@ class VideoFrameGeneration {
     Rgb left_, right_, output_;
     int width_ = 0, height_ = 0, pitch_ = 0;
     bool tenBit_ = false;
+    unsigned loadedMode_ = 1;
 
     Status (*createImage_)(unsigned, unsigned, int, int, unsigned, unsigned, unsigned, NvCVImage **) = nullptr;
     void (*deallocImage_)(NvCVImage *) = nullptr;
@@ -39,6 +40,7 @@ class VideoFrameGeneration {
     void (*destroyEffect_)(Effect) = nullptr;
     Status (*setStream_)(Effect, const char *, CUstream) = nullptr;
     Status (*setU32_)(Effect, const char *, unsigned) = nullptr;
+    Status (*getU32_)(Effect, const char *, unsigned *) = nullptr;
     Status (*setF32_)(Effect, const char *, float) = nullptr;
     Status (*setImage_)(Effect, const char *, NvCVImage *) = nullptr;
     Status (*loadEffect_)(Effect) = nullptr;
@@ -91,7 +93,12 @@ public:
         if (module_) cuda_.cuModuleUnload(module_);
     }
 
-    void open(const std::filesystem::path &runtime, CUdevice device, int width, int height, bool tenBit) {
+    const char *modeName() const {
+        static constexpr const char *names[] = {"Low", "Medium", "High"};
+        return names[loadedMode_];
+    }
+
+    void open(const std::filesystem::path &runtime, CUdevice device, int width, int height, bool tenBit, unsigned mode) {
         int major = 0, minor = 0;
         check(cuda_.cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device),
               "Checking NVIDIA VFG GPU support");
@@ -112,6 +119,7 @@ public:
         destroyEffect_ = effects_.bind<decltype(destroyEffect_)>("NvVFX_DestroyEffect");
         setStream_ = effects_.bind<decltype(setStream_)>("NvVFX_SetCudaStream");
         setU32_ = effects_.bind<decltype(setU32_)>("NvVFX_SetU32");
+        getU32_ = effects_.bind<decltype(getU32_)>("NvVFX_GetU32");
         setF32_ = effects_.bind<decltype(setF32_)>("NvVFX_SetF32");
         setImage_ = effects_.bind<decltype(setImage_)>("NvVFX_SetImage");
         loadEffect_ = effects_.bind<decltype(loadEffect_)>("NvVFX_Load");
@@ -136,9 +144,12 @@ public:
         verify(setStream_(effect_, "CudaStream", stream_), "binding the CUDA stream");
         verify(setU32_(effect_, "InputWidth", width), "setting the input width");
         verify(setU32_(effect_, "InputHeight", height), "setting the input height");
-        verify(setU32_(effect_, "Mode", 1), "selecting the Medium model");
+        verify(setU32_(effect_, "Mode", mode), "selecting the VFG model mode");
         verify(setU32_(effect_, "AutomaticShotChangeDetectionEnabled", 0), "selecting Frelio's cut detector");
         verify(loadEffect_(effect_), "loading the model");
+        verify(getU32_(effect_, "Mode", &loadedMode_), "reading the loaded VFG model mode");
+        if (loadedMode_ != mode)
+            throw std::runtime_error("NVIDIA VFG loaded a different model mode");
         verify(setImage_(effect_, "DstImage0", output_.image), "binding the output image");
         verify(setU32_(effect_, "FrameMultiplier", 0), "selecting explicit timesteps");
     }

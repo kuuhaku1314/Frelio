@@ -64,8 +64,8 @@
         }
       ],
       "nodes": [
-        {"node": "rife", "model": "rife425", "target_fps": 60, "scene": 0.15, "enabled": true},
-        {"node": "upscale", "model": "source", "enabled": true}
+        {"node": "upscale", "model": "source", "enabled": true},
+        {"node": "rife", "model": "rife425", "target_fps": 60, "scene": 0.15, "enabled": true}
       ]
     },
     {

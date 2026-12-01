@@ -10,7 +10,9 @@
     "rows": [
       ["RIFE 4.25", "1080p · 60 fps", 2.04, 490.3],
       ["RIFE 4.22 Lite", "1080p · 60 fps", 1.93, 518.8],
-      ["NVIDIA VFG Medium", "1080p · 60 fps", 2.04, 490.2],
+      ["NVIDIA VFG Low", "1080p · 60 fps", 1.20, 833.6],
+      ["NVIDIA VFG Medium", "1080p · 60 fps", 2.41, 415.1],
+      ["NVIDIA VFG High", "1080p · 60 fps", 6.14, 162.9],
       ["AnimeJaNai HD Performance 2×", "4K · 24 fps", 3.27, 306.2],
       ["HD Performance Sharp 2×", "4K · 24 fps", 3.24, 308.7],
       ["AnimeJaNai HD Balanced 2×", "4K · 24 fps", 5.12, 195.5],
@@ -26,7 +28,7 @@
     "rows": [
       ["RIFE → HD Performance", "4K · 60 fps", 4.67, 214.2],
       ["RIFE → HD Balanced", "4K · 60 fps", 6.49, 154.1],
-      ["VFG → HD Performance", "4K · 60 fps", 4.75, 210.7],
+      ["VFG Medium → HD Performance", "4K · 60 fps", 4.75, 210.7],
       ["DeH264 → RIFE → HD Performance", "4K · 60 fps", 9.43, 106.0],
       ["RIFE → DeH264 → HD Performance", "4K · 60 fps", 15.67, 63.8],
       ["TemporalFix → RIFE → HD Performance", "4K · 60 fps", 6.31, 158.5],

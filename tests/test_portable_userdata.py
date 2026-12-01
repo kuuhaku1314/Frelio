@@ -81,6 +81,8 @@ class PortableDataTest(unittest.TestCase):
             self.assertTrue((weights / "onnx").is_dir() and (weights / "rife").is_dir())
             initial = json.loads(config_file.read_text(encoding="utf-8"))
             self.assertEqual(initial["pipelines"], self.factory["pipelines"])
+            combined = next(p for p in initial["pipelines"] if p["id"] == "both")
+            self.assertEqual([node["node"] for node in combined["nodes"]], ["upscale", "rife"])
             self.assertFalse(any(initial["models"].values()))
             config_file.write_text("already copied", encoding="utf-8")
             self.assertEqual(config.config_path().read_text(encoding="utf-8"), "already copied")

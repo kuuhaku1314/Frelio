@@ -163,16 +163,6 @@ def apply_theme(root):
     style.map("Fluent.Vertical.TScrollbar", background=[("active", "#666666"), ("pressed", "#808080")])
 
 
-def build_logo(parent, bg=NAV_BG, size=22):
-    """Minimal Fluent F mark for the top-left sidebar header."""
-    canvas = tk.Canvas(parent, width=size, height=size, bg=bg, highlightthickness=0, bd=0)
-    s = size / 22.0
-    canvas.create_rectangle(3 * s, 2 * s, 7 * s, 20 * s, fill=ACCENT, outline="")
-    canvas.create_rectangle(7 * s, 2 * s, 19 * s, 6 * s, fill=ACCENT, outline="")
-    canvas.create_rectangle(7 * s, 9.5 * s, 15.5 * s, 13 * s, fill=ACCENT, outline="")
-    return canvas
-
-
 class FluentButton(tk.Button):
     """Calm WinUI 3 button supporting standard, subtle, ghost, icon, and accent variants."""
 

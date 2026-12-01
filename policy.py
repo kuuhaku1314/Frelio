@@ -16,6 +16,8 @@ DEFAULTS = {
     "rife": "rife425", "upscale": "performance",
 }
 DEFAULT_TARGET_FPS = 60
+DEFAULT_VFG_MODE = "medium"
+VFG_MODE_LABELS = {"low": "低（Low）", "medium": "中（Medium）", "high": "高（High）"}
 
 RESOLUTIONS = ((854, 480), (1280, 720), (1920, 1080), (2560, 1440), (3840, 2160))
 SD_SIZE = (1280, 720)
@@ -341,6 +343,10 @@ class Policy:
                         model_key = node.get("model", DEFAULTS["rife"])
                         if not isinstance(model_key, str) or not model_key.strip():
                             raise ValueError(f"流程 {pid} 的 RIFE 模型标识无效")
+                    else:
+                        mode = node.get("mode", DEFAULT_VFG_MODE)
+                        if not isinstance(mode, str) or mode not in VFG_MODE_LABELS:
+                            raise ValueError(f"流程 {pid} 的 VFG 模型档位须为 low、medium 或 high")
                     if "factor" in node and node["factor"] is not None:
                         if type(node["factor"]) is not int or node["factor"] not in (2, 4):
                             raise ValueError(f"流程 {pid} 的固定插帧倍率仅支持 2× 或 4×")

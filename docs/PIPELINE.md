@@ -22,7 +22,7 @@ mpv 与 PotPlayer 共用 `userdata/rules.json`。根目录的 `rules.json` 提�
 - 「处理流程」的匹配条件可分别配置源视频宽度、高度和帧率。尺寸预设仅填入宽高范围，上下限都包含边界。
 - 每条规则可选 `if.requires_backend`。`animejanai` 检查 CUDA 显卡和 AnimeJaNai 运行库，`vfg` 还要求使用 PotPlayer 以及支持 VFG 的设备和运行库。省略时仅使用片源条件。所需后端不可用时继续按列表匹配，手动选定流程时直接执行该流程，并显示各节点的实际状态。
 - `rife` 节点默认固定 60 fps，可选 `factor`（固定 `2`× / `4`×）、`target_fps`（固定输出目标）或 `max_fps`（按屏幕刷新率整数分频，取不超过上限的最高帧率）。固定输出目标低于源帧率时保留源帧率。每个播放器在一个流程中最多启用一个 RIFE，可配置 `scene`、`model` 和 `player`（`all`、`mpv` 或 `potplayer`）。
-- `vfg` 节点在 PotPlayer 中使用 NVIDIA VFG Medium，沿用插帧目标和切镜阈值。一个流程中，PotPlayer 可启用 RIFE 或 VFG 中的一项。mpv 可以在同一流程使用单独指定给它的 RIFE 节点。
+- `vfg` 节点在 PotPlayer 中使用 NVIDIA VFG。`mode` 可取 `low`、`medium`、`high`，省略时使用 `medium`。档位可与插帧目标和切镜阈值独立配置。例如 `{"node": "vfg", "mode": "high", "factor": 2}` 表示用 High 档插到源帧率的两倍。一个流程中，PotPlayer 可启用 RIFE 或 VFG 中的一项。mpv 可以在同一流程使用单独指定给它的 RIFE 节点。
 - `upscale` 支持选择具体模型或自动选择（`source`）。输入宽 ≤ 1280 且高 ≤ 720 使用 SD Compact，其余使用设置中的 HD 模型。另有 `resize`、`crop`、`shader` 和 `vs` 节点。
 - `restore` 使用 `models.restore` 中登记的单帧 1× 修复模型，例如 `{"node": "restore", "model": "deh264"}`。DeH264 用于 H.264 压缩痕迹。所有新节点都追加到列表末尾，拖动后按保存的顺序执行。修复放在插帧前时，插帧模型读取修复后的源帧。放在插帧后时，修复模型也会处理生成的中间帧。
 - `temporalfix` 使用 `models.temporalfix` 登记的七帧 1× TemporalFix 模型，例如 `{"node": "temporalfix", "model": "s1"}`。在节点输入帧率为 24 fps 时，三帧前瞻约为 125 ms。脚本保持中心帧的时间戳及色彩标记，缓存按当前流程的时间窗口分配。时序稳定与插帧的先后同样由列表决定。

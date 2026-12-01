@@ -346,6 +346,7 @@ struct Filter {
     CUstream stream = nullptr;
     aji_ctx *session = nullptr;
     std::unique_ptr<VideoFrameGeneration> vfg;
+    unsigned vfgMode = 1;
     bool vfgConfirmed = false;
     std::vector<Upload> uploads;
     int temporalRadius = 0;
@@ -432,7 +433,7 @@ struct Filter {
         const bool tenBit = input.format.bitsPerSample == 10;
         if (!vfgPath.empty()) {
             vfg = std::make_unique<VideoFrameGeneration>(cuda, stream);
-            vfg->open(std::filesystem::u8path(vfgPath), device, input.width, input.height, tenBit);
+            vfg->open(std::filesystem::u8path(vfgPath), device, input.width, input.height, tenBit, vfgMode);
             if (evidence.empty()) {
                 char name[256]{};
                 check(cuda.cuDeviceGetName(name, sizeof(name), device), "Reading the NVIDIA VFG device name");
@@ -562,7 +563,9 @@ struct Filter {
             if (firstTemporal) writeStats(evidence);
             if (b && vfg && !vfgConfirmed) {
                 vfgConfirmed = true;
-                evidence += "\nNative kernels: nvidia_vfg (NVIDIA VFX SDK, Medium, ";
+                evidence += "\nNative kernels: nvidia_vfg (NVIDIA VFX SDK, ";
+                evidence += vfg->modeName();
+                evidence += ", ";
                 evidence += input.format.bitsPerSample == 10 ? "RGB10A2)\n" : "RGBA8)\n";
                 writeStats(evidence);
             }
@@ -689,6 +692,10 @@ void VS_CC create(const VSMap *in, VSMap *out, void *, VSCore *core, const VSAPI
         for (int i = 0; i < spatialCount; ++i)
             filter->spatialModels.push_back(getText("upscale", i));
         filter->vfgPath = getText("vfg");
+        const auto mode = property(vs, in, "vfg_mode", 1);
+        if (mode < 0 || mode > 2)
+            throw std::runtime_error("NVIDIA VFG mode must be Low (0), Medium (1) or High (2)");
+        filter->vfgMode = static_cast<unsigned>(mode);
         const auto ordinal = property(vs, in, "device", 0);
         if (ordinal < 0 || ordinal > std::numeric_limits<int>::max())
             throw std::runtime_error("Invalid CUDA device ordinal");
@@ -747,6 +754,6 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin *plugin, const VSPLUGINAPI
     api->configPlugin("org.frelio.libaji", "frelio_aji", "Frelio AnimeJaNai",
                       VS_MAKE_VERSION(1, 2), VAPOURSYNTH_API_VERSION, 0, plugin);
     api->registerFunction("Native", "clip:vnode;library:data;config:data;models:data;rife:data;"
-                          "upscale:data[]:opt;spatial_scale:int:opt;temporal_radius:int:opt;rife_model:data:opt;vfg:data:opt;device:int:opt;probe:int:opt;stats:data:opt;ratio_num:int:opt;ratio_den:int:opt;",
+                          "upscale:data[]:opt;spatial_scale:int:opt;temporal_radius:int:opt;rife_model:data:opt;vfg:data:opt;vfg_mode:int:opt;device:int:opt;probe:int:opt;stats:data:opt;ratio_num:int:opt;ratio_den:int:opt;",
                           "clip:vnode;", create, nullptr, plugin);
 }

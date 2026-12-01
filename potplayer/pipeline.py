@@ -22,10 +22,12 @@ if str(WORKSPACE) not in sys.path:
 from animejanai import render_slots
 from engine import MODELS, NVIDIA_VFG, RIFE, USERDATA, atomic_text, backend_issue, cuda_device, model_path, native_model_dirs
 from policy import (
-    MAX_SLOT_MODELS, MODEL_NODES, Plan, Stage, nodes_for_player,
+    DEFAULT_VFG_MODE, MAX_SLOT_MODELS, MODEL_NODES, Plan, Stage, nodes_for_player,
     resolve_model, resolve_rife, rife_filename, rife_ratio, select_pipeline,
 )
 from potplayer.config import read_document, read_settings
+
+VFG_SDK_MODES = {"low": 0, "medium": 1, "high": 2}
 
 
 def clip_info(clip):
@@ -126,7 +128,8 @@ class Runner:
         use_vfg = ratio != 1 and motion.get("node") == "vfg"
         scene = (motion or {}).get("scene") or 0.15
         if use_vfg:
-            display_models.append({"kind": "vfg", "label": "NVIDIA VFG", "kernel": "nvidia_vfg"})
+            mode = motion.get("mode", DEFAULT_VFG_MODE)
+            display_models.append({"kind": "vfg", "mode": mode, "label": f"NVIDIA VFG {mode.title()}", "kernel": "nvidia_vfg"})
         elif ratio != 1:
             key, meta = resolve_rife(motion, models["rife"], self.settings)
             if meta is None:
@@ -203,6 +206,7 @@ class Runner:
             stage["temporal_radius"] = temporal_radius
         if use_vfg:
             options["vfg"] = str(NVIDIA_VFG)
+            options["vfg_mode"] = VFG_SDK_MODES[mode]
         if use_vfg or temporal_radius:
             options["probe"] = self.probe
         source = self.detect_cuts(clip, scene) if ratio != 1 else clip
