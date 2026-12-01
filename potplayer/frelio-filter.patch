@@ -1,0 +1,827 @@
+diff --git a/baseclasses/src/dllsetup.cpp b/baseclasses/src/dllsetup.cpp
+index 7594e13..d715808 100644
+--- a/baseclasses/src/dllsetup.cpp
++++ b/baseclasses/src/dllsetup.cpp
+@@ -172,12 +172,9 @@ AMovieSetupRegisterServer( CLSID   clsServer
+ 
+   // set Server string
+   //
+-  (void)StringCchPrintf( achTemp, NUMELMS(achTemp), TEXT("%ls"), szFileName );
+-  lreturn = RegSetValue( hsubkey
+-                       , (LPCTSTR)NULL
+-                       , REG_SZ
+-                       , (LPCTSTR)achTemp
+-                       , sizeof(TCHAR) * (lstrlen(achTemp)+1) );
++  lreturn = RegSetValueExW(hsubkey, NULL, 0, REG_SZ,
++                           reinterpret_cast<const BYTE *>(szFileName),
++                           static_cast<DWORD>((lstrlenW(szFileName) + 1) * sizeof(WCHAR)));
+   if( ERROR_SUCCESS != lreturn )
+   {
+     RegCloseKey( hkey );
+@@ -374,34 +371,16 @@ AMovieDllRegisterServer2( BOOL bRegister )
+   // get file name (where g_hInst is the
+   // instance handle of the filter dll)
+   //
+-  WCHAR achFileName[MAX_PATH];
+-
+-  // WIN95 doesn't support GetModuleFileNameW
+-  //
+-  {
+-    char achTemp[MAX_PATH];
+-
+-    DbgLog((LOG_TRACE, 2, TEXT("- get module file name")));
+-
+-    // g_hInst handle is set in our dll entry point. Make sure
+-    // DllEntryPoint in dllentry.cpp is called
+-    ASSERT(g_hInst != 0);
+-
+-    if( 0 == GetModuleFileNameA( g_hInst
+-                              , achTemp
+-                              , sizeof(achTemp) ) )
+-    {
+-      // we've failed!
+-      DWORD dwerr = GetLastError();
+-      return AmHresultFromWin32(dwerr);
+-    }
+-
+-    MultiByteToWideChar( CP_ACP
+-                       , 0L
+-                       , achTemp
+-                       , lstrlenA(achTemp) + 1
+-                       , achFileName
+-                       , NUMELMS(achFileName) );
++  WCHAR achFileName[32768];
++  if (!g_hInst) {
++    return E_UNEXPECTED;
++  }
++  const DWORD length = GetModuleFileNameW(g_hInst, achFileName, NUMELMS(achFileName));
++  if (length == 0) {
++    return HRESULT_FROM_WIN32(GetLastError());
++  }
++  if (length >= NUMELMS(achFileName)) {
++    return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+   }
+ 
+   //
+diff --git a/filter_common/src/environment.cpp b/filter_common/src/environment.cpp
+index 673a266..e179c85 100644
+--- a/filter_common/src/environment.cpp
++++ b/filter_common/src/environment.cpp
+@@ -12,23 +12,18 @@ Environment::Environment()
+     : _ini(true) {
+     _wsetlocale(LC_ALL, L".UTF8");
+ 
+-    std::array<WCHAR, MAX_PATH> processPathStr {};
+-    std::filesystem::path processName;
+-
+-    if (GetModuleFileNameW(nullptr, processPathStr.data(), static_cast<DWORD>(processPathStr.size())) != 0) {
+-        std::filesystem::path processPath = processPathStr.data();
+-        processName = processPath.filename();
+-        _iniPath = processPath.replace_filename(FILTER_FILENAME_BASE).replace_extension(L"ini");
+-        _useIni = _ini.LoadFile(_iniPath.c_str()) == SI_OK;
++    // DirectShow's g_hInst identifies this AX, including when it is loaded as an external filter.
++    std::wstring modulePath(32768, L'\0');
++    const DWORD length = g_hInst ? GetModuleFileNameW(g_hInst, modulePath.data(), static_cast<DWORD>(modulePath.size())) : 0;
++    if (length == 0 || length >= modulePath.size()) {
++        throw "Could not locate the Frelio filter";
+     }
+-
+-    if (_useIni) {
+-        LoadSettingsFromIni();
+-    } else if (_registry.Initialize()) {
+-        LoadSettingsFromRegistry();
+-    } else {
+-        MessageBoxW(nullptr, L"Unload to load settings", FILTER_NAME_FULL, MB_ICONERROR);
++    modulePath.resize(length);
++    _iniPath = std::filesystem::path(modulePath).parent_path() / L"frelio_vapoursynth_filter.ini";
++    if (_ini.LoadFile(_iniPath.c_str()) != SI_OK) {
++        throw "Could not read the Frelio filter configuration";
+     }
++    LoadSettingsFromIni();
+ 
+     if (!_logPath.empty()) {
+         _logFile = _wfsopen(_logPath.c_str(), L"w", _SH_DENYNO);
+@@ -45,7 +40,11 @@ Environment::Environment()
+                 },
+                 &Format::PixelFormat::name);
+ 
+-            Log(L"Loading process: %ls", processName.c_str());
++            std::array<WCHAR, MAX_PATH> processPath {};
++            const DWORD size = GetModuleFileNameW(nullptr, processPath.data(), static_cast<DWORD>(processPath.size()));
++            if (size > 0 && size < processPath.size()) {
++                Log(L"Loading process: %ls", std::filesystem::path(processPath.data()).filename().c_str());
++            }
+         }
+     }
+ 
+@@ -59,27 +58,19 @@ Environment::~Environment() {
+ }
+ 
+ auto Environment::SaveSettings() const -> void {
+-    if (_useIni) {
+-        SaveSettingsToIni();
+-    } else if (_registry) {
+-        SaveSettingsToRegistry();
+-    }
++    static_cast<void>(_ini.SaveFile(_iniPath.c_str()));
+ }
+ 
+ auto Environment::SetScriptPath(const std::filesystem::path &scriptPath) -> void {
+     _scriptPath = scriptPath;
+ 
+-    if (_useIni) {
+-        _ini.SetValue(L"", SETTING_NAME_SCRIPT_FILE, _scriptPath.c_str());
+-    }
++    _ini.SetValue(L"", SETTING_NAME_SCRIPT_FILE, _scriptPath.c_str());
+ }
+ 
+ auto Environment::SetRemoteControlEnabled(bool enabled) -> void {
+     _isRemoteControlEnabled = enabled;
+ 
+-    if (_useIni) {
+-        _ini.SetBoolValue(L"", SETTING_NAME_REMOTE_CONTROL, enabled);
+-    }
++    _ini.SetBoolValue(L"", SETTING_NAME_REMOTE_CONTROL, enabled);
+ }
+ 
+ auto Environment::IsInputFormatEnabled(std::wstring_view formatName) const -> bool {
+@@ -93,14 +84,13 @@ auto Environment::SetInputFormatEnabled(std::wstring_view formatName, bool enabl
+         _enabledInputFormats.erase(formatName);
+     }
+ 
+-    if (_useIni) {
+-        const std::wstring settingName = std::format(L"{}{}", SETTING_NAME_INPUT_FORMAT_PREFIX, formatName);
+-        _ini.SetBoolValue(L"", settingName.c_str(), enabled);
+-    }
++    const std::wstring settingName = std::format(L"{}{}", SETTING_NAME_INPUT_FORMAT_PREFIX, formatName);
++    _ini.SetBoolValue(L"", settingName.c_str(), enabled);
+ }
+ 
+ auto Environment::LoadSettingsFromIni() -> void {
+     _scriptPath = _ini.GetValue(L"", SETTING_NAME_SCRIPT_FILE, L"");
++    _vsScriptPath = _ini.GetValue(L"", L"VSScriptPath", L"");
+ 
+     std::ranges::for_each(Format::PIXEL_FORMATS, [this](const Format::PixelFormat &format) {
+         const std::wstring settingName = std::format(L"{}{}", SETTING_NAME_INPUT_FORMAT_PREFIX, format.name);
+@@ -120,27 +110,6 @@ auto Environment::LoadSettingsFromIni() -> void {
+     ValidateExtraSrcBufferValues();
+ }
+ 
+-auto Environment::LoadSettingsFromRegistry() -> void {
+-    _scriptPath = _registry.ReadString(SETTING_NAME_SCRIPT_FILE);
+-
+-    std::ranges::for_each(Format::PIXEL_FORMATS, [this](const Format::PixelFormat &format) {
+-        const std::wstring settingName = std::format(L"{}{}", SETTING_NAME_INPUT_FORMAT_PREFIX, format.name);
+-        if (_registry.ReadNumber(settingName.c_str(), 1) != 0) {
+-            _enabledInputFormats.emplace(format.name);
+-        }
+-    });
+-
+-    _isRemoteControlEnabled = _registry.ReadNumber(SETTING_NAME_REMOTE_CONTROL, 0) != 0;
+-    _logPath = _registry.ReadString(SETTING_NAME_LOG_FILE);
+-
+-    _initialSrcBuffer = _registry.ReadNumber(SETTING_NAME_INITIAL_SRC_BUFFER, INITIAL_SRC_BUFFER);
+-    _minExtraSrcBuffer = _registry.ReadNumber(SETTING_NAME_MIN_EXTRA_SRC_BUFFER, MIN_EXTRA_SRC_BUFFER);
+-    _maxExtraSrcBuffer = _registry.ReadNumber(SETTING_NAME_MAX_EXTRA_SRC_BUFFER, MAX_EXTRA_SRC_BUFFER);
+-    _extraSrcBufferDecStep = _registry.ReadNumber(SETTING_NAME_EXTRA_SRC_BUFFER_DEC_STEP, EXTRA_SRC_BUFFER_DEC_STEP);
+-    _extraSrcBufferIncStep = _registry.ReadNumber(SETTING_NAME_EXTRA_SRC_BUFFER_INC_STEP, EXTRA_SRC_BUFFER_INC_STEP);
+-    ValidateExtraSrcBufferValues();
+-}
+-
+ auto Environment::ValidateExtraSrcBufferValues() -> void {
+     _initialSrcBuffer = std::max(_initialSrcBuffer, 2);
+     _minExtraSrcBuffer = std::max(_minExtraSrcBuffer, 0);
+@@ -149,21 +118,4 @@ auto Environment::ValidateExtraSrcBufferValues() -> void {
+     _extraSrcBufferIncStep = std::max(_extraSrcBufferIncStep, 0);
+ }
+ 
+-auto Environment::SaveSettingsToIni() const -> void {
+-    static_cast<void>(_ini.SaveFile(_iniPath.c_str()));
+-}
+-
+-auto Environment::SaveSettingsToRegistry() const -> void {
+-    static_cast<void>(_registry.WriteString(SETTING_NAME_SCRIPT_FILE, _scriptPath.c_str()));
+-    static_cast<void>(_registry.WriteNumber(SETTING_NAME_REMOTE_CONTROL, _isRemoteControlEnabled));
+-
+-    std::ranges::for_each(
+-        Format::PIXEL_FORMATS,
+-        [this](std::wstring_view name) {
+-            const std::wstring settingName = std::format(L"{}{}", SETTING_NAME_INPUT_FORMAT_PREFIX, name);
+-            static_cast<void>(_registry.WriteNumber(settingName.c_str(), IsInputFormatEnabled(name)));
+-        },
+-        &Format::PixelFormat::name);
+-}
+-
+ }
+diff --git a/filter_common/src/environment.h b/filter_common/src/environment.h
+index 48535b3..4b6ce28 100644
+--- a/filter_common/src/environment.h
++++ b/filter_common/src/environment.h
+@@ -2,7 +2,7 @@
+ 
+ #pragma once
+ 
+-#include "registry.h"
++#include "macros.h"
+ #include "singleton.h"
+ 
+ 
+@@ -33,6 +33,7 @@ public:
+     }
+ 
+     constexpr auto GetScriptPath() const -> const std::filesystem::path & { return _scriptPath; }
++    constexpr auto GetVSScriptPath() const -> const std::filesystem::path & { return _vsScriptPath; }
+     auto SetScriptPath(const std::filesystem::path &scriptPath) -> void;
+     auto IsInputFormatEnabled(std::wstring_view formatName) const -> bool;
+     auto SetInputFormatEnabled(std::wstring_view formatName, bool enabled) -> void;
+@@ -48,18 +49,13 @@ public:
+ 
+ private:
+     auto LoadSettingsFromIni() -> void;
+-    auto LoadSettingsFromRegistry() -> void;
+     auto ValidateExtraSrcBufferValues() -> void;
+-    auto SaveSettingsToIni() const -> void;
+-    auto SaveSettingsToRegistry() const -> void;
+ 
+-    bool _useIni = false;
+     CSimpleIniW _ini;
+     std::filesystem::path _iniPath;
+ 
+-    Registry _registry;
+-
+     std::filesystem::path _scriptPath;
++    std::filesystem::path _vsScriptPath;
+     std::unordered_set<std::wstring_view> _enabledInputFormats;
+     bool _isRemoteControlEnabled = false;
+     int _initialSrcBuffer;
+diff --git a/filter_common/src/filter.cpp b/filter_common/src/filter.cpp
+index 50f2784..6bcf58e 100644
+--- a/filter_common/src/filter.cpp
++++ b/filter_common/src/filter.cpp
+@@ -325,7 +325,15 @@ auto CSynthFilter::Receive(IMediaSample *pSample) -> HRESULT {
+         _isInputMediaTypeChanged = true;
+     }
+ 
+-    if (ShouldSkipFrame(pSample)) {
++    bool skip = ShouldSkipFrame(pSample);
++#ifdef AVSF_VAPOURSYNTH
++    // The temporal model needs consecutive decoded frames even when the renderer runs late.
++    if (skip && MainFrameServer::GetInstance().GetSourceRadius()) {
++        Environment::GetInstance().Log(L"Retain input sample for temporal processing");
++        skip = false;
++    }
++#endif
++    if (skip) {
+         m_bSampleSkipped = TRUE;
+         return S_OK;
+     }
+@@ -367,6 +375,12 @@ auto CSynthFilter::Receive(IMediaSample *pSample) -> HRESULT {
+     return hr;
+ }
+ 
++#ifdef AVSF_VAPOURSYNTH
++auto CSynthFilter::EndOfStream() -> HRESULT {
++    return frameHandler->FinishTemporalStream() ? S_OK : __super::EndOfStream();
++}
++#endif
++
+ auto CSynthFilter::BeginFlush() -> HRESULT {
+     if (IsActive()) {
+         frameHandler->BeginFlush();
+@@ -378,6 +392,9 @@ auto CSynthFilter::BeginFlush() -> HRESULT {
+ auto CSynthFilter::EndFlush() -> HRESULT {
+     if (IsActive()) {
+         frameHandler->WaitForWorkerLatch();
++#ifdef AVSF_VAPOURSYNTH
++        frameHandler->WaitForPendingOutputFrames();
++#endif
+         MainFrameServer::GetInstance().StopScript();
+         frameHandler->EndFlush();
+     }
+@@ -388,6 +405,9 @@ auto CSynthFilter::EndFlush() -> HRESULT {
+ auto CSynthFilter::StopStreaming() -> HRESULT {
+     frameHandler->BeginFlush();
+     frameHandler->WaitForWorkerLatch();
++#ifdef AVSF_VAPOURSYNTH
++    frameHandler->WaitForPendingOutputFrames();
++#endif
+     MainFrameServer::GetInstance().StopScript();
+ 
+     // keep flushing until start streaming
+diff --git a/filter_common/src/filter.h b/filter_common/src/filter.h
+index 6e2cee8..5fd1dc0 100644
+--- a/filter_common/src/filter.h
++++ b/filter_common/src/filter.h
+@@ -15,7 +15,7 @@ class
+ #ifdef AVSF_AVISYNTH
+     __declspec(uuid("e5e2c1a6-c90f-4247-8bf5-604fb180a932"))
+ #else
+-    __declspec(uuid("3ab7506b-fc4a-4144-8ee3-a97fab4f9cb3"))
++    __declspec(uuid("b5955464-4567-4a2d-855d-e2a439354da0"))
+ #endif
+         CSynthFilter
+     : public CVideoTransformFilter
+@@ -45,6 +45,9 @@ public:
+     auto CompleteConnect(PIN_DIRECTION direction, IPin *pReceivePin) -> HRESULT override;
+     auto StartStreaming() -> HRESULT override;
+     auto Receive(IMediaSample *pSample) -> HRESULT override;
++#ifdef AVSF_VAPOURSYNTH
++    auto EndOfStream() -> HRESULT override;
++#endif
+     auto BeginFlush() -> HRESULT override;
+     auto EndFlush() -> HRESULT override;
+     auto StopStreaming() -> HRESULT override;
+diff --git a/filter_common/src/format_common.cpp b/filter_common/src/format_common.cpp
+index 7bbac57..94562d3 100644
+--- a/filter_common/src/format_common.cpp
++++ b/filter_common/src/format_common.cpp
+@@ -4,10 +4,15 @@
+ #include "format.h"
+ #include "macros.h"
+ 
++#include <bit>
++#include <mfobjects.h>
++
+ 
+ namespace SynthFilter {
+ 
+ auto Format::VideoFormat::ColorSpaceInfo::Update(const DXVA_ExtendedFormat &dxvaExtFormat) -> void {
++    // Newer enum values use the high bit of the legacy signed DXVA bitfields.
++    const auto flags = std::bit_cast<DWORD>(dxvaExtFormat);
+     switch (dxvaExtFormat.NominalRange) {
+     case DXVA_NominalRange_Normal:
+         colorRange = VSColorRange::VSC_RANGE_FULL;
+@@ -17,7 +22,7 @@ auto Format::VideoFormat::ColorSpaceInfo::Update(const DXVA_ExtendedFormat &dxva
+         break;
+     }
+ 
+-    switch (dxvaExtFormat.VideoPrimaries) {
++    switch ((flags & DXVA_VideoPrimariesMask) >> DXVA_VideoPrimariesShift) {
+     case DXVA_VideoPrimaries_BT709:
+         primaries = VSColorPrimaries::VSC_PRIMARIES_BT709;
+         break;
+@@ -37,9 +42,12 @@ auto Format::VideoFormat::ColorSpaceInfo::Update(const DXVA_ExtendedFormat &dxva
+     case DXVA_VideoPrimaries_EBU3213:
+         primaries = VSColorPrimaries::VSC_PRIMARIES_EBU3213_E;
+         break;
++    case MFVideoPrimaries_BT2020:
++        primaries = VSColorPrimaries::VSC_PRIMARIES_BT2020;
++        break;
+     }
+ 
+-    switch (dxvaExtFormat.VideoTransferMatrix) {
++    switch ((flags & DXVA_VideoTransferMatrixMask) >> DXVA_VideoTransferMatrixShift) {
+     case DXVA_VideoTransferMatrix_BT709:
+         matrix = VSMatrixCoefficients::VSC_MATRIX_BT709;
+         break;
+@@ -49,9 +57,13 @@ auto Format::VideoFormat::ColorSpaceInfo::Update(const DXVA_ExtendedFormat &dxva
+     case DXVA_VideoTransferMatrix_SMPTE240M:
+         matrix = VSMatrixCoefficients::VSC_MATRIX_ST240_M;
+         break;
++    case MFVideoTransferMatrix_BT2020_10:
++    case MFVideoTransferMatrix_BT2020_12:
++        matrix = VSMatrixCoefficients::VSC_MATRIX_BT2020_NCL;
++        break;
+     }
+ 
+-    switch (dxvaExtFormat.VideoTransferFunction) {
++    switch ((flags & DXVA_VideoTransFuncMask) >> DXVA_VideoTransFuncShift) {
+     case DXVA_VideoTransFunc_10:
+         transfer = VSTransferCharacteristics::VSC_TRANSFER_LINEAR;
+         break;
+@@ -67,6 +79,12 @@ auto Format::VideoFormat::ColorSpaceInfo::Update(const DXVA_ExtendedFormat &dxva
+     case DXVA_VideoTransFunc_28:
+         transfer = VSTransferCharacteristics::VSC_TRANSFER_BT470_BG;
+         break;
++    case MFVideoTransFunc_2084:
++        transfer = VSTransferCharacteristics::VSC_TRANSFER_ST2084;
++        break;
++    case MFVideoTransFunc_HLG:
++        transfer = VSTransferCharacteristics::VSC_TRANSFER_ARIB_B67;
++        break;
+     }
+ }
+ 
+diff --git a/filter_common/src/main.cpp b/filter_common/src/main.cpp
+index 3072fa1..b36786f 100644
+--- a/filter_common/src/main.cpp
++++ b/filter_common/src/main.cpp
+@@ -79,14 +79,7 @@ auto RegisterFilter() -> HRESULT {
+     REG_PINS[1].lpMediaType = REG_PINS[0].lpMediaType;
+     REG_PINS[1].nMediaTypes = REG_PINS[0].nMediaTypes;
+ 
+-    const HRESULT hr = AMovieDllRegisterServer2(TRUE);
+-    if (FAILED(hr)) {
+-        Environment::Create();
+-        Environment::GetInstance().Log(L"Registeration failed: %ld", hr);
+-        Environment::Destroy();
+-    }
+-
+-    return hr;
++    return AMovieDllRegisterServer2(TRUE);
+ }
+ 
+ }
+diff --git a/filter_common/src/prop_settings.h b/filter_common/src/prop_settings.h
+index ebed37c..7a811ab 100644
+--- a/filter_common/src/prop_settings.h
++++ b/filter_common/src/prop_settings.h
+@@ -11,7 +11,7 @@ class
+ #ifdef AVSF_AVISYNTH
+     __declspec(uuid("90c56868-7d47-4aa2-a42d-06406a6db35f"))
+ #else
+-    __declspec(uuid("22366882-6669-4403-a5d7-bfeb53ea88e5"))
++    __declspec(uuid("fc2083e8-eaf1-4b5b-b75a-4606f2ab9812"))
+ #endif
+         CSynthFilterPropSettings : public CBasePropertyPage {
+ 
+diff --git a/filter_common/src/prop_status.h b/filter_common/src/prop_status.h
+index e78e4c3..f29d41a 100644
+--- a/filter_common/src/prop_status.h
++++ b/filter_common/src/prop_status.h
+@@ -11,7 +11,7 @@ class
+ #ifdef AVSF_AVISYNTH
+     __declspec(uuid("e58206ef-c9f2-4f8c-bf0b-975c28552700"))
+ #else
+-    __declspec(uuid("4661947b-f51b-4b22-a023-482426611b1d"))
++    __declspec(uuid("9ed248af-662e-4ed2-a478-12444d239098"))
+ #endif
+         CSynthFilterPropStatus : public CBasePropertyPage {
+ 
+diff --git a/filter_common/src/version.h b/filter_common/src/version.h
+index 1d2436d..41e636a 100644
+--- a/filter_common/src/version.h
++++ b/filter_common/src/version.h
+@@ -26,8 +26,8 @@ namespace SynthFilter {
+     #define FILTER_NAME_BASE      "AviSynth Filter"
+     #define FILTER_FILENAME_BASE  "avisynth_filter"
+ #else
+-    #define FILTER_NAME_BASE      "VapourSynth Filter"
+-    #define FILTER_FILENAME_BASE  "vapoursynth_filter"
++    #define FILTER_NAME_BASE      "Frelio VapourSynth Filter"
++    #define FILTER_FILENAME_BASE  "frelio_vapoursynth_filter"
+ #endif
+ 
+ #define FILTER_NAME_WIDE          WIDEN(FILTER_NAME_BASE)
+diff --git a/vapoursynth_filter/src/frame_handler.cpp b/vapoursynth_filter/src/frame_handler.cpp
+index 1052e29..28d1b99 100644
+--- a/vapoursynth_filter/src/frame_handler.cpp
++++ b/vapoursynth_filter/src/frame_handler.cpp
+@@ -12,7 +12,7 @@ auto FrameHandler::AddInputSample(IMediaSample *inputSample) -> HRESULT {
+     HRESULT hr;
+ 
+     _addInputSampleCv.wait(_filter.m_csReceive, [this]() -> bool {
+-        if (_isFlushing) {
++        if (_isFlushing || _outputFailed) {
+             return true;
+         }
+ 
+@@ -27,9 +27,11 @@ auto FrameHandler::AddInputSample(IMediaSample *inputSample) -> HRESULT {
+             return true;
+         }
+ 
+-        return _nextSourceFrameNb <= _lastUsedSourceFrameNb + Environment::GetInstance().GetInitialSrcBuffer() + NUM_SRC_FRAMES_PER_PROCESSING;
++        return _nextSourceFrameNb <= static_cast<int64_t>(_lastUsedSourceFrameNb.load()) + Environment::GetInstance().GetInitialSrcBuffer()
++                                     + NUM_SRC_FRAMES_PER_PROCESSING + MainFrameServer::GetInstance().GetSourceRadius();
+     });
+ 
++    if (_outputFailed && !_isFlushing) return E_FAIL;
+     if (_isFlushing || _isStopping) {
+         Environment::GetInstance().Log(L"Reject input sample due to flush or stop");
+         return S_FALSE;
+@@ -124,6 +126,7 @@ auto FrameHandler::AddInputSample(IMediaSample *inputSample) -> HRESULT {
+                                        _lastUsedSourceFrameNb.load(),
+                                        _extraSrcBuffer);
+ 
++        _lastSampleDuration = inputSampleStopTime - inputSampleStartTime;
+         _nextSourceFrameNb += 1;
+     }
+ 
+@@ -170,27 +173,34 @@ auto FrameHandler::AddInputSample(IMediaSample *inputSample) -> HRESULT {
+                                                                   MainFrameServer::GetInstance().GetSourceAvgFrameDuration(),
+                                                                   MainFrameServer::GetInstance().GetScriptAvgFrameDuration(),
+                                                                   0));
+-    while (_nextOutputFrameNb <= maxRequestOutputFrameNb) {
++    return QueueOutputThrough(maxRequestOutputFrameNb);
++}
++
++auto FrameHandler::QueueOutputThrough(int last) -> HRESULT {
++    while (_nextOutputFrameNb <= last) {
+         // before every async request to a frame, we need to keep track of the request so that when flushing we can wait for
+         // any pending request to finish before destroying the script
+ 
++        int outputFrameNb;
+         {
+             const std::unique_lock uniqueOutputLock(_outputMutex);
+ 
+-            _outputFrames.emplace(_nextOutputFrameNb, nullptr);
++            if (_isFlushing) {
++                return S_FALSE;
++            }
++            outputFrameNb = _nextOutputFrameNb++;
++            _outputFrames.emplace(outputFrameNb, nullptr);
++            ++_pendingOutputFrames;
+         }
+-        AVSF_VPS_API->getFrameAsync(_nextOutputFrameNb, MainFrameServer::GetInstance().GetScriptClip(), VpsGetFrameCallback, this);
+-
+-        _nextOutputFrameNb += 1;
++        AVSF_VPS_API->getFrameAsync(outputFrameNb, MainFrameServer::GetInstance().GetScriptClip(), VpsGetFrameCallback, this);
+     }
+ 
+     return S_OK;
+ }
+ 
+ auto FrameHandler::GetSourceFrame(int frameNb) -> const VSFrame * {
+-    Environment::GetInstance().Log(L"Wait for source frame: frameNb %6d input queue size %2zd", frameNb, _sourceFrames.size());
+-
+     std::shared_lock sharedSourceLock(_sourceMutex);
++    Environment::GetInstance().Log(L"Wait for source frame: frameNb %6d input queue size %2zd", frameNb, _sourceFrames.size());
+ 
+     decltype(_sourceFrames)::const_iterator iter;
+     _newSourceFrameCv.wait(sharedSourceLock, [this, &iter, frameNb]() -> bool {
+@@ -201,7 +211,8 @@ auto FrameHandler::GetSourceFrame(int frameNb) -> const VSFrame * {
+         // use map.lower_bound() in case the exact frame is removed by the script
+         iter = _sourceFrames.lower_bound(frameNb);
+         if (iter == _sourceFrames.end()) {
+-            return false;
++            if (!_sourceEnded || _sourceFrames.empty()) return false;
++            iter = std::prev(_sourceFrames.end());
+         }
+ 
+         const VSMap *frameProps = AVSF_VPS_API->getFramePropertiesRO(iter->second.autoFrame.frame);
+@@ -224,7 +235,10 @@ auto FrameHandler::BeginFlush() -> void {
+     // or else assumptions such as "_isFlushing stays true until end of EndFlush()" will no longer hold
+ 
+     _isFlushing.wait(true);
+-    _isFlushing = true;
++    {
++        const std::scoped_lock flushLocks(_sourceMutex, _outputMutex);
++        _isFlushing = true;
++    }
+ 
+     _addInputSampleCv.notify_all();
+     _newSourceFrameCv.notify_all();
+@@ -233,19 +247,20 @@ auto FrameHandler::BeginFlush() -> void {
+     Environment::GetInstance().Log(L"FrameHandler finish BeginFlush()");
+ }
+ 
++auto FrameHandler::WaitForPendingOutputFrames() -> void {
++    std::unique_lock outputLock(_outputMutex);
++    Environment::GetInstance().Log(L"Wait for pending VapourSynth callbacks: %zu", _pendingOutputFrames);
++    _flushOutputSampleCv.wait(outputLock, [this]() { return _pendingOutputFrames == 0; });
++    Environment::GetInstance().Log(L"VapourSynth callbacks drained");
++}
++
+ auto FrameHandler::EndFlush() -> void {
+     Environment::GetInstance().Log(L"FrameHandler start EndFlush()");
+-
++    WaitForPendingOutputFrames();
+     {
+-        std::shared_lock sharedOutputLock(_outputMutex);
+-
+-        _flushOutputSampleCv.wait(sharedOutputLock, [this]() {
+-            return std::ranges::all_of(_outputFrames | std::views::values, [](const VSFrame *frame) {
+-                return frame != nullptr;
+-            }, &AutoReleaseVSFrame::frame);
+-        });
++        const std::unique_lock outputLock(_outputMutex);
++        _outputFrames.clear();
+     }
+-    _outputFrames.clear();
+ 
+     ResetInput();
+ 
+@@ -261,40 +276,83 @@ auto VS_CC FrameHandler::VpsGetFrameCallback(void *userData, const VSFrame *f, i
+     }
+ 
+     FrameHandler *frameHandler = static_cast<FrameHandler *>(userData);
++    std::unique_lock outputLock(frameHandler->_outputMutex);
+     Environment::GetInstance().Log(L"Output frame %6d is ready, output queue size %2zd", n, frameHandler->_outputFrames.size());
+ 
++    bool notifyFailure = false;
+     if (frameHandler->_isFlushing) {
+-        {
+-            const std::unique_lock uniqueOutputLock(frameHandler->_outputMutex);
+-
+-            frameHandler->_outputFrames.erase(n);
+-        }
+-        AVSF_VPS_API->freeFrame(f);
++        frameHandler->_outputFrames.erase(n);
++        if (f) AVSF_VPS_API->freeFrame(f);
+     } else {
+-        {
+-            const std::unique_lock uniqueOutputLock(frameHandler->_outputMutex);
+-
+-            if (f == nullptr) {
+-                const auto prevFrameIter = frameHandler->_outputFrames.find(n - 1);
+-                if (prevFrameIter == frameHandler->_outputFrames.end()) {
+-                    return;
+-                } else {
+-                    f = AVSF_VPS_API->addFrameRef(prevFrameIter->second.frame);
+-                    Environment::GetInstance().Log(L"Fallback by reusing the previous frame");
+-                }
++        if (!f) {
++            const auto prevFrameIter = frameHandler->_outputFrames.find(n - 1);
++            if (prevFrameIter != frameHandler->_outputFrames.end() && prevFrameIter->second.frame) {
++                f = AVSF_VPS_API->addFrameRef(prevFrameIter->second.frame);
++                Environment::GetInstance().Log(L"Fallback by reusing the previous frame");
+             }
+-
++            // A missing output can never become ready after its callback returns.
++            // Temporal inference also needs an unbroken history, even when a fallback exists.
++            notifyFailure = (!f || MainFrameServer::GetInstance().GetSourceRadius()) &&
++                            !frameHandler->_outputFailed.exchange(true);
++        }
++        if (f) {
+             frameHandler->_outputFrames[n] = const_cast<VSFrame *>(f);
++            frameHandler->_deliverSampleCv.notify_all();
+         }
+-        frameHandler->_deliverSampleCv.notify_all();
+     }
+ 
++    if (notifyFailure) {
++        // A flush waits for this callback. Keep it pending while notifying outside the queue lock.
++        outputLock.unlock();
++        frameHandler->_addInputSampleCv.notify_all();
++        frameHandler->_filter.NotifyEvent(EC_ERRORABORT, E_FAIL, 0);
++        outputLock.lock();
++    }
++    --frameHandler->_pendingOutputFrames;
+     frameHandler->_flushOutputSampleCv.notify_all();
+ }
+ 
++auto FrameHandler::FinishTemporalStream() -> bool {
++    auto &server = MainFrameServer::GetInstance();
++    if (!_nextSourceFrameNb || _outputFailed) return false;
++    if (!server.GetScriptClip() && AuxFrameServer::GetInstance().GetSourceRadius())
++        server.ReloadScript(_filter.m_pInput->CurrentMediaType(), true);
++    if (!server.GetScriptClip() || !server.GetSourceRadius()) return false;
++
++    {
++        const std::unique_lock lock(_sourceMutex);
++        if (_isFlushing || _sourceFrames.empty()) return true;
++        auto *props = AVSF_VPS_API->getFramePropertiesRW(_sourceFrames.rbegin()->second.autoFrame.frame);
++        REFERENCE_TIME num = _lastSampleDuration > 0 ? _lastSampleDuration : server.GetSourceAvgFrameDuration();
++        REFERENCE_TIME den = UNITS;
++        CoprimeIntegers(num, den);
++        AVSF_VPS_API->mapSetInt(props, FRAME_PROP_NAME_DURATION_NUM, num, maReplace);
++        AVSF_VPS_API->mapSetInt(props, FRAME_PROP_NAME_DURATION_DEN, den, maReplace);
++        _sourceEnded = true;
++    }
++    _newSourceFrameCv.notify_all();
++    const auto duration = server.GetScriptAvgFrameDuration();
++    const auto count = llMulDiv(_nextSourceFrameNb, server.GetSourceAvgFrameDuration(), duration, duration / 2);
++    if (QueueOutputThrough(static_cast<int>(count - 1)) != S_OK) return true;
++    {
++        const std::unique_lock lock(_outputMutex);
++        if (_isFlushing) return true;
++        if (!_outputFrames.empty()) {
++            _sendEosWhenEmpty = true;
++            return true;
++        }
++    }
++    _filter.m_pOutput->DeliverEndOfStream();
++    return true;
++}
++
+ auto FrameHandler::ResetInput() -> void {
+     _sourceFrames.clear();
+ 
++    _lastSampleDuration = 0;
++    _outputFailed = false;
++    _sourceEnded = false;
++    _sendEosWhenEmpty = false;
+     _nextSourceFrameNb = 0;
+     _nextProcessSourceFrameNb = 0;
+     _nextOutputFrameNb = 0;
+@@ -477,14 +535,19 @@ auto FrameHandler::WorkerProc() -> void {
+             Environment::GetInstance().Log(L"Deliver output sample %6d from source frame %6d", iter->first, sourceFrameNb);
+         }
+ 
++        bool sendEos = false;
+         {
+             const std::unique_lock uniqueOutputLock(_outputMutex);
+-
+             _outputFrames.erase(iter);
++            if (_sendEosWhenEmpty && _outputFrames.empty()) {
++                _sendEosWhenEmpty = false;
++                sendEos = true;
++            }
+         }
+ 
+-        GarbageCollect(sourceFrameNb - 1);
++        GarbageCollect(sourceFrameNb - 1 - std::min(sourceFrameNb, MainFrameServer::GetInstance().GetSourceRadius()));
+         _nextDeliveryFrameNb += 1;
++        if (sendEos && !_isFlushing) _filter.m_pOutput->DeliverEndOfStream();
+     }
+ 
+     Environment::GetInstance().Log(L"Stop worker thread");
+diff --git a/vapoursynth_filter/src/frame_handler.h b/vapoursynth_filter/src/frame_handler.h
+index 56428ad..ac75050 100644
+--- a/vapoursynth_filter/src/frame_handler.h
++++ b/vapoursynth_filter/src/frame_handler.h
+@@ -18,11 +18,13 @@ public:
+     DISABLE_COPYING(FrameHandler)
+ 
+     auto AddInputSample(IMediaSample *inputSample) -> HRESULT;
++    auto FinishTemporalStream() -> bool;
+     auto GetSourceFrame(int frameNb) -> const VSFrame *;
+     auto BeginFlush() -> void;
+     auto EndFlush() -> void;
+     auto StartWorker() -> void;
+     auto WaitForWorkerLatch() -> void;
++    auto WaitForPendingOutputFrames() -> void;
+     auto GetInputBufferSize() const -> int;
+     constexpr auto GetSourceFrameNb() const -> int { return _nextSourceFrameNb; }
+     constexpr auto GetOutputFrameNb() const -> int { return _nextOutputFrameNb; }
+@@ -42,6 +44,7 @@ private:
+     static auto RefreshFrameRatesTemplate(int sampleNb, int &checkpointSampleNb, std::chrono::steady_clock::time_point &checkpointTime, int &currentFrameRate) -> void;
+ 
+     auto ResetInput() -> void;
++    auto QueueOutputThrough(int last) -> HRESULT;
+     auto PrepareOutputSample(ATL::CComPtr<IMediaSample> &outSample, int outputFrameNb, const VSFrame *outputFrame, int sourceFrameNb) -> bool;
+     auto WorkerProc() -> void;
+     auto GarbageCollect(int srcFrameNb) -> void;
+@@ -60,12 +63,17 @@ private:
+ 
+     mutable std::shared_mutex _sourceMutex;
+     std::shared_mutex _outputMutex;
++    size_t _pendingOutputFrames = 0;
+ 
+     std::condition_variable_any _addInputSampleCv;
+     std::condition_variable_any _newSourceFrameCv;
+     std::condition_variable_any _deliverSampleCv;
+     std::condition_variable_any _flushOutputSampleCv;
+ 
++    REFERENCE_TIME _lastSampleDuration = 0;
++    std::atomic<bool> _outputFailed = false;
++    bool _sourceEnded = false;        // protected by _sourceMutex
++    bool _sendEosWhenEmpty = false;   // protected by _outputMutex
+     int _nextSourceFrameNb;
+     int _nextProcessSourceFrameNb;
+     int _nextOutputFrameNb;
+diff --git a/vapoursynth_filter/src/frameserver.cpp b/vapoursynth_filter/src/frameserver.cpp
+index 5d1313f..4bb3206 100644
+--- a/vapoursynth_filter/src/frameserver.cpp
++++ b/vapoursynth_filter/src/frameserver.cpp
+@@ -49,10 +49,10 @@ auto AutoReleaseVSFrame::Destroy() -> void {
+ FrameServerCommon::FrameServerCommon() {
+     Environment::GetInstance().Log(L"FrameServerCommon()");
+ 
+-    wchar_t *vsscript_path;
+-    _wdupenv_s(&vsscript_path, nullptr, L"VSSCRIPT_PATH");
+-    const HMODULE vsscript_lib = LoadLibraryExW(vsscript_path != nullptr ? vsscript_path : L"VSScript.dll", nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+-    free(vsscript_path);
++    const auto &configuredPath = Environment::GetInstance().GetVSScriptPath();
++    const HMODULE vsscript_lib = configuredPath.is_absolute()
++        ? LoadLibraryExW(configuredPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)
++        : nullptr;
+ 
+     typedef VS_CC const VSSCRIPTAPI *(*getVSScriptAPI_fn)(int);
+     typedef VS_CC const char *(*getVSScriptAPILastError_fn)(void);
+@@ -135,6 +135,7 @@ auto FrameServerBase::ReloadScript(const AM_MEDIA_TYPE &mediaType, bool ignoreDi
+ 
+     VSMap *sourceInputs = AVSF_VPS_API->createMap();
+     AVSF_VPS_API->mapSetNode(sourceInputs, VPS_VAR_NAME_SOURCE_NODE, _sourceClip, 0);
++    AVSF_VPS_API->mapSetInt(sourceInputs, "VpsFilterIsProbe", filter == nullptr, maReplace);
+ 
+     if (filter == nullptr) {
+         AVSF_VPS_API->mapSetData(sourceInputs, VPS_VAR_NAME_SOURCE_PATH, nullptr, 0, dtUtf8, 0);
+@@ -149,6 +150,7 @@ auto FrameServerBase::ReloadScript(const AM_MEDIA_TYPE &mediaType, bool ignoreDi
+     _errorString.clear();
+ 
+     bool toDisconnect = false;
++    _sourceRadius = 0;
+ 
+     if (!FrameServerCommon::GetInstance()._scriptPath.empty()) {
+         const std::string utf8Filename = ConvertWideToUtf8(FrameServerCommon::GetInstance()._scriptPath.native());
+@@ -161,6 +163,9 @@ auto FrameServerBase::ReloadScript(const AM_MEDIA_TYPE &mediaType, bool ignoreDi
+             if (AVSF_VPS_API->mapNumElements(scriptOutputs, VPS_VAR_NAME_DISCONNECT) == 1) {
+                 toDisconnect = AVSF_VPS_API->mapGetInt(scriptOutputs, VPS_VAR_NAME_DISCONNECT, 0, nullptr) != 0;
+             }
++            if (AVSF_VPS_SCRIPT_API->getVariable(_vsScript, "VpsFilterSourceRadius", scriptOutputs) == 0) {
++                _sourceRadius = std::max(0, AVSF_VPS_API->mapGetIntSaturated(scriptOutputs, "VpsFilterSourceRadius", 0, nullptr));
++            }
+             AVSF_VPS_API->freeMap(scriptOutputs);
+         } else {
+             _errorString = AVSF_VPS_SCRIPT_API->getError(_vsScript);
+diff --git a/vapoursynth_filter/src/frameserver.h b/vapoursynth_filter/src/frameserver.h
+index 65e2b4a..fba095b 100644
+--- a/vapoursynth_filter/src/frameserver.h
++++ b/vapoursynth_filter/src/frameserver.h
+@@ -57,6 +57,7 @@ class CSynthFilter;
+ 
+ class FrameServerBase {
+ public:
++    auto GetSourceRadius() const -> int { return _sourceRadius.load(); }
+     constexpr auto GetVsCore() const -> VSCore * { return _vsCore; }
+ 
+ protected:
+@@ -73,6 +74,7 @@ protected:
+     VSNode *_sourceClip = nullptr;
+     VSNode *_scriptClip = nullptr;
+     REFERENCE_TIME _scriptAvgFrameDuration = 0;
++    std::atomic<int> _sourceRadius = 0;
+     std::string _errorString;
+ };
+ 

@@ -2,12 +2,10 @@
 
 import ctypes as win
 from ctypes import wintypes as wt
-from importlib.util import find_spec
 import os
 from pathlib import Path
 import re
 from subprocess import list2cmdline
-import sys
 import winreg
 
 from engine import DATA, ROOT, atomic_text
@@ -22,46 +20,35 @@ FILTER_NAME = "Frelio VapourSynth Filter"
 FILTER_CONFIG = FILTER.with_name("frelio_vapoursynth_filter.ini")
 FILTER_SCRIPT = ROOT / "potplayer" / "frelio.vpy"
 FILTER_CLSID = "{B5955464-4567-4A2D-855D-E2A439354DA0}"
-LEGACY_FILTER_CLSID = "{3AB7506B-FC4A-4144-8EE3-A97FAB4F9CB3}"
 VIDEO_TYPE = "{73646976-0000-0010-8000-00AA00389B71}"
 VIDEO_SUBTYPES = ("NV12", "YV12", "I420", "IYUV", "P010", "P016", "P210", "P216", "YV24", "Y410", "Y416")
-
-
-def _find_vsscript():
-    if BUNDLED_VSSCRIPT.is_file():
-        return BUNDLED_VSSCRIPT
-
-    spec = find_spec("vapoursynth")
-    if spec and spec.origin:
-        installed = Path(spec.origin).with_name("vsscript.dll")
-        if installed.is_file():
-            return installed
-
-    version = f"{sys.version_info.major}.{sys.version_info.minor}"
-    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
-        try:
-            base = winreg.QueryValue(hive, rf"Software\Python\PythonCore\{version}\InstallPath")
-        except FileNotFoundError:
-            continue
-        installed = Path(base) / "Lib" / "site-packages" / "vapoursynth" / "vsscript.dll"
-        if installed.is_file():
-            return installed
-    raise FileNotFoundError(f"找不到内置或系统 Python {version} 对应的 VapourSynth 运行时")
 
 
 def prepare_filter():
     if not all(path.is_file() for path in (FILTER, LIBAJI_DLL, FILTER_SCRIPT)):
         raise FileNotFoundError("缺少 Frelio 的外部滤镜、libaji 节点或处理脚本")
-    vsscript = _find_vsscript()
-    lines = FILTER_CONFIG.read_text(encoding="utf-8-sig").splitlines() if FILTER_CONFIG.is_file() else []
-    options = [line for line in lines if not line.startswith(("ScriptFile=", "RemoteControl=", "VSScriptPath="))]
-    options += [f"ScriptFile={FILTER_SCRIPT}", f"VSScriptPath={vsscript}", "RemoteControl=false"]
+    if not BUNDLED_VSSCRIPT.is_file():
+        raise FileNotFoundError("缺少随包的 VapourSynth 运行时，请重新解压完整发行包")
+    try:
+        lines = FILTER_CONFIG.read_text(encoding="utf-8-sig").splitlines()
+    except (FileNotFoundError, UnicodeError):
+        lines = []
+    section = next((i for i, line in enumerate(lines) if line.lstrip().startswith("[")), len(lines))
+    options = [f"ScriptFile={FILTER_SCRIPT}", f"VSScriptPath={BUNDLED_VSSCRIPT}", "RemoteControl=false"]
+    options.extend(line for line in lines[:section]
+                   if line.partition("=")[0].strip().casefold() not in {"scriptfile", "remotecontrol", "vsscriptpath"})
+    options.extend(lines[section:])
     atomic_text(FILTER_CONFIG, "\n".join(options) + "\n")
 
 
 def change_system_filter_registration(owner, *, unregister=False):
     """Use the project's DirectShow filter to register or unregister its classes."""
     if unregister:
+        registered = _registered_filter()
+        if registered is None:
+            raise OSError("Windows 中没有已注册的 Frelio 滤镜")
+        if registered != FILTER and registered.is_file():
+            raise OSError(f"当前注册的滤镜位于 {registered}，请在对应的 Frelio 目录中注销")
         if not FILTER.is_file():
             raise FileNotFoundError("缺少 Frelio 的外部滤镜")
     else:
@@ -81,51 +68,46 @@ def change_system_filter_registration(owner, *, unregister=False):
     return True
 
 
+def _registered_filter():
+    try:
+        return Path(winreg.QueryValue(winreg.HKEY_CLASSES_ROOT, rf"CLSID\{FILTER_CLSID}\InprocServer32"))
+    except FileNotFoundError:
+        return None
+
+
 def filter_status():
-    """Inspect the system registration or Frelio's independent PotPlayer copy."""
+    """Check that Windows points to this installation of the Frelio filter."""
     if not FILTER.is_file() or not LIBAJI_DLL.is_file():
         return False, "缺少外部滤镜或 libaji 节点"
     try:
-        registered = winreg.QueryValue(winreg.HKEY_CLASSES_ROOT, rf"CLSID\{FILTER_CLSID}\InprocServer32")
-    except OSError:
-        registered = ""
-    if registered and Path(registered) == FILTER and FILTER_CONFIG.is_file():
+        registered = _registered_filter()
+    except OSError as error:
+        return False, f"无法读取 Windows 滤镜注册信息：{error}"
+    if registered == FILTER and FILTER_CONFIG.is_file():
+        if not BUNDLED_VSSCRIPT.is_file() or not FILTER_SCRIPT.is_file():
+            return False, "缺少处理脚本或 VapourSynth 运行时，请重新解压完整发行包"
+        try:
+            options = {}
+            for line in FILTER_CONFIG.read_text(encoding="utf-8-sig").splitlines():
+                if line.lstrip().startswith("["):
+                    break
+                key, sep, value = line.partition("=")
+                if sep:
+                    options.setdefault(key.strip().casefold(), value.strip())
+        except (OSError, UnicodeError):
+            return False, "无法读取滤镜配置，请重新注册"
+        if (Path(options.get("scriptfile", "")) != FILTER_SCRIPT
+                or Path(options.get("vsscriptpath", "")) != BUNDLED_VSSCRIPT):
+            return False, "滤镜配置指向的脚本或运行时有误，请重新注册"
         return True, "Frelio 滤镜已在 Windows 注册"
 
-    settings = PLAYER_DIR / "PotPlayerMini64.ini"
-    if not PLAYER_EXE.is_file() or not settings.is_file():
-        return False, "注册 Frelio 滤镜后，在 PotPlayer 中添加它"
-    try:
-        data = settings.read_bytes()
-        text = data.decode("utf-16" if data.startswith(b"\xff\xfe") else "utf-8", errors="replace")
-    except OSError:
-        return False, "无法读取 PotPlayer 配置"
-    ini_ok = False
-    target_filter = str(FILTER).casefold()
-    for match in re.finditer(r"(?ms)^\[Override\\(\d{4})\]\r?\n(.*?)(?=^\[|\Z)", text):
-        block = match[2]
-        if re.search(rf"(?im)^CLSID={re.escape(FILTER_CLSID)}\s*$", block):
-            path_match = re.search(r"(?im)^Path=([^\r\n]*)", block)
-            disabled = re.search(r"(?im)^Disabled=1\s*$", block)
-            if path_match and path_match[1].strip().casefold() == target_filter and not disabled:
-                ini_ok = True
-            break
-    if not ini_ok:
-        return False, "尚未配置外部滤镜"
-    loader = FILTER_CONFIG
-    if not loader.is_file():
-        return False, "缺少 VapourSynth 滤镜入口配置"
-    try:
-        lines = loader.read_text(encoding="utf-8-sig", errors="replace").splitlines()
-    except OSError:
-        return False, "无法读取 VapourSynth 滤镜入口配置"
-    script_ok = any(
-        line.startswith("ScriptFile=") and line.split("=", 1)[1].strip().casefold() == str(FILTER_SCRIPT).casefold()
-        for line in lines
-    )
-    if not script_ok:
-        return False, "滤镜脚本路径需重新配置"
-    return True, "外部滤镜已就绪"
+    if registered == FILTER:
+        return False, "缺少滤镜配置，点击「注册」即可修复"
+    if registered:
+        if registered.is_file():
+            return False, "滤镜已注册到另一份 Frelio，点击「注册」即可切换到本目录"
+        return False, "原滤镜文件已移除，点击「注册」即可修复"
+    return False, "注册 Frelio 滤镜后，在 PotPlayer 中添加它"
 
 
 def configure_filter():
@@ -140,11 +122,7 @@ def configure_filter():
     for match in sections:
         block = match[2]
         clsid = re.search(r"(?im)^CLSID=([^\r\n]*)", block)
-        path = re.search(r"(?im)^Path=([^\r\n]*)", block)
-        owns_legacy = (clsid and clsid[1].upper() == LEGACY_FILTER_CLSID and path
-                       and Path(path[1]) == FILTER.with_name("vapoursynth_filter_64.ax"))
-        if clsid and (clsid[1].upper() == FILTER_CLSID or owns_legacy):
-            block = re.sub(r"(?im)^CLSID=[^\r\n]*", f"CLSID={FILTER_CLSID}", block)
+        if clsid and clsid[1].upper() == FILTER_CLSID:
             block = re.sub(r"(?im)^Name=[^\r\n]*", f"Name={FILTER_NAME}", block)
             block, count = re.subn(r"(?m)^Path=[^\r\n]*", lambda _: f"Path={FILTER}", block)
             if not count:

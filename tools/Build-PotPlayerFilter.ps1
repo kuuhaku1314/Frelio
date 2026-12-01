@@ -24,13 +24,11 @@ function Get-PinnedSource([string]$Path, [string]$Url, [string]$Commit) {
 
 Get-PinnedSource $source 'https://github.com/CrendKing/avisynth_filter.git' $filterCommit
 Get-PinnedSource (Join-Path $source 'dep_simpleini') 'https://github.com/brofield/simpleini.git' $iniCommit
-foreach ($name in 'vapoursynth-filter-drain.patch', 'vapoursynth-filter-identity.patch') {
-    $patch = Join-Path $project "potplayer/$name"
-    & git -C $source apply --reverse --check $patch 2>$null
-    if ($LASTEXITCODE -ne 0) {
-        & git -C $source apply $patch
-        if ($LASTEXITCODE -ne 0) { throw "Cannot apply $name." }
-    }
+$patch = Join-Path $project 'potplayer/frelio-filter.patch'
+& git -C $source apply --reverse --check $patch 2>$null
+if ($LASTEXITCODE -ne 0) {
+    & git -C $source apply $patch
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot apply frelio-filter.patch to the pinned source.' }
 }
 
 $vsModule = & python -c 'import vapoursynth; print(vapoursynth.__file__)'
@@ -43,7 +41,7 @@ $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer
 $visualStudio = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (-not $visualStudio) { throw 'Install Visual Studio C++ build tools with ATL and a Windows SDK.' }
 & (Join-Path $visualStudio 'Common7/Tools/Launch-VsDevShell.ps1') -Arch amd64 -SkipAutomaticLocation | Out-Null
-& MSBuild.exe (Join-Path $source 'vapoursynth_filter/vapoursynth_filter.vcxproj') "-property:SolutionDir=$source\" "-property:Configuration=Release;Platform=x64;PlatformToolset=$Toolset;FilterGitHash=frelio-drain" -maxCpuCount -nologo
+& MSBuild.exe (Join-Path $source 'vapoursynth_filter/vapoursynth_filter.vcxproj') "-property:SolutionDir=$source\" "-property:Configuration=Release;Platform=x64;PlatformToolset=$Toolset;FilterGitHash=frelio-drain" -target:Rebuild -maxCpuCount -nologo
 if ($LASTEXITCODE -ne 0) { throw 'Building the external VapourSynth Filter failed.' }
 
 $adapter = (New-Item -ItemType Directory -Force (Join-Path $project 'data/potplayer/external-filter')).FullName

@@ -6,12 +6,14 @@ import ctypes
 import json
 import os
 import tkinter as tk
+import uuid
 from tkinter import messagebox, ttk
 
-from engine import ASSETS, DATA, MODELS, RIFE, ROOT, atomic_text
+from engine import ASSETS, DATA, FACTORY_RULES, ROOT, USERDATA, atomic_text, backend_issue, cuda_device, cuda_devices, model_path
 from mpv_direct import read_snapshot as read_mpv_snapshot
+from performance_reference import PerformancePage
 from pipeline_editor import PipelinesPage
-from policy import DEFAULTS, MODES, Policy, rife_filename
+from policy import DEFAULTS, MODES, Policy, registered_filename
 from potplayer.config import SETTINGS_FILE, UNIFIED_CONFIG as RULES, config_path, read_settings
 from potplayer.setup import change_system_filter_registration, filter_status
 from potplayer.telemetry import read_snapshot as read_potplayer_snapshot
@@ -59,9 +61,11 @@ class ConfigStore:
         try:
             policy = Policy(config_path())
         except (ValueError, TypeError, KeyError, OSError, AttributeError) as err:
-            policy = Policy(ASSETS / "rules.json")
-            self.error = f"自定义配置读取失败，已回退内置模板：{err}"
+            policy = Policy(FACTORY_RULES)
+            self.error = f"个人规则读取失败：{err}"
         self.doc = copy.deepcopy(policy.document)
+        self.saved_rules = policy.source_bytes
+        self.personal_models = policy.personal_models
         self.settings = read_settings()
         self.filter_ready, self.filter_note = filter_status()
 
@@ -72,16 +76,23 @@ class ConfigStore:
             self.on_toast(message)
 
     def save_config(self, toast="已自动保存"):
+        if self.error:
+            messagebox.showerror("无法保存规则", f"{self.error}\n请在设置中打开规则文件，修正后重新读取。")
+            return False
         try:
-            raw = json.dumps(self.doc, ensure_ascii=False, indent=2) + "\n"
-            temp = RULES.with_name(f".{RULES.name}.validate.tmp")
+            personal = {**self.doc, "models": self.personal_models}
+            raw = (json.dumps(personal, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            temp = RULES.with_name(f".{RULES.name}.{uuid.uuid4().hex}.tmp")
             try:
-                temp.write_text(raw, encoding="utf-8")
+                temp.write_bytes(raw)
                 Policy(temp)
+                if RULES.read_bytes() != self.saved_rules:
+                    messagebox.showerror("规则已在外部修改", "请在「处理流程」的菜单中重新读取磁盘配置，再进行本次修改。")
+                    return False
+                temp.replace(RULES)
+                self.saved_rules = raw
             finally:
                 temp.unlink(missing_ok=True)
-            atomic_text(RULES, raw)
-            self.error = ""
             self._notify(toast)
             return True
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as err:
@@ -107,16 +118,22 @@ class ConfigStore:
         return False
 
     def set_active_pipeline(self, pid):
+        previous = self.doc.get("active_pipeline", "auto")
         self.doc["active_pipeline"] = pid or "auto"
-        self.save_config("执行方式已更新")
+        if not self.save_config("执行方式已更新"):
+            self.doc["active_pipeline"] = previous
 
     def reload_config(self):
         try:
             reloaded = Policy(RULES)
             self.doc = copy.deepcopy(reloaded.document)
+            self.saved_rules = reloaded.source_bytes
+            self.personal_models = reloaded.personal_models
             self.error = ""
             self._notify("已重新读取磁盘配置")
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as err:
+            self.error = f"个人规则读取失败：{err}"
+            self._notify("")
             messagebox.showerror("重新读取失败", str(err))
 
     def pipeline_name(self, pid):
@@ -152,6 +169,10 @@ class MetricCard(tk.Frame):
         if sub != self.sub_lbl.cget("text"):
             self.sub_lbl.configure(text=sub)
 
+    def set_title(self, title):
+        if title != self.title_lbl.cget("text"):
+            self.title_lbl.configure(text=title)
+
     def set_wrap(self, width):
         if not self._numeric:
             self.value_lbl.configure(wraplength=max(160, width))
@@ -181,7 +202,7 @@ class Window:
         self.switch_page("home")
         self.root.after(60, self.poll)
 
-    # ── Magpie 4-Item Left Navigation + Content Canvas ───────────────────────
+    # ── Navigation and content ───────────────────────────────────────────────
 
     def build(self):
         root = self.root
@@ -209,6 +230,8 @@ class Window:
 
         self.nav_items["pipelines"] = NavItem(sidebar, "✦", "处理流程", lambda: self.switch_page("pipelines"))
         self.nav_items["pipelines"].pack(fill="x")
+        self.nav_items["performance"] = NavItem(sidebar, "▥", "性能参考", lambda: self.switch_page("performance"))
+        self.nav_items["performance"].pack(fill="x")
 
         bottom_nav = tk.Frame(sidebar, bg=NAV_BG, pady=8)
         bottom_nav.pack(side="bottom", fill="x")
@@ -229,6 +252,7 @@ class Window:
         self.pages = {
             "home": self._build_home_page(self.canvas_host),
             "pipelines": PipelinesPage(self.canvas_host, self.store),
+            "performance": None,
             "diag": self._build_diag_page(self.canvas_host),
             "settings": self._build_settings_page(self.canvas_host),
         }
@@ -359,6 +383,8 @@ class Window:
         else:
             self.filter_warn.pack_forget()
             self.home_ready_lbl.configure(text="● PotPlayer 滤镜已就绪", fg=SUCCESS)
+        if self.store.error:
+            self.home_ready_lbl.configure(text="▲ 个人规则读取失败，详见诊断", fg=WARN)
 
         pipes = self.store.doc.get("pipelines", [])
         self._home_mode_keys = ["auto", "original"] + [p["id"] for p in pipes]
@@ -387,16 +413,21 @@ class Window:
 
         self._show_playback_state(player)
         inp = snap.get("input") or {}
-        out = snap.get("output") or {}
+        state = snap.get("output_state", "ready")
+        target = state == "target"
+        out = (snap.get("output") or {}) if state != "unconfirmed" else {}
+        self.card_res.set_title("目标分辨率" if target else "滤镜分辨率")
+        self.card_fps.set_title("目标帧率" if target else "滤镜帧率")
         out_w, out_h = out.get("width"), out.get("height")
         in_w, in_h = inp.get("width"), inp.get("height")
+        source_size = f"源视频 {in_w}×{in_h}" if in_w and in_h else ""
         if out_w and out_h:
             scale = format_scale(in_w, in_h, out_w, out_h)
             upscaled = bool(in_w and out_w > in_w)
-            sub = f"源视频 {in_w}×{in_h} · {scale}" if (in_w and scale) else ""
-            self.card_res.set(f"{out_w} × {out_h}", sub, fg=ACCENT if upscaled else TEXT)
+            sub = f"{source_size} · {scale}" if source_size and scale else source_size
+            self.card_res.set(f"{out_w} × {out_h}", sub, fg=WARN if target else ACCENT if upscaled else TEXT)
         else:
-            self.card_res.set("—", "未获取到滤镜输出尺寸", fg=DIM)
+            self.card_res.set("—", source_size or "等待滤镜输出尺寸", fg=DIM)
 
         out_fps = out.get("fps") or 0.0
         in_fps = inp.get("fps") or 0.0
@@ -407,9 +438,9 @@ class Window:
                 f"{ratio:.2f}×" if interp else "原帧率"
             )
             sub_fps = f"源 {in_fps:.2f} fps · {ratio_txt} · {format_hz(snap.get('refresh'))}"
-            self.card_fps.set(f"{out_fps:.2f} fps", sub_fps, fg=ACCENT if interp else TEXT)
+            self.card_fps.set(f"{out_fps:.2f} fps", sub_fps, fg=WARN if target else ACCENT if interp else TEXT)
         else:
-            self.card_fps.set("—", "未获取到滤镜输出帧率", fg=DIM)
+            self.card_fps.set("—", f"源 {in_fps:.2f} fps" if in_fps else "等待滤镜输出帧率", fg=DIM)
 
         prof_name = self.store.pipeline_name(snap.get("profile", ""))
         self.card_rule.set(prof_name, snap["rule"], fg=MUTED if snap.get("pass_through") else TEXT)
@@ -447,9 +478,15 @@ class Window:
         self.diag_text.configure(state="normal")
         self.diag_text.delete("1.0", "end")
         snap = read_potplayer_snapshot()
+        devices = "、".join(f"#{device.ordinal} {device.name}" for device in cuda_devices())
         blocks = [
             f"外部滤镜状态：{snap.get('filter_note')}（就绪：{snap.get('filter_ready')}）",
+            f"本机可见 CUDA 设备：{devices or '未检测到'}",
+            f"RIFE / AnimeJaNai：{backend_issue('animejanai') or '显卡和运行库就绪'}",
+            f"NVIDIA VFG：{backend_issue('vfg') or '显卡和运行库就绪'}",
             f"统一配置文件：{RULES}",
+            *([self.store.error] if self.store.error else []),
+            *([snap["error"]] if snap.get("error") else []),
             "",
             "=== PotPlayer 原生 CUDA 日志 ===",
             snap.get("libaji_log") or "暂无原生内核日志。",
@@ -508,16 +545,31 @@ class Window:
             if key in exclude:
                 continue
             try:
-                f = (RIFE / rife_filename(int(model["code"]))) if kind == "rife" else (MODELS / model["file"])
+                f = model_path(kind, registered_filename(kind, model))
             except (KeyError, ValueError, TypeError):
                 continue
             if f.is_file():
                 entries[key] = model.get("label", key)
-        return entries or {k: m.get("label", k) for k, m in models.items() if k not in exclude}
+        return entries
 
     def _build_settings_controls(self, container):
         self._setting_boxes = {}
         self._setting_choices = {}
+        tk.Label(container, text="PotPlayer 增强支持", bg=CANVAS_BG, fg=TEXT,
+                 font=ui_font(11, bold=True)).pack(anchor="w", pady=(0, 8))
+        hardware = tk.Frame(container, bg=CARD_BG, highlightthickness=1, highlightbackground=BORDER)
+        hardware.pack(fill="x", pady=(0, 16))
+        self._gpu_label = tk.Label(hardware, bg=CARD_BG, fg=TEXT, anchor="w", font=ui_font(10, bold=True),
+                                   padx=16, pady=10)
+        self._gpu_label.pack(fill="x")
+        self._hardware_labels = {}
+        for kind, title in (("animejanai", "RIFE / AnimeJaNai"), ("vfg", "NVIDIA VFG")):
+            def label_for(parent, kind=kind):
+                label = tk.Label(parent, bg=CARD_BG, font=ui_font(9), anchor="e")
+                self._hardware_labels[kind] = label
+                return label
+            self._settings_row(hardware, title, "", label_for)
+
         tk.Label(container, text="模型与播放", bg=CANVAS_BG, fg=TEXT,
                  font=ui_font(11, bold=True)).pack(anchor="w", pady=(0, 8))
         c1 = tk.Frame(container, bg=CARD_BG, highlightthickness=1, highlightbackground=BORDER)
@@ -567,8 +619,8 @@ class Window:
                          variant="standard", font_size=9, padx=12, pady=5).pack(side="left", padx=(8, 0))
             return actions
 
-        self._settings_row(
-            c2, "Frelio 滤镜", "注册后，在 PotPlayer 中添加 Frelio VapourSynth Filter",
+        self._filter_status_label = self._settings_row(
+            c2, "Frelio 滤镜", self.store.filter_note,
             filter_buttons, first=True,
         )
         self._settings_row(
@@ -582,8 +634,8 @@ class Window:
                                    variant="standard", font_size=9, padx=12, pady=5),
         )
         self._settings_row(
-            c2, "本地 ONNX / RIFE 模型目录", str(MODELS.parent),
-            lambda p: FluentButton(p, "打开目录", lambda: os.startfile(MODELS.parent),
+            c2, "个人数据", "升级时将 userdata 文件夹复制到新解压的 Frelio 目录",
+            lambda p: FluentButton(p, "打开目录", lambda: os.startfile(USERDATA),
                                    variant="standard", font_size=9, padx=12, pady=5),
         )
 
@@ -614,11 +666,24 @@ class Window:
             if box.cget("values") != labels:
                 box.configure(values=labels)
             selected = self.store.settings.get(key, DEFAULTS[key])
-            value = entries.get(selected, next(iter(labels), ""))
+            value = entries.get(selected)
+            if value is None:
+                model = self.store.doc["models"][key].get(selected, {})
+                value = f"{model.get('label', selected)}（未安装）"
             if box.get() != value:
                 box.set(value)
 
         self._startup_toggle.set(starts_with_windows())
+        self._filter_status_label.configure(text=self.store.filter_note)
+
+    def _render_hardware(self):
+        devices = cuda_devices()
+        self._gpu_label.configure(text="\n".join(device.name for device in devices) or "未检测到 NVIDIA CUDA 设备",
+                                  justify="left")
+        for kind, label in self._hardware_labels.items():
+            issue = backend_issue(kind)
+            ready = cuda_device(kind).name if not issue and len(devices) > 1 else "显卡和运行库就绪"
+            label.configure(text=issue or ready, fg=WARN if issue else SUCCESS)
 
     def _set_startup(self, enabled):
         try:
@@ -633,6 +698,8 @@ class Window:
     def switch_page(self, page_key):
         if page_key not in self.pages:
             return
+        if self.pages[page_key] is None:
+            self.pages[page_key] = PerformancePage(self.canvas_host)
         previous = self.current_page
         self.current_page = page_key
         for k, item in self.nav_items.items():
@@ -657,6 +724,7 @@ class Window:
             self._render_diag()
         elif self.current_page == "settings":
             self._render_settings()
+            self._render_hardware()
 
     def _show_toast(self, message):
         if self._toast_after:
@@ -705,14 +773,22 @@ class Window:
         self.tray.dispatch()
         if self.closing:
             return
-        self._poll_counter += 1
-        if self._poll_counter >= 12 and self.root.state() != "withdrawn":
-            self._poll_counter = 0
-            self._refresh_snapshots()
-            if self.current_page == "home":
-                self._render_home()
-
-        self.root.after(60, self.poll)
+        visible = self.root.state() != "withdrawn"
+        if visible and self.current_page in {"home", "settings"}:
+            self._poll_counter += 1
+            if self._poll_counter >= 12:
+                self._poll_counter = 0
+                if self.current_page == "home":
+                    self._refresh_snapshots()
+                    self._render_home()
+                else:
+                    self.store.filter_ready, note = filter_status()
+                    if note != self.store.filter_note:
+                        self.store.filter_note = note
+                        self._filter_status_label.configure(text=note)
+        else:
+            self._poll_counter = 12  # Refresh as soon as the playback view returns.
+        self.root.after(60 if visible else 200, self.poll)
 
     def close(self):
         if self.closing:

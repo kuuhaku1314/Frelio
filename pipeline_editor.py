@@ -9,9 +9,13 @@ import re
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from engine import MODELS
+from engine import BACKEND_LABELS, USERDATA, USER_MODELS, backend_issue
 from potplayer.config import UNIFIED_CONFIG as RULES
-from policy import DEFAULTS, RESOLUTIONS, RIFE_PLAYERS, SD_SIZE, enabled_rules, format_rule_conditions
+from policy import (
+    DEFAULTS, DEFAULT_REPAIR_MODELS, DEFAULT_TARGET_FPS, POTPLAYER_OPERATIONS, RESERVED_PIPELINE_IDS,
+    RESOLUTIONS, RIFE_PLAYERS, SD_SIZE,
+    enabled_rules, format_rule_conditions, interpolation_players, mpv_required_operation, nodes_for_player,
+)
 from ui_theme import (
     ACCENT,
     BORDER,
@@ -40,6 +44,9 @@ from ui_theme import (
 
 NODE_TYPES = {
     "rife": "RIFE 插帧",
+    "vfg": "NVIDIA VFG 插帧 · PotPlayer",
+    "restore": "画面修复 (1×)",
+    "temporalfix": "时序稳定 (TemporalFix)",
     "upscale": "AnimeJaNai 超分 (2×)",
     "resize": "缩放到尺寸上限",
     "crop": "画面裁剪",
@@ -66,14 +73,9 @@ for boundary, operator in (("max", "≤"), ("min", "≥")):
         SIZE_PRESETS[f"{operator} {width}×{height}"] = {f"width_{boundary}": width, f"height_{boundary}": height}
 
 
-def _model_key(settings, kind, key):
-    return settings.get(kind, DEFAULTS[kind]) if key == "selected" else key
-
-
-def _model_label(doc, settings, kind, key):
-    if key == "source":
+def _model_label(doc, kind, key):
+    if kind == "upscale" and key == "source":
         return "自动超分 2×"
-    key = _model_key(settings, kind, key)
     models = doc.get("models", {}).get(kind, {})
     return models.get(key, {}).get("label", str(key))
 
@@ -81,23 +83,22 @@ def _model_label(doc, settings, kind, key):
 def _rife_rate_text(spec):
     if spec.get("factor") in (2, 4):
         return f"固定 {spec['factor']}×"
-    if spec.get("target_fps") is not None:
-        return f"固定 {spec['target_fps']} fps"
-    return f"上限 {spec.get('max_fps', 150)} fps"
+    if spec.get("max_fps") is not None:
+        return f"上限 {spec['max_fps']} fps"
+    return f"固定 {spec.get('target_fps') or DEFAULT_TARGET_FPS} fps"
 
 
 def node_chain_token(spec, doc, settings):
     kind = spec.get("node", "")
-    if not spec.get("enabled", True):
-        return f"({NODE_TYPES.get(kind, kind)} · 停用)"
     if kind == "rife":
-        name = _model_label(doc, settings, kind, spec.get("model", "selected"))
-        rate = _rife_rate_text(spec)
-        player = spec.get("player", "all")
-        scope = f" · {RIFE_PLAYER_LABELS[player]}" if player != "all" else ""
-        return f"{name} ({rate}{scope})"
+        name = _model_label(doc, kind, spec.get("model", settings.get("rife", DEFAULTS["rife"])))
+        return f"{name} ({_rife_rate_text(spec)})"
+    if kind == "vfg":
+        return f"NVIDIA VFG ({_rife_rate_text(spec)})"
+    if kind in DEFAULT_REPAIR_MODELS:
+        return _model_label(doc, kind, spec.get("model", DEFAULT_REPAIR_MODELS[kind]))
     if kind == "upscale":
-        return _model_label(doc, settings, kind, spec.get("model", "source"))
+        return _model_label(doc, kind, spec.get("model", "source"))
     if kind == "resize":
         return f"缩放至 {spec.get('width', 1920)}×{spec.get('height', 1080)}"
     if kind == "crop":
@@ -113,11 +114,15 @@ def node_row_label(spec, doc, settings):
     kind = spec.get("node", "")
     prefix = "[已停用] " if not spec.get("enabled", True) else ""
     if kind == "rife":
-        m_lbl = _model_label(doc, settings, "rife", spec.get("model", "selected"))
+        m_lbl = _model_label(doc, "rife", spec.get("model", settings.get("rife", DEFAULTS["rife"])))
         player = RIFE_PLAYER_LABELS[spec.get("player", "all")]
         return f"{prefix}{m_lbl} · {_rife_rate_text(spec)} · {player}"
+    if kind == "vfg":
+        return f"{prefix}NVIDIA VFG · {_rife_rate_text(spec)} · PotPlayer"
+    if kind in DEFAULT_REPAIR_MODELS:
+        return prefix + _model_label(doc, kind, spec.get("model", DEFAULT_REPAIR_MODELS[kind])) + " · 1×"
     if kind == "upscale":
-        return prefix + _model_label(doc, settings, kind, spec.get("model", "source"))
+        return prefix + _model_label(doc, kind, spec.get("model", "source"))
     if kind == "resize":
         return f"{prefix}缩放到上限 {spec.get('width', 1920)}×{spec.get('height', 1080)} · {spec.get('method', 'spline36')}"
     if kind == "crop":
@@ -129,15 +134,27 @@ def node_row_label(spec, doc, settings):
     return f"{prefix}{kind}"
 
 
-def chain_preview_text(nodes, doc, settings):
-    if not nodes:
-        return "原画"
-    return "  >  ".join(node_chain_token(spec, doc, settings) for spec in nodes)
+def chain_preview_text(pipe, doc, settings):
+    def chain(nodes):
+        return " → ".join(node_chain_token(n, doc, settings) for n in nodes) or "原画"
+
+    pot = chain(nodes_for_player(pipe, "potplayer"))
+    mpv_nodes = nodes_for_player(pipe, "mpv")
+    mpv = chain(n for n in mpv_nodes if n["node"] not in POTPLAYER_OPERATIONS)
+    for node in mpv_nodes:
+        operation = mpv_required_operation(node)
+        if operation and node["node"] != "resize":
+            mpv = f"原画直通（{operation}仅支持 PotPlayer）"
+            break
+    else:
+        if any(n["node"] == "resize" for n in mpv_nodes):
+            mpv += "（需缩放时原画直通）"
+    return pot if pot == mpv else f"PotPlayer  {pot}\nmpv  {mpv}"
 
 
 def _slugify_id(name, existing):
     base = re.sub(r"[^a-zA-Z0-9_]+", "_", name.strip()).strip("_").lower()
-    if not base or base == "original":
+    if not base or base in RESERVED_PIPELINE_IDS:
         base = "pipeline"
     candidate = base
     n = 2
@@ -260,7 +277,7 @@ class PipelinesPage(tk.Frame):
             card.destroy()
 
     def _update_chain(self, card):
-        chain = chain_preview_text(card.pipe["nodes"], self.store.doc, self.store.settings)
+        chain = chain_preview_text(card.pipe, self.store.doc, self.store.settings)
         if card.pipe.get("enabled", True):
             count = len(enabled_rules(card.pipe))
             hint = f"{count}/{len(card.pipe['rules'])} 条规则已启用" if count else "匹配所有视频"
@@ -471,7 +488,7 @@ class PipelinesPage(tk.Frame):
 
         if not draft:
             FluentButton(
-                row, "🗑", lambda: self._remove_rule(pid, r_idx),
+                row, "🗑", lambda: self._remove_pipeline_item(pid, "rules", r_idx),
                 variant="icon_danger", font_size=9, padx=8, pady=3,
             ).pack(side="right", padx=(6, 0))
 
@@ -606,6 +623,10 @@ class PipelinesPage(tk.Frame):
         fps_more.set_expanded(fps_name == "自定义范围", animate=False)
         fps_mode.bind("<<ComboboxSelected>>", lambda _: fps_more.set_expanded(fps_mode.get() == "自定义范围"))
 
+        backend_keys = [None, *BACKEND_LABELS]
+        required = combo(line(form, "所需后端"), ["不限", *BACKEND_LABELS.values()],
+                         BACKEND_LABELS.get(cond.get("requires_backend"), "不限"), 25)
+
         footer = tk.Frame(form, bg=INPUT_BG)
         footer.pack(fill="x", pady=(6, 0))
         error = tk.Label(footer, bg=INPUT_BG, fg=DANGER, font=ui_font(8), anchor="w", justify="left", wraplength=260)
@@ -615,6 +636,8 @@ class PipelinesPage(tk.Frame):
             try:
                 new_cond = {**read_width(), **read_height()}
                 new_cond.update(fps_range() if fps_mode.get() == "自定义范围" else FPS_PRESETS[fps_mode.get()])
+                if backend := backend_keys[required.current()]:
+                    new_cond["requires_backend"] = backend
             except ValueError as err:
                 error.configure(text=str(err))
                 return
@@ -666,7 +689,7 @@ class PipelinesPage(tk.Frame):
         row.pack(fill="x")
 
         FluentButton(
-            row, "🗑", lambda k=pid, i=idx: self._remove_node(k, i),
+            row, "🗑", lambda k=pid, i=idx: self._remove_pipeline_item(k, "nodes", i),
             variant="icon_danger", font_size=9, padx=8, pady=3,
         ).pack(side="right", padx=(6, 0))
 
@@ -757,9 +780,11 @@ class PipelinesPage(tk.Frame):
         if not (0 <= src < len(nodes) and 0 <= dst < len(nodes)):
             return
         nodes.insert(dst, nodes.pop(src))
-        self.open_drawer = None
         if self._commit():
+            self.open_drawer = None
             self.refresh()
+        else:
+            nodes.insert(src, nodes.pop(dst))
 
     # ── Unified Node Inline Parameter Drawer ─────────────────────────────────
 
@@ -782,10 +807,12 @@ class PipelinesPage(tk.Frame):
             models = self.store.doc["models"][kind]
             options = {"source": AUTO_UPSCALE_LABEL} if kind == "upscale" else {}
             options.update({key: model.get("label", key) for key, model in models.items()})
+            current = spec.get("model", fallback)
+            if current not in options:
+                options[current] = f"{current}（未登记）"
             keys = list(options)
             box = ttk.Combobox(drawer, state="readonly", values=list(options.values()), style="Fluent.TCombobox")
-            current = _model_key(self.store.settings, kind, spec.get("model", fallback))
-            box.current(keys.index(current) if current in keys else 0)
+            box.current(keys.index(current))
             def choose(_):
                 if set_param("model", keys[box.current()]) and on_change:
                     on_change()
@@ -804,16 +831,22 @@ class PipelinesPage(tk.Frame):
         ).grid(row=row_idx, column=1, sticky="w", pady=5)
         row_idx += 1
 
-        if kind == "rife":
-            players = list(RIFE_PLAYER_LABELS)
-            player_box = ttk.Combobox(drawer, state="readonly", values=list(RIFE_PLAYER_LABELS.values()),
-                                      style="Fluent.TCombobox")
-            player_box.set(RIFE_PLAYER_LABELS[spec.get("player", "all")])
-            add_row(row_idx, "适用播放器", player_box)
-            row_idx += 1
+        if kind in {"rife", "vfg"}:
+            if kind == "rife":
+                players = list(RIFE_PLAYER_LABELS)
+                player_box = ttk.Combobox(drawer, state="readonly", values=list(RIFE_PLAYER_LABELS.values()),
+                                          style="Fluent.TCombobox")
+                player_box.set(RIFE_PLAYER_LABELS[spec.get("player", "all")])
+                add_row(row_idx, "适用播放器", player_box)
+                row_idx += 1
 
-            add_row(row_idx, "插帧模型", model_picker("selected"))
-            row_idx += 1
+                def on_player(_):
+                    if not set_param("player", players[player_box.current()]):
+                        player_box.set(RIFE_PLAYER_LABELS[spec.get("player", "all")])
+
+                player_box.bind("<<ComboboxSelected>>", on_player)
+                add_row(row_idx, "插帧模型", model_picker(self.store.settings.get("rife", DEFAULTS["rife"])))
+                row_idx += 1
 
             rate_modes = {"max_fps": "按刷新率分频", "target_fps": "固定帧率", 2: "固定 2×", 4: "固定 4×"}
             rate_keys = list(rate_modes)
@@ -821,7 +854,7 @@ class PipelinesPage(tk.Frame):
             def rate_mode():
                 if spec.get("factor") in (2, 4):
                     return spec["factor"]
-                return "target_fps" if spec.get("target_fps") is not None else "max_fps"
+                return "max_fps" if spec.get("max_fps") is not None else "target_fps"
 
             rm_box = ttk.Combobox(drawer, state="readonly", values=list(rate_modes.values()), style="Fluent.TCombobox")
             rm_box.current(rate_keys.index(rate_mode()))
@@ -835,7 +868,7 @@ class PipelinesPage(tk.Frame):
             cap_lbl.grid(row=row_idx, column=0, sticky="w", padx=(0, 12), pady=5)
             cap_row.grid(row=row_idx, column=1, sticky="ew", pady=5)
             fps_box = ttk.Combobox(cap_row, values=RIFE_CAPS, style="Fluent.TCombobox", width=10)
-            fps_box.set(spec.get("target_fps") or spec.get("max_fps") or 75)
+            fps_box.set(spec.get("target_fps") or spec.get("max_fps") or DEFAULT_TARGET_FPS)
             fps_box.pack(side="left", padx=(0, 8))
             cap_hint = tk.Label(cap_row, bg=INPUT_BG, fg=DANGER, font=ui_font(8), anchor="w", justify="left")
             cap_hint.pack(side="left", fill="x", expand=True)
@@ -855,10 +888,6 @@ class PipelinesPage(tk.Frame):
                 if set_param(mode, v):
                     cap_hint.configure(text="")
 
-            def on_player(_):
-                if not set_param("player", players[player_box.current()]):
-                    player_box.set(RIFE_PLAYER_LABELS[spec.get("player", "all")])
-
             def show_fps():
                 mode = rate_mode()
                 cap_lbl.configure(text="目标帧率 (fps)" if mode == "target_fps" else "帧率上限 (fps)")
@@ -875,7 +904,7 @@ class PipelinesPage(tk.Frame):
                         fps = int(fps_box.get())
                     except ValueError:
                         fps = 0
-                    key, value = chosen, fps if 15 <= fps <= 240 else (60 if chosen == "target_fps" else 75)
+                    key, value = chosen, fps if 15 <= fps <= 240 else DEFAULT_TARGET_FPS
                 else:
                     key, value = "factor", chosen
                 remove = tuple(field for field in ("factor", "max_fps", "target_fps") if field != key)
@@ -888,7 +917,6 @@ class PipelinesPage(tk.Frame):
                 show_fps()
 
             rm_box.bind("<<ComboboxSelected>>", on_rate_mode)
-            player_box.bind("<<ComboboxSelected>>", on_player)
             for event in ("<<ComboboxSelected>>", "<FocusOut>", "<Return>"):
                 fps_box.bind(event, commit_fps)
             show_fps()
@@ -911,13 +939,15 @@ class PipelinesPage(tk.Frame):
             scene_ent.bind("<FocusOut>", commit_scene)
             scene_ent.bind("<Return>", commit_scene)
 
+        elif kind in DEFAULT_REPAIR_MODELS:
+            add_row(row_idx, "修复模型" if kind == "restore" else "时序模型", model_picker(DEFAULT_REPAIR_MODELS[kind]))
         elif kind == "upscale":
             hint = tk.Label(drawer, bg=INPUT_BG, fg=MUTED, font=ui_font(8), anchor="w", justify="left", wraplength=360)
 
             def describe_auto():
                 if spec.get("model", "source") == "source":
                     hd_key = self.store.settings.get("upscale", DEFAULTS["upscale"])
-                    hd = _model_label(self.store.doc, self.store.settings, "upscale", hd_key)
+                    hd = _model_label(self.store.doc, "upscale", hd_key)
                     width, height = SD_SIZE
                     hint.configure(text=f"宽 ≤ {width} 且高 ≤ {height} 用 SD Compact，其余用 {hd}。")
                     hint.grid(row=row_idx + 1, column=1, sticky="w", pady=(0, 5))
@@ -996,7 +1026,8 @@ class PipelinesPage(tk.Frame):
                     filetypes=[("GLSL 着色器", "*.glsl *.hook"), ("所有文件", "*.*")],
                 )
                 if path:
-                    f_var.set(path)
+                    chosen = Path(path)
+                    f_var.set(chosen.relative_to(USERDATA).as_posix() if chosen.is_relative_to(USERDATA) else path)
                     commit_file()
 
             f_ent.bind("<FocusOut>", commit_file)
@@ -1092,7 +1123,7 @@ class PipelinesPage(tk.Frame):
     def _show_page_menu(self):
         menu = fluent_menu(self)
         menu.add_command(label="打开配置文件 (JSON)", command=lambda: os.startfile(RULES))
-        menu.add_command(label="打开模型目录", command=lambda: os.startfile(MODELS.parent))
+        menu.add_command(label="打开个人模型目录", command=lambda: os.startfile(USER_MODELS))
         menu.add_separator()
         menu.add_command(label="重新读取磁盘配置", command=self.store.reload_config)
         menu.tk_popup(self.btn_more.winfo_rootx(), self.btn_more.winfo_rooty() + self.btn_more.winfo_height() + 2)
@@ -1107,12 +1138,50 @@ class PipelinesPage(tk.Frame):
                          command=lambda: self._move_pipeline(idx, -1))
         menu.add_command(label="下移", state="normal" if idx < total - 1 else "disabled",
                          command=lambda: self._move_pipeline(idx, 1))
+        for index, node in enumerate(pipe["nodes"]):
+            if node.get("enabled", True) and "potplayer" in interpolation_players(node):
+                issue = backend_issue("vfg") if node["node"] == "rife" else ""
+                backend = "NVIDIA VFG" if node["node"] == "rife" else "RIFE"
+                label = f"PotPlayer 插帧改用 {backend}"
+                menu.add_command(label=f"{label}（本机不可用）" if issue else label,
+                                 command=lambda index=index: self._switch_potplayer_backend(pid, index))
+                break
         menu.add_separator()
         menu.add_command(label="重命名", command=lambda: self._rename_pipeline(pid))
         menu.add_command(label="复制流程", command=lambda: self._duplicate_pipeline(pid))
         menu.add_separator()
         menu.add_command(label="删除流程", command=lambda: self._delete_pipeline(pid))
         menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height() + 2)
+
+    def _switch_potplayer_backend(self, pid, index):
+        _, pipe = self._find_pipeline(pid)
+        if pipe is None or not 0 <= index < len(pipe["nodes"]):
+            return
+        nodes = pipe["nodes"]
+        node = nodes[index]
+        if "potplayer" not in interpolation_players(node):
+            return
+        previous = nodes[:]
+        if node["node"] == "rife":
+            replacement = {**node, "node": "vfg"}
+            replacement.pop("player", None)
+            if node.get("player", "all") == "all":
+                nodes[index:index + 1] = [{**node, "player": "mpv"}, replacement]
+            else:
+                nodes[index] = replacement
+        else:
+            model = node.get("model", self.store.settings.get("rife", DEFAULTS["rife"]))
+            restored = {**node, "node": "rife", "player": "potplayer", "model": model}
+            if index and nodes[index - 1] == {**restored, "player": "mpv"}:
+                nodes[index - 1:index + 1] = [{**restored, "player": "all"}]
+            else:
+                nodes[index] = restored
+        if self._commit("插帧后端已更新，重新打开视频后生效"):
+            if self.open_drawer and self.open_drawer[0:2] == ("node", pid):
+                self.open_drawer = None
+            self.refresh()
+        else:
+            nodes[:] = previous
 
     def _move_pipeline(self, idx, offset):
         pipes = self._pipelines()
@@ -1121,6 +1190,8 @@ class PipelinesPage(tk.Frame):
             pipes.insert(target, pipes.pop(idx))
             if self._commit():
                 self.refresh()
+            else:
+                pipes.insert(idx, pipes.pop(target))
 
     def _create_pipeline(self):
         name = simpledialog.askstring("新建处理流程", "输入新流程名称：", parent=self.winfo_toplevel())
@@ -1136,9 +1207,11 @@ class PipelinesPage(tk.Frame):
             "rules": [],
             "nodes": [],
         })
-        self.expanded.add(pid)
         if self._commit():
+            self.expanded.add(pid)
             self.refresh()
+        else:
+            pipes.pop()
 
     def _rename_pipeline(self, pid):
         _, pipe = self._find_pipeline(pid)
@@ -1147,9 +1220,12 @@ class PipelinesPage(tk.Frame):
         name = simpledialog.askstring("重命名流程", "输入新的流程名称：",
                                       initialvalue=pipe.get("name", pid), parent=self.winfo_toplevel())
         if name and name.strip():
+            previous = pipe["name"]
             pipe["name"] = name.strip()
             if self._commit():
                 self.refresh()
+            else:
+                pipe["name"] = previous
 
     def _duplicate_pipeline(self, pid):
         idx, pipe = self._find_pipeline(pid)
@@ -1161,22 +1237,32 @@ class PipelinesPage(tk.Frame):
         cloned["id"] = new_id
         cloned["name"] = f"{pipe.get('name', pid)} 副本"
         pipes.insert(idx + 1, cloned)
-        self.expanded.add(new_id)
         if self._commit():
+            self.expanded.add(new_id)
             self.refresh()
+        else:
+            pipes.pop(idx + 1)
 
     def _delete_pipeline(self, pid):
         idx, _ = self._find_pipeline(pid)
         if idx is None:
             return
-        self._pipelines().pop(idx)
+        pipes = self._pipelines()
+        removed = pipes.pop(idx)
+        was_active = self.store.doc.get("active_pipeline") == pid
+        if was_active:
+            self.store.doc["active_pipeline"] = "auto"
+        if not self._commit():
+            pipes.insert(idx, removed)
+            if was_active:
+                self.store.doc["active_pipeline"] = pid
+            return
         if self._draft_rule and self._draft_rule[0] == pid:
             self._draft_rule = None
         self.expanded.discard(pid)
         if self.open_drawer and self.open_drawer[1] == pid:
             self.open_drawer = None
-        if self._commit():
-            self.refresh()
+        self.refresh()
 
     def _add_rule(self, pid):
         _, pipe = self._find_pipeline(pid)
@@ -1193,19 +1279,20 @@ class PipelinesPage(tk.Frame):
             self.refresh()
         self._toggle_drawer(*key)
 
-    def _remove_rule(self, pid, r_idx):
+    def _remove_pipeline_item(self, pid, field, index):
         _, pipe = self._find_pipeline(pid)
-        if pipe is None or not (0 <= r_idx < len(pipe["rules"])):
+        if pipe is None or not (0 <= index < len(pipe[field])):
             return
-        pipe["rules"].pop(r_idx)
-        self.open_drawer = None
+        removed = pipe[field].pop(index)
         if self._commit():
+            self.open_drawer = None
             self.refresh()
+        else:
+            pipe[field].insert(index, removed)
 
     def _show_add_node_menu(self, pid, button):
         _, pipe = self._find_pipeline(pid)
-        occupied = set().union(*(RIFE_PLAYERS[node.get("player", "all")] for node in pipe["nodes"]
-                                 if node["node"] == "rife" and node.get("enabled", True)))
+        occupied = set().union(*(interpolation_players(node) for node in pipe["nodes"] if node.get("enabled", True)))
         menu = fluent_menu(self)
         for k, lbl in NODE_TYPES.items():
             if k == "rife":
@@ -1213,6 +1300,12 @@ class PipelinesPage(tk.Frame):
                 title = f"{lbl} · {RIFE_PLAYER_LABELS[scope]}" if scope in {"mpv", "potplayer"} else lbl
                 menu.add_command(label=title, state="normal" if scope else "disabled",
                                  command=lambda: self._add_node(pid, "rife", scope))
+            elif k == "vfg":
+                if "potplayer" not in occupied:
+                    menu.add_command(label=f"{lbl}（本机不可用）" if backend_issue("vfg") else lbl,
+                                     command=lambda: self._add_node(pid, "vfg"))
+            elif k in DEFAULT_REPAIR_MODELS and not self.store.doc["models"][k]:
+                menu.add_command(label=lbl, state="disabled")
             else:
                 menu.add_command(label=lbl, command=lambda kind=k: self._add_node(pid, kind))
         menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height() + 2)
@@ -1227,27 +1320,24 @@ class PipelinesPage(tk.Frame):
             rife_model = next(iter(rife_models))
         defaults = {
             "rife": {"node": "rife", "player": player, "model": rife_model,
-                     "max_fps": 75, "scene": 0.15, "enabled": True},
+                     "target_fps": DEFAULT_TARGET_FPS, "scene": 0.15, "enabled": True},
+            "vfg": {"node": "vfg", "target_fps": DEFAULT_TARGET_FPS, "scene": 0.15, "enabled": True},
             "upscale": {"node": "upscale", "model": "source", "enabled": True},
             "resize": {"node": "resize", "width": 1920, "height": 1080, "method": "spline36", "enabled": True},
             "crop": {"node": "crop", "left": 0, "top": 0, "right": 0, "bottom": 0, "enabled": True},
             "shader": {"node": "shader", "file": "identity.glsl", "enabled": True},
-            "vs": {"node": "vs", "filter": "", "args": {}, "enabled": True},
+            "vs": {"node": "vs", "filter": "", "args": {}, "enabled": False},
         }
-        pipe["nodes"].append(defaults[kind])
+        nodes = pipe["nodes"]
+        if kind in DEFAULT_REPAIR_MODELS:
+            model = next(iter(self.store.doc["models"][kind]), DEFAULT_REPAIR_MODELS[kind])
+            nodes.append({"node": kind, "model": model, "enabled": True})
+        else:
+            nodes.append(defaults[kind])
         previous_drawer = self.open_drawer
-        self.open_drawer = ("node", pid, len(pipe["nodes"]) - 1)
+        self.open_drawer = ("node", pid, len(nodes) - 1)
         if self._commit():
             self.refresh()
         else:
-            pipe["nodes"].pop()
+            nodes.pop()
             self.open_drawer = previous_drawer
-
-    def _remove_node(self, pid, idx):
-        _, pipe = self._find_pipeline(pid)
-        if pipe is None or not (0 <= idx < len(pipe["nodes"])):
-            return
-        pipe["nodes"].pop(idx)
-        self.open_drawer = None
-        if self._commit():
-            self.refresh()

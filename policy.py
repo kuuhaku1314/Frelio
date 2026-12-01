@@ -1,6 +1,5 @@
-"""Unified pipeline catalog (v3) and mpv-AnimeJaNai compiler."""
+"""Portable playback rules and mpv-AnimeJaNai compiler."""
 
-import copy
 from dataclasses import dataclass
 from fractions import Fraction
 import json
@@ -8,13 +7,15 @@ import math
 from pathlib import Path
 import re
 
-from engine import ASSETS, DATA, MODELS, RIFE
+from engine import BACKEND_LABELS, FACTORY_RULES, backend_issue, model_path
 
 
 MODES = {"auto": "自动", "original": "原画", "rife": "只插帧", "upscale": "只超分", "both": "双增强"}
+RESERVED_PIPELINE_IDS = {"auto", "original"}
 DEFAULTS = {
     "rife": "rife425", "upscale": "performance",
 }
+DEFAULT_TARGET_FPS = 60
 
 RESOLUTIONS = ((854, 480), (1280, 720), (1920, 1080), (2560, 1440), (3840, 2160))
 SD_SIZE = (1280, 720)
@@ -29,7 +30,11 @@ NUMERIC_RULE_FIELDS = {
     "fps_min", "fps_max",
 }
 
-ALLOWED_NODE_KINDS = {"rife", "upscale", "resize", "crop", "shader", "vs", "libaji"}
+MODEL_NODES = {"restore", "upscale", "temporalfix"}
+DEFAULT_REPAIR_MODELS = {"restore": "deh264", "temporalfix": "s1"}
+MAX_SLOT_MODELS = 4
+POTPLAYER_OPERATIONS = {"resize": "尺寸缩放", "crop": "画面裁剪", "shader": "vs-placebo 着色器", "vs": "自定义 VapourSynth"}
+ALLOWED_NODE_KINDS = MODEL_NODES | POTPLAYER_OPERATIONS.keys() | {"rife", "vfg"}
 
 
 @dataclass(frozen=True)
@@ -38,7 +43,6 @@ class Source:
     height: int
     fps: float
     refresh: float
-    display: str
 
 
 @dataclass(frozen=True)
@@ -66,20 +70,56 @@ def rife_filename(code):
     return f"rife_v{digits[0]}.{digits[1:3]}{suffix}.onnx"
 
 
+def registered_filename(kind, model):
+    return rife_filename(int(model["code"])) if kind == "rife" else model["file"]
+
+
+def resolve_rife(spec, models, settings):
+    key = spec.get("model", settings.get("rife", DEFAULTS["rife"]))
+    return key, models.get(key)
+
+
 def upscale_model_key(key, width, height, settings):
     if key == "source" and width <= SD_SIZE[0] and height <= SD_SIZE[1]:
         return "sd"
-    if key in {"source", "selected"}:
+    if key == "source":
         return settings.get("upscale", DEFAULTS["upscale"])
     return key
+
+
+def resolve_model(spec, models, width, height, settings):
+    kind = spec["node"]
+    if kind in DEFAULT_REPAIR_MODELS:
+        key = spec.get("model", DEFAULT_REPAIR_MODELS[kind])
+    else:
+        key = upscale_model_key(spec.get("model", "source"), width, height, settings)
+    return key, models[kind].get(key)
+
+
+def interpolation_players(node):
+    if node["node"] == "vfg":
+        return RIFE_PLAYERS["potplayer"]
+    if node["node"] == "rife":
+        return RIFE_PLAYERS.get(node.get("player", "all"))
+    return frozenset()
 
 
 def nodes_for_player(pipe, player):
     return [
         node for node in pipe["nodes"]
         if node.get("enabled", True)
-        and (node["node"] != "rife" or player in RIFE_PLAYERS[node.get("player", "all")])
+        and (node["node"] not in {"rife", "vfg"} or player in interpolation_players(node))
     ]
+
+
+def mpv_required_operation(node, width=None, height=None):
+    """Return the PotPlayer-only operation that mpv would need for this input."""
+    kind = node["node"]
+    if kind == "resize" and width is not None and width <= node["width"] and height <= node["height"]:
+        return None
+    if kind == "crop" and not any(node.get(edge, 0) for edge in ("left", "top", "right", "bottom")):
+        return None
+    return POTPLAYER_OPERATIONS.get(kind)
 
 
 def rife_ratio(node, fps, refresh):
@@ -88,47 +128,27 @@ def rife_ratio(node, fps, refresh):
     if node.get("factor") in (2, 4):
         return Fraction(node["factor"])
     target = node.get("target_fps")
-    if target is None:
-        cap = node.get("max_fps") or 150
+    cap = node.get("max_fps")
+    if target is None and cap is not None:
         hz = round(refresh) if abs(refresh - round(refresh)) < 0.02 else refresh
         target = hz / math.ceil(hz / cap) if hz > 0 else cap
         if target < fps * 1.02:
             return Fraction(1)
+    if target is None:
+        target = DEFAULT_TARGET_FPS
     if target <= fps:
         return Fraction(1)
     return Fraction(min(8, target / fps)).limit_denominator(1001)
-
-
-def _normalize_nodes(nodes):
-    """Expand a fused libaji declaration into portable RIFE and upscale nodes."""
-    result = []
-    for raw in nodes or []:
-        spec = copy.deepcopy(raw)
-        kind = spec.get("node")
-        if kind == "libaji":
-            enabled = bool(spec.get("enabled", True))
-            result.append({
-                "node": "rife",
-                "model": spec.get("rife", "selected"),
-                "factor": spec.get("factor", 2),
-                "scene": spec.get("scene", 0.15),
-                "enabled": enabled,
-            })
-            result.append({
-                "node": "upscale",
-                "model": spec.get("upscale", "source"),
-                "enabled": enabled,
-            })
-        else:
-            spec.setdefault("enabled", True)
-            result.append(spec)
-    return result
 
 
 def validate_condition_dict(conditions):
     if not isinstance(conditions, dict):
         raise ValueError("规则条件必须是对象")
     for key, value in conditions.items():
+        if key == "requires_backend":
+            if type(value) is not str or value not in BACKEND_LABELS:
+                raise ValueError("规则所需后端无效")
+            continue
         if (key not in NUMERIC_RULE_FIELDS
                 or type(value) not in {float, int}
                 or not math.isfinite(value)
@@ -142,14 +162,21 @@ def validate_condition_dict(conditions):
             raise ValueError(f"规则上限小于下限：{field}")
 
 
-def match_conditions(conditions, *, width, height, fps):
+def _match_rule(conditions, width, height, fps, player):
     fields = {"width": width, "height": height, "fps": fps}
     for key, value in conditions.items():
+        if key == "requires_backend":
+            continue
         field, boundary = key.rsplit("_", 1)
         actual = fields[field]
         if (boundary == "min" and actual < value) or (boundary == "max" and actual > value):
-            return False
-    return True
+            return False, ""
+    if required := conditions.get("requires_backend"):
+        if required == "vfg" and player != "potplayer":
+            return False, "VFG 仅支持 PotPlayer"
+        if issue := backend_issue(required):
+            return False, issue
+    return True, ""
 
 
 def format_rule_conditions(conditions):
@@ -177,6 +204,8 @@ def format_rule_conditions(conditions):
     elif f_max is not None:
         parts.append("< 58 fps" if f_max == 57.999 else f"≤ {_num(f_max)} fps")
 
+    if required := conditions.get("requires_backend"):
+        parts.append(f"{BACKEND_LABELS[required]} 可用")
     return " · ".join(parts) if parts else "匹配所有视频"
 
 
@@ -186,7 +215,7 @@ def enabled_rules(pipe):
     return [rule for rule in pipe.get("rules", []) if rule.get("enabled", True)]
 
 
-def select_pipeline(document, *, width, height, fps, override=None):
+def select_pipeline(document, *, width, height, fps, player="potplayer", override=None):
     """Unified matching engine shared by all playback frontends.
 
     - Global disabled (`enabled=False`) without manual override -> inactive (passthrough).
@@ -209,39 +238,49 @@ def select_pipeline(document, *, width, height, fps, override=None):
             return pipe, "手动选择"
         return None, f"未找到流程 {requested}，原画直通"
 
+    skipped = ""
     for pipe in pipelines:
         if not pipe.get("enabled", True):
             continue
         rules = enabled_rules(pipe)
         if not rules:
-            return pipe, "匹配所有视频"
+            return pipe, skipped + "匹配所有视频"
+        issue = ""
         for rule in rules:
-            if match_conditions(rule.get("if", {}), width=width, height=height, fps=fps):
-                rule_name = rule.get("name") or format_rule_conditions(rule.get("if", {}))
-                return pipe, rule_name
-    return None, "未匹配规则"
+            conditions = rule.get("if", {})
+            matches, unavailable = _match_rule(conditions, width, height, fps, player)
+            if matches:
+                return pipe, skipped + (rule.get("name") or format_rule_conditions(conditions))
+            issue = unavailable or issue
+        if issue:
+            skipped = f"跳过「{pipe.get('name') or pipe['id']}」（{issue}），"
+    return None, skipped + "未匹配规则"
 
 
 class Policy:
     """Validates the unified pipeline document and compiles plans for the mpv frontend."""
 
     def __init__(self, path):
-        self.document = json.loads(path.read_text(encoding="utf-8-sig"))
-        if self.document.get("schema_version") != 3:
-            raise ValueError("规则文件需要使用 schema_version 3")
-        self.models = self.document["models"]
+        self.source_bytes = path.read_bytes()
+        self.document = json.loads(self.source_bytes.decode("utf-8-sig"))
+        if self.document.get("schema_version") != 4:
+            raise ValueError("规则文件需要使用 schema_version 4")
+        template = self.document if path == FACTORY_RULES else json.loads(FACTORY_RULES.read_text(encoding="utf-8-sig"))
+        self.personal_models = {} if path == FACTORY_RULES else self.document.get("models", {})
+        if not isinstance(self.personal_models, dict):
+            raise ValueError("个人模型登记必须是对象")
+        self.models = {}
+        for kind, factory in template["models"].items():
+            personal = self.personal_models.get(kind, {})
+            if not isinstance(personal, dict):
+                raise ValueError(f"{kind} 的模型登记必须是对象")
+            self.models[kind] = {**factory, **personal}
+        self.document["models"] = self.models
         self.pipelines = self.document["pipelines"]
         self.validate()
 
-    @property
-    def profiles(self):
-        result = {"original": []}
-        for pipe in self.pipelines:
-            result[pipe["id"]] = pipe["nodes"]
-        return result
-
     def validate(self):
-        for kind in ("rife", "upscale"):
+        for kind in ("rife", "upscale", *DEFAULT_REPAIR_MODELS):
             for key, model in self.models[kind].items():
                 if not key or not isinstance(model["label"], str) or not model["label"].strip():
                     raise ValueError("模型必须有标识和名称")
@@ -260,14 +299,14 @@ class Policy:
 
         self.document.setdefault("enabled", True)
         if not isinstance(self.document["enabled"], bool):
-            self.document["enabled"] = True
+            raise ValueError("视频增强开关必须为布尔值")
 
         seen = set()
         for pipe in self.pipelines:
             if not isinstance(pipe, dict):
                 raise ValueError("流程项格式无效")
             pid = pipe.get("id")
-            if not isinstance(pid, str) or not pid.strip() or pid == "original" or pid in seen:
+            if not isinstance(pid, str) or not pid.strip() or pid in RESERVED_PIPELINE_IDS or pid in seen:
                 raise ValueError(f"无效或重复的流程标识：{pid!r}")
             seen.add(pid)
             pipe.setdefault("name", MODES.get(pid, pid))
@@ -280,24 +319,28 @@ class Policy:
             if not isinstance(pipe["rules"], list) or not isinstance(pipe["nodes"], list):
                 raise ValueError(f"流程 {pid} 的规则或节点列表格式无效")
 
-            pipe["nodes"] = _normalize_nodes(pipe["nodes"])
-            rife_players = set()
+            motion_players = set()
             for node in pipe["nodes"]:
                 if not isinstance(node, dict) or node.get("node") not in ALLOWED_NODE_KINDS:
                     raise ValueError(f"流程 {pid} 包含未知节点 {node!r}")
                 node.setdefault("enabled", True)
                 kind = node["node"]
-                if kind == "rife":
-                    players = RIFE_PLAYERS.get(node.get("player", "all"))
+                if not isinstance(node["enabled"], bool):
+                    raise ValueError(f"流程 {pid} 的节点开关必须为布尔值")
+                if kind in {"shader", "vs"} and not isinstance(node.get("args", {}), dict):
+                    raise ValueError(f"流程 {pid} 的节点参数 args 必须是对象")
+                if kind in {"rife", "vfg"}:
+                    players = interpolation_players(node)
                     if players is None:
                         raise ValueError(f"流程 {pid} 包含无效的 RIFE 播放器选项")
                     if node["enabled"]:
-                        if players & rife_players:
-                            raise ValueError(f"流程 {pid} 中，每个播放器只能启用一个 RIFE 节点")
-                        rife_players.update(players)
-                    model_key = node.get("model", "selected")
-                    if model_key not in self.models["rife"].keys() | {"selected"} and type(model_key) is not int:
-                        raise ValueError(f"流程 {pid} 的 RIFE 模型 {model_key!r} 未注册")
+                        if players & motion_players:
+                            raise ValueError(f"流程 {pid} 中，每个播放器只能启用一个插帧节点")
+                        motion_players.update(players)
+                    if kind == "rife":
+                        model_key = node.get("model", DEFAULTS["rife"])
+                        if not isinstance(model_key, str) or not model_key.strip():
+                            raise ValueError(f"流程 {pid} 的 RIFE 模型标识无效")
                     if "factor" in node and node["factor"] is not None:
                         if type(node["factor"]) is not int or node["factor"] not in (2, 4):
                             raise ValueError(f"流程 {pid} 的固定插帧倍率仅支持 2× 或 4×")
@@ -315,8 +358,12 @@ class Policy:
                         raise ValueError(f"流程 {pid} 的切镜阈值需在 (0, 1] 之间")
                 elif kind == "upscale":
                     model_key = node.get("model", "source")
-                    if model_key not in self.models["upscale"].keys() | {"source", "selected"}:
-                        raise ValueError(f"流程 {pid} 的超分模型 {model_key!r} 未注册")
+                    if not isinstance(model_key, str) or not model_key.strip():
+                        raise ValueError(f"流程 {pid} 的超分模型标识无效")
+                elif kind in DEFAULT_REPAIR_MODELS:
+                    key = node.get("model", DEFAULT_REPAIR_MODELS[kind])
+                    if not isinstance(key, str) or not key.strip():
+                        raise ValueError(f"流程 {pid} 的修复模型标识无效")
                 elif kind == "resize":
                     if node.get("width", 0) <= 0 or node.get("height", 0) <= 0:
                         raise ValueError(f"流程 {pid} 的缩放宽高必须大于零")
@@ -325,8 +372,16 @@ class Policy:
                         val = node.get(edge, 0)
                         if type(val) is not int or val < 0:
                             raise ValueError(f"流程 {pid} 的裁剪值不能为负数")
-                elif kind == "shader" and not str(node.get("file", "")).strip():
-                    raise ValueError(f"流程 {pid} 的着色器节点缺少文件路径")
+                elif kind == "shader":
+                    path = node.get("file")
+                    if not isinstance(path, str) or not path.strip():
+                        raise ValueError(f"流程 {pid} 的着色器节点缺少文件路径")
+                elif kind == "vs":
+                    name = node.get("filter", "")
+                    if name or node["enabled"]:
+                        parts = name.split(".") if isinstance(name, str) else []
+                        if len(parts) != 2 or not all(part.isidentifier() for part in parts):
+                            raise ValueError(f"流程 {pid} 的 VapourSynth 滤镜需填写 命名空间.函数，例如 std.PlaneStats")
 
             for rule in pipe["rules"]:
                 if not isinstance(rule, dict) or not isinstance(rule.get("name", ""), str):
@@ -347,19 +402,16 @@ class Policy:
             width=source.width,
             height=source.height,
             fps=source.fps,
+            player="mpv",
             override=override,
         )
         if pipe is None:
             return Plan("original", reason, (), Fraction(1))
 
-        # Internally adapt the unified node list to mpv's native AnimeJaNai slot constraints:
-        # up to 4 upscale nodes + at most 1 rife node placed at start or end.
         enabled_nodes = nodes_for_player(pipe, "mpv")
         stages, skipped = [], []
         ratio = Fraction(1)
-        rife_stage = None
-        rife_first = True
-        upscale_stages = []
+        width, height = source.width, source.height
 
         for node in enabled_nodes:
             kind = node["node"]
@@ -371,36 +423,30 @@ class Policy:
                 if target_ratio == 1:
                     skipped.append("源帧率已够，跳过插帧")
                     continue
-                key = node.get("model", "selected")
-                key = settings["rife"] if key == "selected" else key
-                models = self.models["rife"]
-                default = models.get(DEFAULTS["rife"]) or next(iter(models.values()))
-                model = models.get(key, default)
+                key, model = resolve_rife(node, self.models["rife"], settings)
+                if model is None:
+                    skipped.append(f"缺少模型登记 {key}")
+                    continue
                 code = int(model["code"])
-                if not (RIFE / rife_filename(code)).is_file():
+                if not model_path("rife", rife_filename(code)).is_file():
                     skipped.append(f"缺少 {model['label']}")
                     continue
                 ratio = target_ratio
-                rife_stage = Stage("rife", rife_filename(code), model["label"], code, node.get("scene") or 0.15)
-                rife_first = len(upscale_stages) == 0
-            elif kind == "upscale":
-                if len(upscale_stages) >= 4:
-                    skipped.append("mpv 最多串联 4 个超分节点")
+                stages.append(Stage("rife", rife_filename(code), model["label"], code, node.get("scene") or 0.15))
+            elif kind in MODEL_NODES:
+                key, model = resolve_model(node, self.models, width, height, settings)
+                if model is None:
+                    skipped.append(f"缺少模型登记 {key}")
                     continue
-                key = upscale_model_key(node.get("model", "source"), source.width, source.height, settings)
-                model = self.models["upscale"].get(key, self.models["upscale"][DEFAULTS["upscale"]])
-                if not (MODELS / model["file"]).is_file():
+                if not model_path(kind, model["file"]).is_file():
                     skipped.append(f"缺少 {model['label']}")
                     continue
-                upscale_stages.append(Stage("upscale", model["file"], model["label"]))
-            else:
-                # VapourSynth-only nodes (resize/crop/shader/vs) are silently ignored by mpv native slot.
-                continue
-
-        if rife_stage is not None:
-            stages = ([rife_stage] + upscale_stages) if rife_first else (upscale_stages + [rife_stage])
-        else:
-            stages = upscale_stages
+                stages.append(Stage(kind, model["file"], model["label"]))
+                if kind == "upscale":
+                    width *= 2
+                    height *= 2
+            elif operation := mpv_required_operation(node, width, height):
+                return Plan(pipe["id"], f"{reason} · mpv 无法执行「{operation}」，已原画直通", ())
 
         if skipped:
             reason += " · " + " · ".join(skipped)

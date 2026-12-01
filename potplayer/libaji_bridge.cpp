@@ -1,19 +1,24 @@
 #define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <windows.h>
 #include <cuda.h>
 #include <VapourSynth4.h>
 #include "aji.h"
 
-#include <array>
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <emmintrin.h>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -45,6 +50,8 @@ public:
 #define CUDA_FUNCTIONS(X) \
     X(cuInit, "cuInit") \
     X(cuDeviceGet, "cuDeviceGet") \
+    X(cuDeviceGetAttribute, "cuDeviceGetAttribute") \
+    X(cuDeviceGetName, "cuDeviceGetName") \
     X(cuDevicePrimaryCtxRetain, "cuDevicePrimaryCtxRetain") \
     X(cuDevicePrimaryCtxRelease, "cuDevicePrimaryCtxRelease_v2") \
     X(cuCtxPushCurrent, "cuCtxPushCurrent_v2") \
@@ -56,6 +63,10 @@ public:
     X(cuMemFree, "cuMemFree_v2") \
     X(cuMemAllocHost, "cuMemAllocHost_v2") \
     X(cuMemFreeHost, "cuMemFreeHost") \
+    X(cuModuleLoadData, "cuModuleLoadData") \
+    X(cuModuleUnload, "cuModuleUnload") \
+    X(cuModuleGetFunction, "cuModuleGetFunction") \
+    X(cuLaunchKernel, "cuLaunchKernel") \
     X(cuMemcpyHtoDAsync, "cuMemcpyHtoDAsync_v2") \
     X(cuMemcpyDtoHAsync, "cuMemcpyDtoHAsync_v2")
 
@@ -67,6 +78,10 @@ public:
     X(aji_rife_before_upscale, "aji_rife_before_upscale") \
     X(aji_infer_rife_ids, "aji_infer_rife_ids") \
     X(aji_infer, "aji_infer") \
+    X(aji_temporal_radius, "aji_temporal_radius") \
+    X(aji_temporal_reset, "aji_temporal_reset") \
+    X(aji_ingest, "aji_ingest") \
+    X(aji_infer_seq, "aji_infer_seq") \
     X(aji_last_error, "aji_last_error") \
     X(aji_destroy, "aji_destroy")
 
@@ -291,11 +306,29 @@ void unpackP010(const VSAPI *vs, const Surface &surface, VSFrame *frame) {
     }
 }
 
+#include "vfg_backend.h"
+
 struct Upload {
     Surface image;
     const VSFrame *frame = nullptr;
     int64_t id = -1;
 };
+
+struct ColorInfo {
+    int matrix, range, siting;
+    int64_t chroma;
+};
+
+ColorInfo frameColor(const VSAPI *vs, const VSFrame *frame) {
+    const auto *props = vs->getFramePropertiesRO(frame);
+    const auto matrix = property(vs, props, "_Matrix", 1);
+    const auto range = property(vs, props, "_Range", -1);
+    const bool full = range >= 0 ? range == 1 : property(vs, props, "_ColorRange", 1) == 0;
+    const auto chroma = property(vs, props, "_ChromaLocation", 0);
+    return {matrix == 9 ? AJI_MATRIX_BT2020 : (matrix == 5 || matrix == 6 ? AJI_MATRIX_BT601 : AJI_MATRIX_BT709),
+            full ? AJI_RANGE_FULL : AJI_RANGE_LIMITED,
+            chroma == 1 ? AJI_SITING_CENTER : (chroma == 2 ? AJI_SITING_TOPLEFT : AJI_SITING_LEFT), chroma};
+}
 
 struct Filter {
     const VSAPI *vs;
@@ -303,14 +336,20 @@ struct Filter {
     VSVideoInfo input{}, output{};
     int ratioNum = 1;
     int ratioDen = 1;
-    std::string library, config, models, rife, rifeModel, upscale, stats;
+    std::string library, config, models, rife, rifeModel, stats, vfgPath, evidence;
+    std::vector<std::string> spatialModels;
     Cuda cuda;
     Aji aji;
+    int deviceOrdinal = 0;
     CUdevice device = 0;
     CUcontext context = nullptr;
     CUstream stream = nullptr;
     aji_ctx *session = nullptr;
-    std::array<Upload, 4> uploads;
+    std::unique_ptr<VideoFrameGeneration> vfg;
+    bool vfgConfirmed = false;
+    std::vector<Upload> uploads;
+    int temporalRadius = 0;
+    int lastCenter = -1, lastIngested = -1;
     size_t nextUpload = 0;
     int64_t nextId = 0;
     Surface midpoint, result;
@@ -327,6 +366,7 @@ struct Filter {
             return;
         if (cuda.cuCtxPushCurrent(context) == CUDA_SUCCESS) {
             if (stream) cuda.cuStreamSynchronize(stream);
+            vfg.reset();
             if (session) aji.aji_destroy(&session);
             for (auto &upload : uploads) upload.image.release(cuda);
             midpoint.release(cuda);
@@ -343,14 +383,8 @@ struct Filter {
         return message ? message : "libaji returned no details";
     }
 
-    void open() {
-        cuda.open();
+    void openAji() {
         aji.open(library);
-        check(cuda.cuInit(0), "Initializing CUDA");
-        check(cuda.cuDeviceGet(&device, 0), "Selecting CUDA device 0");
-        check(cuda.cuDevicePrimaryCtxRetain(&context, device), "Retaining the CUDA context");
-        CurrentContext current(cuda, context);
-        check(cuda.cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING), "Creating the inference stream");
         aji_create_params params{};
         params.api_version = AJI_API_VERSION;
         params.cuda_context = context;
@@ -367,26 +401,53 @@ struct Filter {
         // A RIFE-only chain returns 0 because there is no spatial processing.
         if (aji.aji_configure(session, input.width, input.height, fps, &width, &height) < 0)
             throw std::runtime_error("Configuring libaji: " + lastError());
+        if (aji.aji_temporal_radius(session) != temporalRadius)
+            throw std::runtime_error("The model's temporal window does not match the configured node");
         int numerator = 0, denominator = 0;
         const bool hasRife = aji.aji_rife_factor(session, &numerator, &denominator) == 1;
         if (hasRife != !rifeModel.empty() || width != output.width || height != output.height ||
             (hasRife && (denominator <= 0 ||
              static_cast<int64_t>(numerator) * ratioDen != static_cast<int64_t>(denominator) * ratioNum ||
-             (!upscale.empty() && aji.aji_rife_before_upscale(session) != 1))))
+             (!spatialModels.empty() && aji.aji_rife_before_upscale(session) != 1))))
             throw std::runtime_error("Unexpected libaji output size or interpolation rate");
         const char *log = aji.aji_current_log(session);
-        const std::string evidence = log ? log : "";
-        for (const auto *model : {&rifeModel, &upscale})
-            if (!model->empty() && evidence.find("Native kernels: " + *model + " (") == std::string::npos)
-                throw std::runtime_error("Native CUDA kernel unavailable for " + *model);
-        const int pixelFormat = input.format.bitsPerSample == 10 ? AJI_FMT_P010 : AJI_FMT_NV12;
+        evidence = log ? log : "";
+        auto requireKernel = [&](const std::string &model) {
+            if (evidence.find("Native kernels: " + model + " (") == std::string::npos)
+                throw std::runtime_error("Native CUDA kernel unavailable for " + model);
+        };
+        if (!rifeModel.empty()) requireKernel(rifeModel);
+        for (const auto &model : spatialModels) requireKernel(model);
+    }
+
+    void open() {
+        cuda.open();
+        check(cuda.cuInit(0), "Initializing CUDA");
+        check(cuda.cuDeviceGet(&device, deviceOrdinal), "Selecting the requested CUDA device");
+        check(cuda.cuDevicePrimaryCtxRetain(&context, device), "Retaining the CUDA context");
+        CurrentContext current(cuda, context);
+        check(cuda.cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING), "Creating the inference stream");
+        if (!rifeModel.empty() || !spatialModels.empty())
+            openAji();
+        const bool tenBit = input.format.bitsPerSample == 10;
+        if (!vfgPath.empty()) {
+            vfg = std::make_unique<VideoFrameGeneration>(cuda, stream);
+            vfg->open(std::filesystem::u8path(vfgPath), device, input.width, input.height, tenBit);
+            if (evidence.empty()) {
+                char name[256]{};
+                check(cuda.cuDeviceGetName(name, sizeof(name), device), "Reading the NVIDIA VFG device name");
+                evidence = std::string("GPU: ") + name + "\n";
+            }
+        }
+        const int pixelFormat = tenBit ? AJI_FMT_P010 : AJI_FMT_NV12;
+        uploads.resize(temporalRadius ? 2 * temporalRadius + 1 : 4);
         for (auto &upload : uploads)
             upload.image.create(cuda, input.width, input.height, pixelFormat, true);
-        if (hasRife)
-            midpoint.create(cuda, input.width, input.height, pixelFormat, upscale.empty());
-        if (!upscale.empty())
+        if (ratioNum != ratioDen)
+            midpoint.create(cuda, input.width, input.height, pixelFormat, spatialModels.empty());
+        if (!spatialModels.empty())
             result.create(cuda, output.width, output.height, pixelFormat, true);
-        writeStats(evidence);
+        if (!temporalRadius) writeStats(evidence);
         ready = true;
     }
 
@@ -431,63 +492,128 @@ struct Filter {
         return entry;
     }
 
-    void render(const VSFrame *a, const VSFrame *b, double time, VSFrame *destination) {
+    int windowEnd(int n) const { return n + std::min(temporalRadius, input.numFrames - n - 1); }
+
+    void inferSequence(int n, VSFrameContext *requests, const aji_frame &out) {
+        if (n != lastCenter + 1) {
+            aji.aji_temporal_reset(session);
+            lastIngested = -1;
+        }
+        const int last = windowEnd(n);
+        const auto free = [this](const VSFrame *f) { vs->freeFrame(f); };
+        for (int i = std::max(n - temporalRadius, lastIngested + 1); i <= last; ++i) {
+            std::unique_ptr<const VSFrame, decltype(free)> frame(vs->getFrameFilter(i, source, requests), free);
+            const auto color = frameColor(vs, frame.get());
+            const auto image = upload(frame.get()).image.describe(color.matrix, color.range, color.siting);
+            if (aji.aji_ingest(session, &image, i, stream) != AJI_OK)
+                throw std::runtime_error("Ingesting temporal frame: " + lastError());
+        }
+        if (aji.aji_infer_seq(session, n, &out, stream) != AJI_OK)
+            throw std::runtime_error("Temporal inference: " + lastError());
+        lastCenter = n;
+        lastIngested = last;
+    }
+
+    void render(const VSFrame *a, const VSFrame *b, double time, int index, VSFrameContext *requests,
+                VSFrame *destination) {
         CurrentContext current(cuda, context);
-        const auto *properties = vs->getFramePropertiesRO(a);
-        const auto matrixValue = property(vs, properties, "_Matrix", 1);
-        const int matrix = matrixValue == 9 ? AJI_MATRIX_BT2020 :
-                           (matrixValue == 5 || matrixValue == 6 ? AJI_MATRIX_BT601 : AJI_MATRIX_BT709);
-        const auto rangeValue = property(vs, properties, "_Range", -1);
-        const bool fullRange = rangeValue >= 0 ? rangeValue == 1 : property(vs, properties, "_ColorRange", 1) == 0;
-        const int range = fullRange ? AJI_RANGE_FULL : AJI_RANGE_LIMITED;
-        const auto chroma = property(vs, properties, "_ChromaLocation", 0);
-        const int siting = chroma == 1 ? AJI_SITING_CENTER :
-                           (chroma == 2 ? AJI_SITING_TOPLEFT : AJI_SITING_LEFT);
+        const auto [matrix, range, siting, chroma] = frameColor(vs, a);
         auto outputChroma = chroma;
+        const bool firstTemporal = temporalRadius && lastCenter < 0;
         try {
             const auto &left = upload(a);
             CUdeviceptr download = left.image.device;
             auto work = left.image.describe(matrix, range, siting);
             if (b) {
                 const auto &right = upload(b, &left);
-                const auto next = right.image.describe(matrix, range, siting);
-                const auto interpolated = midpoint.describe(matrix, range, AJI_SITING_LEFT);
-                const int code = aji.aji_infer_rife_ids(session, &work, left.id, &next, right.id,
-                                                       time, &interpolated, stream, 0);
-                if (code == AJI_OK) {
-                    work = interpolated;
+                if (vfg) {
+                    vfg->interpolate(left.image, left.id, right.image, right.id, midpoint,
+                                     static_cast<float>(time), matrix, range, chroma);
+                    work = midpoint.describe(matrix, range, AJI_SITING_CENTER);
                     download = midpoint.device;
-                    outputChroma = 0;
-                } else if (code != AJI_SCENE) {
-                    throw std::runtime_error("RIFE: " + lastError());
+                    outputChroma = 1;
+                } else {
+                    const auto next = right.image.describe(matrix, range, siting);
+                    const auto interpolated = midpoint.describe(matrix, range, AJI_SITING_LEFT);
+                    const int code = aji.aji_infer_rife_ids(session, &work, left.id, &next, right.id,
+                                                           time, &interpolated, stream, 0);
+                    if (code == AJI_OK) {
+                        work = interpolated;
+                        download = midpoint.device;
+                        outputChroma = 0;
+                    } else if (code != AJI_SCENE) {
+                        throw std::runtime_error("RIFE: " + lastError());
+                    }
                 }
             }
-            if (!upscale.empty()) {
+            if (!spatialModels.empty()) {
                 const auto out = result.describe(matrix, range, AJI_SITING_LEFT);
-                if (aji.aji_infer(session, &work, &out, stream) != AJI_OK)
+                if (temporalRadius)
+                    inferSequence(index, requests, out);
+                else if (aji.aji_infer(session, &work, &out, stream) != AJI_OK)
                     throw std::runtime_error("AnimeJaNai: " + lastError());
                 download = result.device;
                 outputChroma = 0;
             }
-            auto &target = upscale.empty() ? midpoint : result;
+            auto &target = spatialModels.empty() ? midpoint : result;
             check(cuda.cuMemcpyDtoHAsync(target.host, download, target.size(), stream),
                   "Downloading output frame");
             check(cuda.cuStreamSynchronize(stream), "Completing the output frame");
+            if (firstTemporal) writeStats(evidence);
+            if (b && vfg && !vfgConfirmed) {
+                vfgConfirmed = true;
+                evidence += "\nNative kernels: nvidia_vfg (NVIDIA VFX SDK, Medium, ";
+                evidence += input.format.bitsPerSample == 10 ? "RGB10A2)\n" : "RGBA8)\n";
+                writeStats(evidence);
+            }
             if (target.format == AJI_FMT_P010)
                 unpackP010(vs, target, destination);
             else
                 unpack(vs, target, destination);
         } catch (...) {
             cuda.cuStreamSynchronize(stream);
+            if (temporalRadius) {
+                aji.aji_temporal_reset(session);
+                lastCenter = lastIngested = -1;
+            }
             throw;
         }
         vs->mapSetInt(vs->getFramePropertiesRW(destination), "_ChromaLocation", outputChroma, maReplace);
     }
 
-    void setDuration(VSFrame *destination) const {
+    static constexpr int64_t clockRate = 10'000'000; // DirectShow reference time, in 100 ns ticks.
+
+    int64_t durationTicks(const VSFrame *frame) const {
+        const auto *props = vs->getFramePropertiesRO(frame);
+        const auto num = property(vs, props, "_DurationNum", 0);
+        const auto den = property(vs, props, "_DurationDen", 0);
+        const long double seconds = num > 0 && den > 0 ? static_cast<long double>(num) / den
+                                                      : static_cast<long double>(input.fpsDen) / input.fpsNum;
+        const auto ticks = seconds * clockRate;
+        if (ticks >= std::numeric_limits<int64_t>::max() / 2)
+            throw std::runtime_error("Source frame duration exceeds the supported timestamp range");
+        return std::max<int64_t>(1, std::llround(ticks));
+    }
+
+    int64_t fractionOf(int64_t ticks, int phase) const {
+        return ticks / ratioNum * phase + ((ticks % ratioNum) * phase + ratioNum / 2) / ratioNum;
+    }
+
+    void setTiming(VSFrame *destination, const VSFrame *a, const VSFrame *b, int phase, int endPhase) const {
+        const auto interval = durationTicks(a);
+        const auto offset = fractionOf(interval, phase);
+        // A non-integer FPS ratio can put the next output boundary in the following source interval.
+        const auto end = endPhase <= ratioNum ? fractionOf(interval, endPhase)
+                                             : interval + fractionOf(durationTicks(b), endPhase - ratioNum);
+        const auto duration = std::max<int64_t>(1, end - offset);
+        const auto divisor = std::gcd(duration, clockRate);
         auto *props = vs->getFramePropertiesRW(destination);
-        vs->mapSetInt(props, "_DurationNum", output.fpsDen, maReplace);
-        vs->mapSetInt(props, "_DurationDen", output.fpsNum, maReplace);
+        vs->mapSetInt(props, "_DurationNum", duration / divisor, maReplace);
+        vs->mapSetInt(props, "_DurationDen", clockRate / divisor, maReplace);
+        int error = 0;
+        const auto start = vs->mapGetFloat(vs->getFramePropertiesRO(a), "_AbsoluteTime", 0, &error);
+        if (!error && std::isfinite(start))
+            vs->mapSetFloat(props, "_AbsoluteTime", start + static_cast<double>(offset) / clockRate, maReplace);
     }
 };
 
@@ -498,8 +624,11 @@ const VSFrame *VS_CC getFrame(int n, int reason, void *data, void **, VSFrameCon
     const int index = static_cast<int>(position / filter.ratioNum);
     const int phase = static_cast<int>(position % filter.ratioNum);
     const bool hasNext = phase && index + 1 < filter.input.numFrames;
+    const int endPhase = n == filter.output.numFrames - 1 ? (filter.input.numFrames - index) * filter.ratioNum
+                                                         : phase + filter.ratioDen;
     if (reason == arInitial) {
-        vs->requestFrameFilter(index, filter.source, frame);
+        for (int i = std::max(0, index - filter.temporalRadius); i <= filter.windowEnd(index); ++i)
+            vs->requestFrameFilter(i, filter.source, frame);
         if (hasNext)
             vs->requestFrameFilter(index + 1, filter.source, frame);
         return nullptr;
@@ -513,13 +642,17 @@ const VSFrame *VS_CC getFrame(int n, int reason, void *data, void **, VSFrameCon
         const bool interpolate = hasNext &&
             property(vs, vs->getFramePropertiesRO(a.get()), "_SceneChangeNext", 0) != 1;
         std::unique_ptr<const VSFrame, decltype(free)> b(
-            interpolate ? vs->getFrameFilter(index + 1, filter.source, frame) : nullptr, free);
-        const bool copy = filter.upscale.empty() && !interpolate;
+            hasNext && (interpolate || endPhase > filter.ratioNum)
+                ? vs->getFrameFilter(index + 1, filter.source, frame) : nullptr, free);
+        const bool copy = filter.spatialModels.empty() && !interpolate;
         std::unique_ptr<VSFrame, decltype(free)> out(copy ? vs->copyFrame(a.get(), core) :
             vs->newVideoFrame(&filter.output.format, filter.output.width, filter.output.height, a.get(), core), free);
         if (!copy)
-            filter.render(a.get(), b.get(), static_cast<double>(phase) / filter.ratioNum, out.get());
-        filter.setDuration(out.get());
+            filter.render(a.get(), interpolate ? b.get() : nullptr,
+                          static_cast<double>(phase) / filter.ratioNum, index, frame, out.get());
+        // Spatial-only processing inherits each source frame's timing.
+        if (filter.ratioNum != filter.ratioDen)
+            filter.setTiming(out.get(), a.get(), b.get(), phase, endPhase);
         return out.release();
     } catch (const std::exception &error) {
         filter.writeStats(std::string("Native CUDA failed: ") + error.what());
@@ -544,20 +677,34 @@ void VS_CC create(const VSMap *in, VSMap *out, void *, VSCore *core, const VSAPI
             f.subSamplingW != 1 || f.subSamplingH != 1 || info.width <= 0 || info.height <= 0 ||
             info.width % 2 || info.height % 2 || info.fpsNum <= 0 || info.fpsDen <= 0)
             throw std::runtime_error("libaji requires constant-size 8-bit or 10-bit YUV420 with a known source FPS");
-        auto getText = [&](const char *key) {
+        auto getText = [&](const char *key, int index = 0) {
             int error = 0;
-            const char *value = vs->mapGetData(in, key, 0, &error);
+            const char *value = vs->mapGetData(in, key, index, &error);
             return error ? std::string() : std::string(value);
         };
         filter->rifeModel = getText("rife_model");
-        filter->upscale = getText("upscale");
-        if (filter->rifeModel.empty() && filter->upscale.empty())
-            throw std::runtime_error("libaji needs a RIFE or an upscale model");
+        const int spatialCount = vs->mapNumElements(in, "upscale");
+        if (spatialCount > 4)
+            throw std::runtime_error("A native slot accepts up to four spatial models");
+        for (int i = 0; i < spatialCount; ++i)
+            filter->spatialModels.push_back(getText("upscale", i));
+        filter->vfgPath = getText("vfg");
+        const auto ordinal = property(vs, in, "device", 0);
+        if (ordinal < 0 || ordinal > std::numeric_limits<int>::max())
+            throw std::runtime_error("Invalid CUDA device ordinal");
+        filter->deviceOrdinal = static_cast<int>(ordinal);
+        const bool motion = !filter->rifeModel.empty() || !filter->vfgPath.empty();
+        const auto radius = property(vs, in, "temporal_radius", 0);
+        if (radius < 0 || radius > 3 * static_cast<int>(filter->spatialModels.size()) || (motion && radius))
+            throw std::runtime_error("Invalid native temporal window");
+        filter->temporalRadius = static_cast<int>(radius);
+        if ((!motion && filter->spatialModels.empty()) || (!filter->rifeModel.empty() && !filter->vfgPath.empty()))
+            throw std::runtime_error("Choose one interpolation backend, spatial models, or both");
         const auto num = property(vs, in, "ratio_num", 1);
         const auto den = property(vs, in, "ratio_den", 1);
         if (den <= 0 || den > 1001 || num < den || num > 8 * den ||
-            (filter->rifeModel.empty() ? num != den : num == den))
-            throw std::runtime_error("Invalid RIFE fps ratio");
+            (motion ? num == den : num != den))
+            throw std::runtime_error("Invalid interpolation FPS ratio");
         const auto frames = (static_cast<int64_t>(info.numFrames) * num + den / 2) / den;
         if (frames > std::numeric_limits<int>::max() ||
             info.fpsNum > std::numeric_limits<int64_t>::max() / num ||
@@ -571,15 +718,20 @@ void VS_CC create(const VSMap *in, VSMap *out, void *, VSCore *core, const VSAPI
         const auto common = std::gcd(filter->output.fpsNum, filter->output.fpsDen);
         filter->output.fpsNum /= common;
         filter->output.fpsDen /= common;
-        if (!filter->upscale.empty()) {
-            filter->output.width *= 2;
-            filter->output.height *= 2;
-        }
+        const auto scale = property(vs, in, "spatial_scale", filter->spatialModels.empty() ? 1 : 2);
+        if (scale < 1 || scale > (1 << filter->spatialModels.size()) || (scale & (scale - 1)) ||
+            info.width > std::numeric_limits<int>::max() / scale ||
+            info.height > std::numeric_limits<int>::max() / scale)
+            throw std::runtime_error("Invalid spatial output scale");
+        filter->output.width *= static_cast<int>(scale);
+        filter->output.height *= static_cast<int>(scale);
         filter->library = getText("library");
         filter->config = getText("config");
         filter->models = getText("models");
         filter->rife = getText("rife");
         filter->stats = getText("stats");
+        if ((!filter->vfgPath.empty() || filter->temporalRadius) && !property(vs, in, "probe", 0))
+            filter->ensureOpen();
         const VSFilterDependency dependency{filter->source, rpGeneral};
         vs->createVideoFilter(out, "LibAji", &filter->output, getFrame, freeFilter, fmParallelRequests,
                               &dependency, 1, filter.get(), core);
@@ -593,8 +745,8 @@ void VS_CC create(const VSMap *in, VSMap *out, void *, VSCore *core, const VSAPI
 
 VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin *plugin, const VSPLUGINAPI *api) {
     api->configPlugin("org.frelio.libaji", "frelio_aji", "Frelio AnimeJaNai",
-                      VS_MAKE_VERSION(1, 1), VAPOURSYNTH_API_VERSION, 0, plugin);
+                      VS_MAKE_VERSION(1, 2), VAPOURSYNTH_API_VERSION, 0, plugin);
     api->registerFunction("Native", "clip:vnode;library:data;config:data;models:data;rife:data;"
-                          "upscale:data:opt;rife_model:data:opt;stats:data:opt;ratio_num:int:opt;ratio_den:int:opt;",
+                          "upscale:data[]:opt;spatial_scale:int:opt;temporal_radius:int:opt;rife_model:data:opt;vfg:data:opt;device:int:opt;probe:int:opt;stats:data:opt;ratio_num:int:opt;ratio_den:int:opt;",
                           "clip:vnode;", create, nullptr, plugin);
 }

@@ -1,7 +1,12 @@
-param([switch]$SkipBuild)
+param([switch]$SkipBuild, [string]$VfgWheel)
 
 $ErrorActionPreference = 'Stop'
 $project = Split-Path $PSScriptRoot -Parent
+$name = 'Frelio-Windows-x64'
+$vfgRuntime = 'build/third-party/nvidia-vfg/runtime'
+if (-not $SkipBuild -or $VfgWheel) {
+    & (Join-Path $project 'tools/Prepare-NvidiaVfgRuntime.ps1') -Wheel $VfgWheel
+}
 if (-not $SkipBuild) {
     & (Join-Path $project 'tools/Build-LibAji.ps1')
     & (Join-Path $project 'tools/Build-PotPlayerFilter.ps1')
@@ -11,8 +16,8 @@ if (-not $SkipBuild) {
 $release = (New-Item -ItemType Directory -Force (Join-Path $project 'build/release')).FullName
 $stage = (New-Item -ItemType Directory (Join-Path $release "stage-$([guid]::NewGuid().ToString('N'))")).FullName
 $payload = (New-Item -ItemType Directory (Join-Path $stage 'Frelio')).FullName
-$archive = Join-Path $release 'Frelio-Windows-x64.zip'
-$pending = Join-Path $stage 'Frelio-Windows-x64.zip'
+$archive = Join-Path $release "$name.zip"
+$pending = Join-Path $stage "$name.zip"
 
 function Copy-ReleaseFile([string]$source, [string]$relativeTarget = $source) {
     $target = Join-Path $payload $relativeTarget
@@ -21,10 +26,17 @@ function Copy-ReleaseFile([string]$source, [string]$relativeTarget = $source) {
 }
 
 try {
+    $vsRoot = Join-Path $project 'runtime/vapoursynth'
+    $python = Join-Path $vsRoot 'python.exe'
+    $vsscript = Join-Path $vsRoot 'Lib/site-packages/vapoursynth/vsscript.dll'
+    if (-not (Test-Path -LiteralPath $python) -or -not (Test-Path -LiteralPath $vsscript)) {
+        throw 'Prepare the portable runtime with tools/Prepare-VapourSynthRuntime.ps1 before packaging.'
+    }
     Copy-ReleaseFile 'build/package/Frelio/Frelio.exe' 'Frelio.exe'
     Copy-Item -LiteralPath (Join-Path $project 'build/package/Frelio/app-libs') -Destination $payload -Recurse
     $files = @(
-        'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'LICENSES/avisynth_filter.txt',
+        'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'LICENSES/avisynth_filter.txt', 'LICENSES/CC-BY-4.0.txt',
+        'LICENSES/vs_temporalfix.txt',
         'animejanai.py', 'engine.py', 'policy.py', 'rules.json', 'mpv/frelio.lua',
         'docs/PIPELINE.md', 'docs/BUILD.md',
         'potplayer/config.py', 'potplayer/display.py', 'potplayer/frelio.vpy', 'potplayer/pipeline.py',
@@ -34,25 +46,71 @@ try {
         'data/potplayer/external-filter/LICENSE.txt'
     )
     foreach ($file in $files) { Copy-ReleaseFile $file }
+    foreach ($folder in 'onnx', 'rife') {
+        New-Item -ItemType Directory -Force (Join-Path $payload "userdata/models/$folder") | Out-Null
+    }
+    $vfgFiles = @(
+        'frelio-vfg-color.fatbin', 'libs/NVVideoEffects.dll', 'libs/nvVFXVideoFrameGeneration.dll',
+        'libs/NVCVImage.dll', 'libs/cudart64_12.dll', 'libs/nvngxruntime.dll',
+        'licenses/NVIDIA-Open-Model-License-Agreements-24-10-2025.pdf',
+        'licenses/NVIDIA-Software-License-Agreement-2025.05.05.pdf',
+        'licenses/product-specific-terms-for-nvidia-ai-products-2025.05.05.pdf',
+        'licenses/THIRD_PARTY.md', 'licenses/ThirdPartyLicenses_VFX_SDK.txt'
+    )
+    foreach ($file in $vfgFiles) {
+        Copy-ReleaseFile "$vfgRuntime/$file" "runtime/nvidia-vfg/$file"
+    }
     $shaderPlugin = 'data/potplayer/libvs_placebo.dll'
     if (Test-Path -LiteralPath (Join-Path $project $shaderPlugin)) { Copy-ReleaseFile $shaderPlugin }
 
-    $filters = @{ inference = @('.dll', '.txt'); onnx = @('.onnx'); rife = @('.onnx') }
-    foreach ($folder in $filters.Keys) {
-        $relative = "runtime/animejanai/$folder"
-        Get-ChildItem -LiteralPath (Join-Path $project $relative) -File | ForEach-Object {
-            if ($_.Extension -in $filters[$folder]) { Copy-ReleaseFile "$relative/$($_.Name)" }
+    $catalog = (Get-Content -Raw -LiteralPath (Join-Path $project 'rules.json') -Encoding UTF8 | ConvertFrom-Json).models
+    $onnx = (New-Item -ItemType Directory -Force (Join-Path $payload 'runtime/animejanai/onnx')).FullName
+    $restoreName = $catalog.restore.deh264.file
+    $temporalName = $catalog.temporalfix.s1.file
+    $downloads = @{
+        $restoreName = @{
+            uri = "https://github.com/NevermindNilas/TAS-Models-Host/releases/download/main/$restoreName"
+            hash = 'EB53169FEBCE716D732842B5B575B7D2666ED1A9F6A2C088CE6EA1DC2C985D24'
+        }
+        $temporalName = @{
+            uri = "https://raw.githubusercontent.com/the-database/mpv-AnimeJaNai/3.12.6/BuildMpvUpscale2xAnimeJaNai/mpv-upscale-2x_animejanai/animejanai/onnx/$temporalName"
+            hash = '90DEED0D4B672C918E112A760107455A9A1689DB22B5B45311B23953AB3DD35F'
         }
     }
+    $models = foreach ($kind in 'upscale', 'restore', 'temporalfix') { $catalog.$kind.PSObject.Properties.Value }
+    foreach ($model in $models) {
+        $file = $model.file
+        $source = Join-Path $project "runtime/animejanai/onnx/$file"
+        $target = Join-Path $onnx $file
+        $asset = $downloads[$file]
+        if ($asset -and -not (Test-Path -LiteralPath $source)) {
+            Invoke-WebRequest -UseBasicParsing -Uri $asset.uri -OutFile $target
+        } else {
+            Copy-Item -LiteralPath $source -Destination $target
+        }
+        if ($asset -and (Get-FileHash -LiteralPath $target).Hash -ne $asset.hash) {
+            throw "Unexpected SHA256 for $file."
+        }
+    }
+    $rifeCodes = @($catalog.rife.PSObject.Properties.Value | ForEach-Object { $_.code })
+    $modelNames = @'
+import sys
+sys.path.insert(0, sys.argv[1])
+from policy import rife_filename
+for code in sys.argv[2:]:
+    print(rife_filename(int(code)))
+'@
+    $rifeNames = & $python -c $modelNames $project @rifeCodes
+    if ($LASTEXITCODE -ne 0) { throw 'Could not read the bundled RIFE model list.' }
+    foreach ($file in $rifeNames) { Copy-ReleaseFile "runtime/animejanai/rife/$file" }
+    Get-ChildItem -LiteralPath (Join-Path $project 'runtime/animejanai/inference') -File | ForEach-Object {
+        if ($_.Extension -in '.dll', '.txt') { Copy-ReleaseFile "runtime/animejanai/inference/$($_.Name)" }
+    }
 
-    # Bundle portable Python 3.13 + VapourSynth R77 runtime when prepared (zero-install PotPlayer support)
-    $vsRoot = Join-Path $project 'runtime/vapoursynth'
-    if (Test-Path -LiteralPath (Join-Path $vsRoot 'Lib/site-packages/vapoursynth/vsscript.dll')) {
-        Get-ChildItem -LiteralPath $vsRoot -Recurse -File | ForEach-Object {
-            if ($_.FullName -notmatch '\\__pycache__\\' -and $_.Extension -ne '.pdb') {
-                $rel = $_.FullName.Substring($project.Length + 1).Replace('\', '/')
-                Copy-ReleaseFile $rel
-            }
+    Get-ChildItem -LiteralPath $vsRoot -Recurse -File | ForEach-Object {
+        if ($_.FullName -notmatch '\\__pycache__\\' -and $_.Extension -ne '.pdb') {
+            $rel = $_.FullName.Substring($project.Length + 1).Replace('\', '/')
+            Copy-ReleaseFile $rel
         }
     }
 

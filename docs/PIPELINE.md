@@ -1,10 +1,10 @@
-# 流程接口 v1
+# 处理流程与模型
 
 Frelio 将源信息和屏幕信息解析成播放计划。`policy.py` 负责选择规则和模型，`animejanai.py` 将计划编译成 AnimeJaNai 槽位并解释原生统计。PotPlayer 的滤镜和 mpv 中的 `mpv/frelio.lua` 分别读取规则。解码、计算和呈现均在播放器链路中完成。
 
 | 接口 | 输入 | 输出 |
 | --- | --- | --- |
-| 规则解析 | `Source(width, height, fps, refresh, display)`、播放模式、用户设置 | `Plan(profile, reason, stages, ratio)` |
+| 规则解析 | `Source(width, height, fps, refresh)`、播放模式、用户设置 | `Plan(profile, reason, stages, ratio)` |
 | 原生槽位编译 | 计划、推理偏好、槽位 ID | 独立会话的 `animejanai.conf` |
 | mpv 滤镜控制 | 当前视频规格、播放计划 | 挂载或移除 `@frelio_aji` |
 | 运行状态 | 当前槽位的原生统计 | 按节点返回 `cuda-native`、`unavailable`、`pending` 或 `inactive` |
@@ -13,54 +13,62 @@ Frelio 将源信息和屏幕信息解析成播放计划。`policy.py` 负责选�
 
 ## 统一流程配置
 
-mpv 与 PotPlayer 共用 `data/rules.json` 中的流程和模型。配置使用 `schema_version: 3`，初始模板位于仓库根目录的 `rules.json`。
+mpv 与 PotPlayer 共用 `userdata/rules.json`。根目录的 `rules.json` 提供当前发行版的模型清单和首次使用的流程模板。个人配置使用 `schema_version: 4`，其中的 `models` 保存自定义登记。播放器按节点类型和模型 ID 合并模型，按个人配置中的顺序选择和执行流程。
+
+升级时将整个 `userdata/` 文件夹放到新目录的 `Frelio.exe` 旁边。选中的模型缺少登记或 ONNX 时，播放状态会给出原因，节点保留在原位。 [升级到新目录](../README.md#升级到新目录)
 
 - `models.rife` 用上游版本码选择对应的 RIFE ONNX。`models.upscale` 用模型目录内的 ONNX 文件名注册超分模型。
 - `pipelines` 是有序流程数组，每条流程包含 `id`、`name`、`enabled`（流程开关）、`rules_enabled`（规则集开关）、`rules`（附属准入规则数组，每条含 `name`、`enabled`、`if`）与 `nodes`（有序逻辑节点数组）。
 - 「处理流程」的匹配条件可分别配置源视频宽度、高度和帧率。尺寸预设仅填入宽高范围，上下限都包含边界。
-- `rife` 节点可选 `factor`（固定 `2`× / `4`×）、`target_fps`（固定输出目标）或 `max_fps`（按屏幕刷新率整数分频，取不超过上限的最高帧率）。固定输出目标低于源帧率时保留源帧率。每个播放器在一个流程中最多启用一个 RIFE，可配置 `scene`、`model` 和 `player`（`all`、`mpv` 或 `potplayer`）。
+- 每条规则可选 `if.requires_backend`。`animejanai` 检查 CUDA 显卡和 AnimeJaNai 运行库，`vfg` 还要求使用 PotPlayer 以及支持 VFG 的设备和运行库。省略时仅使用片源条件。所需后端不可用时继续按列表匹配，手动选定流程时直接执行该流程，并显示各节点的实际状态。
+- `rife` 节点默认固定 60 fps，可选 `factor`（固定 `2`× / `4`×）、`target_fps`（固定输出目标）或 `max_fps`（按屏幕刷新率整数分频，取不超过上限的最高帧率）。固定输出目标低于源帧率时保留源帧率。每个播放器在一个流程中最多启用一个 RIFE，可配置 `scene`、`model` 和 `player`（`all`、`mpv` 或 `potplayer`）。
+- `vfg` 节点在 PotPlayer 中使用 NVIDIA VFG Medium，沿用插帧目标和切镜阈值。一个流程中，PotPlayer 可启用 RIFE 或 VFG 中的一项。mpv 可以在同一流程使用单独指定给它的 RIFE 节点。
 - `upscale` 支持选择具体模型或自动选择（`source`）。输入宽 ≤ 1280 且高 ≤ 720 使用 SD Compact，其余使用设置中的 HD 模型。另有 `resize`、`crop`、`shader` 和 `vs` 节点。
+- `restore` 使用 `models.restore` 中登记的单帧 1× 修复模型，例如 `{"node": "restore", "model": "deh264"}`。DeH264 用于 H.264 压缩痕迹。所有新节点都追加到列表末尾，拖动后按保存的顺序执行。修复放在插帧前时，插帧模型读取修复后的源帧。放在插帧后时，修复模型也会处理生成的中间帧。
+- `temporalfix` 使用 `models.temporalfix` 登记的七帧 1× TemporalFix 模型，例如 `{"node": "temporalfix", "model": "s1"}`。在节点输入帧率为 24 fps 时，三帧前瞻约为 125 ms。脚本保持中心帧的时间戳及色彩标记，缓存按当前流程的时间窗口分配。时序稳定与插帧的先后同样由列表决定。
 - 自动匹配时从上到下选择第一个符合条件的已启用流程。规则集关闭或没有启用的子规则时，该流程匹配所有视频。有启用的子规则时，命中任意一条即可。若全部未命中，则原画直通。
-- mpv 将 `rife` 和 `upscale` 编译为原生 AnimeJaNai 槽位。PotPlayer 可以单独调用 `libaji` 做插帧或超分，紧邻的 `rife → upscale` 在一个节点中执行，两步之间的帧保留在显存。两个播放器用同一方式计算自适应插帧倍率。
+- 两个播放器读取同一个 `nodes` 列表。mpv 将节点按顺序编译为一个或多个原生 AnimeJaNai 滤镜，NVDEC 路径在滤镜间传递 CUDA 帧。PotPlayer 的 VapourSynth 脚本在相邻模型间复用原生节点，每组最多四个模型。当时序稳定需要读取插帧生成的相邻帧时，脚本将插帧输出连接到下一组模型。
 
 mpv 脚本在打开视频或配置变更时请求一次播放计划，之后由 mpv 内部运行滤镜。PotPlayer 在打开视频或重载滤镜时读取配置。
 
-上游槽位支持按顺序运行多个超分模型，以及在整个超分链之前或之后执行一个 RIFE 节点。因此 v1 允许最多四个超分节点和一个首尾 RIFE 节点。各模式通过同一接口生成计划。任意 ONNX 的输入输出、形状和算子需要与所选模型节点及上游后端匹配。
+mpv 的单个原生槽位容纳最多四个画面处理模型，RIFE 可位于槽位首尾。配置为「修复 → RIFE → 超分」时，第一段执行修复，第二段执行 RIFE 和超分。「RIFE → 超分 → 时序稳定」会分开插帧和时序推理，以保留指定顺序。若流程需要执行 PotPlayer 专用的缩放、裁剪、vs-placebo 或 VapourSynth 节点，mpv 会原画直通，主页显示原因。自定义 ONNX 的输入输出、形状和算子需要与所选节点及上游后端匹配。
 
 ## 添加自定义模型
 
-不需要改代码，按下面两步即可在界面与规则中使用自己的模型：
-
-1. **放入模型文件**（可在 Frelio 的「设置 → 本地 ONNX / RIFE 模型目录」直接打开）：
-   - 超分模型（`.onnx`）放入 `runtime/animejanai/onnx/`
-   - RIFE 模型（`.onnx`）放入 `runtime/animejanai/rife/`（文件名须与上游版本码对应，例如 `425` → `rife_v4.25.onnx`、`4221` → `rife_v4.22_lite.onnx`、`4262` → `rife_v4.26_heavy.onnx`）
-2. **在 `data/rules.json` 的 `models` 中登记**（可在 Frelio「设置 → 统一流程配置」点「打开文件」编辑，保存后重新打开 Frelio 或在「处理流程」重新读取配置即可在下拉框中选择）：
+1. 在「设置 → 个人数据」打开 `userdata/`。将 1× 修复、2× 超分和 TemporalFix 模型放进 `models/onnx/`，RIFE 模型放进 `models/rife/`。RIFE 文件名与上游版本码对应，例如 `4262` 对应 `rife_v4.26_heavy.onnx`。
+2. 在「设置 → 统一流程配置」打开 `userdata/rules.json`。按模型种类在 `models` 中添加独立的 ID、文件名或版本码，保留原有登记。保存后在「处理流程」重新读取配置，便可选择该模型。例如下列两条登记。
 
 ```json
 "models": {
   "rife": {
-    "rife425": {"label": "RIFE 4.25", "code": 425},
     "rife426heavy": {"label": "RIFE 4.26 Heavy", "code": 4262}
   },
   "upscale": {
-    "performance": {"label": "AnimeJaNai HD Performance 2×", "file": "2x_AnimeJaNai_HD_V3.1_Performance_SPANF3_b5f48_unshuffle_fp16.onnx"},
     "my_model": {"label": "自定义 2× 超分", "file": "2x_MyCustomModel_fp16.onnx"}
   }
 }
 ```
 
+老 DVD 动画若有颜色溢出线稿的问题，可在 `models.restore` 中登记 Sirosky 的 `1x_AniSD_DB_i2_SPAN_85K_fp32.onnx`，在超分前使用。该可选权重采用 CC BY-NC 4.0。[AniSD DeBleed 下载](https://github.com/Sirosky/Upscale-Hub/releases/tag/AniSD) · [模型许可](https://github.com/Sirosky/Upscale-Hub/blob/main/LICENSE.md)
+
 > **兼容性说明**：Frelio 使用 `aji.dll`（`animejanai-inference`）的 CUDA 原生推理内核，新加入的超分 ONNX 需在输入输出格式、形状与算子上匹配上游内核（如 AnimeJaNai 系列及兼容的 FP16 SPAN / Compact 架构）；不兼容的模型会在首帧校验时在主页标记为不可用，详细原因记录在 `data/potplayer/logs/` 或 mpv 日志中。
 
 ## PotPlayer 的 libaji 节点
 
-`potplayer/runtime.json` 记录可选 GLSL 节点所用的 Placebo 插件路径。播放条件使用共享的 `data/rules.json`，由 `potplayer/frelio.vpy` 读取。可在主页手动选择 4× 双增强。
+`potplayer/runtime.json` 记录可选 GLSL 节点所用的 Placebo 插件路径。播放条件使用共享的 `userdata/rules.json`，由 `potplayer/frelio.vpy` 读取。自定义着色器可以放在 `userdata/shaders/`，从节点中浏览选择后按相对于 `userdata/` 的路径保存。
 
-`libaji` 是独立的 VapourSynth C++ 节点，可由 `vspipe` 或 PotPlayer 的 DirectShow 外部滤镜调用。它接受宽高为偶数、固定尺寸的 `YUV420P8` 和 `YUV420P10`，可执行插帧、2× 超分或两者，并保持输入位深。模型文件放在 `runtime/animejanai/rife` 和 `runtime/animejanai/onnx`。执行时需要有匹配的 CUDA 原生内核。
+`libaji` 是独立的 VapourSynth C++ 节点，可由 `vspipe` 或 PotPlayer 的 DirectShow 外部滤镜调用。它接受宽高为偶数、固定尺寸的 `YUV420P8` 和 `YUV420P10`，支持插帧、单帧修复、超分和时序稳定，并保持输入位深。内置权重从 `runtime/animejanai/` 加载，个人权重从 `userdata/models/` 加载。执行时需要有匹配的 CUDA 原生内核。
 
-PotPlayer 的 10-bit SDR 输出使用 `P010`。内置 Direct3D 11 视频渲染器配合「10 位输出」是已验证的组合。
+PotPlayer 的 10-bit 输出使用 `P010`。Frelio 的外部滤镜将解码器提供的 BT.2020、PQ 和 HLG 标记传入处理链，并按现有 DirectShow 路径转发解码器提供的 HDR 亮度元数据。向屏幕输出 HDR 取决于播放器使用的渲染器和显示设置。
+
+多显卡机器按进程可见的 CUDA 设备顺序选择。PotPlayer 的内置推理节点共用第一张满足所选后端要求的显卡，含可用 VFG 节点时优先满足 VFG。mpv 使用其解码链提供的 CUDA 设备。显卡列表和运行库检查用于播放前匹配，诊断页显示原生运行日志中的实际 GPU。
+
+VFG 运行库位于发行包的 `runtime/nvidia-vfg/`，适用于 Windows 上的 RTX 40／50 系。VFG 接收 8-bit RGBA 或 10-bit RGB10A2，格式转换在 CUDA 上完成。紧邻的 VFG 和 AnimeJaNai 共用 CUDA 上下文及流，中间帧保留在显存。VFG 初始化失败时，诊断页会显示原因，后续超分节点仍按配置运行。
 
 在 Frelio 设置中注册 **Frelio VapourSynth Filter**，然后在 PotPlayer 手动添加和启用。注册同时会在 `.ax` 旁写入独立脚本配置，供该滤镜加载。可直接在 PotPlayer 打开视频，Frelio 主页显示输出分辨率、帧率、命中流程与原生内核状态。
 
-`data/potplayer/status.json` 记录滤镜输入和输出的帧规格。处理首帧时，节点检查所选模型的 CUDA 内核，并将结果写入 `data/potplayer/logs/`。
+`data/potplayer/status.json` 记录滤镜输入和输出的帧规格。实时送帧情况可结合播放器的掉帧数、队列和抖动判断。处理首帧时，节点检查所选模型的 CUDA 内核，并将结果写入 `data/potplayer/logs/`。
+
+空间处理保留源帧时长。PotPlayer 的 RIFE 和 VFG 按插帧相位细分输入帧的实际时间间隔。解码端跳过源帧或片源帧率变化时，输出保留经过的播放时间。
 
 外部滤镜位于 `data/potplayer/external-filter/frelio_vapoursynth_filter_64.ax`，使用 Frelio 独立的 DirectShow 类标识。跳转和停止播放时，滤镜暂停接收新请求，等已发出的异步取帧回调结束，再释放脚本。 [重建滤镜](BUILD.md#potplayer-滤镜)

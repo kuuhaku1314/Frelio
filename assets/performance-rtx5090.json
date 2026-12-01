@@ -1,0 +1,48 @@
+{
+  "conditions": "RTX 5090  ·  1920 × 1080  ·  24 fps  ·  8-bit SDR",
+  "source": "Sintel trailer, H.264, 1920×1080 at 24 fps",
+  "driver": "621.24",
+  "measured_on": "2026-12-01",
+  "model_timing": "PotPlayer VapourSynth + native CUDA, sequential output requests from predecoded frames, 24 source frames warmup then 96 measured per trial, three trials",
+  "models": {
+    "note": "PotPlayer 原生 CUDA 滤镜，输入已预解码。耗时为三轮平均值，60 fps 的帧预算为 16.67 ms。",
+    "columns": ["模型", "目标输出", "ms/帧", "吞吐 fps"],
+    "rows": [
+      ["RIFE 4.25", "1080p · 60 fps", 2.04, 490.3],
+      ["RIFE 4.22 Lite", "1080p · 60 fps", 1.93, 518.8],
+      ["NVIDIA VFG Medium", "1080p · 60 fps", 2.04, 490.2],
+      ["AnimeJaNai HD Performance 2×", "4K · 24 fps", 3.27, 306.2],
+      ["HD Performance Sharp 2×", "4K · 24 fps", 3.24, 308.7],
+      ["AnimeJaNai HD Balanced 2×", "4K · 24 fps", 5.12, 195.5],
+      ["HD Balanced Sharp 2×", "4K · 24 fps", 5.18, 193.0],
+      ["SD Compact 2×（手动指定）", "4K · 24 fps", 9.77, 102.4],
+      ["DeH264 压缩修复", "1080p · 24 fps", 11.76, 85.0],
+      ["TemporalFix S1", "1080p · 24 fps", 4.05, 246.6]
+    ]
+  },
+  "chains": {
+    "note": "按所列顺序测量 PotPlayer 整条滤镜的吞吐，包含节点间传递。插帧目标为 60 fps，RIFE 使用 4.25。",
+    "columns": ["节点顺序", "目标输出", "ms/帧", "吞吐 fps"],
+    "rows": [
+      ["RIFE → HD Performance", "4K · 60 fps", 4.67, 214.2],
+      ["RIFE → HD Balanced", "4K · 60 fps", 6.49, 154.1],
+      ["VFG → HD Performance", "4K · 60 fps", 4.75, 210.7],
+      ["DeH264 → RIFE → HD Performance", "4K · 60 fps", 9.43, 106.0],
+      ["RIFE → DeH264 → HD Performance", "4K · 60 fps", 15.67, 63.8],
+      ["TemporalFix → RIFE → HD Performance", "4K · 60 fps", 6.31, 158.5],
+      ["RIFE → TemporalFix → HD Performance", "4K · 60 fps", 8.42, 118.8],
+      ["RIFE → HD Performance → TemporalFix", "4K · 60 fps", 19.08, 52.4]
+    ]
+  },
+  "playback": {
+    "note": "PotPlayer、LAV 与 MPC Video Renderer，目标 4K60。两轮各采样 6 秒，记录滤镜送帧率和整卡读数。",
+    "columns": ["节点顺序", "送帧 fps", "GPU %", "整卡 W"],
+    "rows": [
+      ["RIFE → HD Performance", 60.0, 41.6, 214],
+      ["DeH264 → RIFE → HD Performance", 60.0, 66.8, 370],
+      ["RIFE → DeH264 → HD Performance", 49.5, 90.0, 513],
+      ["TemporalFix → RIFE → HD Performance", 60.0, 47.9, 252],
+      ["RIFE → HD Performance → TemporalFix", 45.0, 94.5, 477]
+    ]
+  }
+}

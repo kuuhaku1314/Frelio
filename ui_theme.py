@@ -353,7 +353,7 @@ class NavItem(tk.Frame):
 
 
 class ScopeSwitch(tk.Frame):
-    """Minimal two-option Fluent scope pill (PotPlayer | mpv)."""
+    """Fluent switch for a short list of views."""
 
     def __init__(self, parent, items, on_select, *, bg=CANVAS_BG):
         super().__init__(parent, bg=INPUT_BG, padx=2, pady=2,

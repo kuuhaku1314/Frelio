@@ -2,9 +2,11 @@
 
 from fractions import Fraction
 from hashlib import sha256
+import math
 import os
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import uuid
 
 import vapoursynth as vs
@@ -18,8 +20,11 @@ if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
 
 from animejanai import render_slots
-from engine import atomic_text
-from policy import DEFAULTS, Plan, Stage, nodes_for_player, rife_filename, rife_ratio, select_pipeline, upscale_model_key
+from engine import MODELS, NVIDIA_VFG, RIFE, USERDATA, atomic_text, backend_issue, cuda_device, model_path, native_model_dirs
+from policy import (
+    MAX_SLOT_MODELS, MODEL_NODES, Plan, Stage, nodes_for_player,
+    resolve_model, resolve_rife, rife_filename, rife_ratio, select_pipeline,
+)
 from potplayer.config import read_document, read_settings
 
 
@@ -32,37 +37,48 @@ def clip_info(clip):
     }
 
 
-def _resolve_rife_key(spec, settings):
-    key = spec.get("model") or spec.get("rife") or "selected"
-    if key == "selected":
-        return settings.get("rife", DEFAULTS["rife"])
-    return key
-
-
-def _resolve_upscale_key(spec, clip, settings):
-    key = spec.get("model") or spec.get("upscale") or "source"
-    return upscale_model_key(key, clip.width, clip.height, settings)
+def graph_model_dirs(stages, paths):
+    spatial = {path.parent for stage, path in zip(stages, paths) if stage.kind != "rife"}
+    rife = next((path.parent for stage, path in zip(stages, paths) if stage.kind == "rife"), RIFE)
+    if len(spatial) <= 1:
+        return next(iter(spatial), MODELS), rife
+    # libaji takes a single spatial-model directory per slot. Keep a mixed slot fused.
+    temp = TemporaryDirectory(prefix="models-", dir=STATE, ignore_cleanup_errors=True)
+    try:
+        directories = native_model_dirs(Path(temp.name), stages)
+        vs.register_on_destroy(temp.cleanup)
+        return directories
+    except Exception:
+        temp.cleanup()
+        raise
 
 
 class Runner:
-    def __init__(self, document, base, settings=None):
+    def __init__(self, document, base, settings=None, *, probe=False):
         self.document = document
         self.base = base
         self.settings = settings or read_settings()
         self.core = vs.core
+        self.probe = probe
+        self.device = None
         self.log_id = uuid.uuid4().hex[:12]
 
     def path(self, value):
+        personal = USERDATA / value
+        if personal.is_file():
+            return personal.resolve()
         return (self.base / value).resolve()
 
     def resize(self, clip, spec):
-        ratio = min(1, spec["width"] / clip.width, spec["height"] / clip.height)
+        ratio = min(1, Fraction(spec["width"], clip.width), Fraction(spec["height"], clip.height))
         if ratio == 1:
             return clip, "pass-through"
         xalign = 1 << clip.format.subsampling_w
         yalign = 1 << clip.format.subsampling_h
         width = int(clip.width * ratio) // xalign * xalign
         height = int(clip.height * ratio) // yalign * yalign
+        if not width or not height:
+            raise ValueError("目标宽高太小，无法保持宽高比和色度采样对齐")
         methods = {
             "spline36": self.core.resize.Spline36,
             "bicubic": self.core.resize.Bicubic,
@@ -73,6 +89,8 @@ class Runner:
 
     def crop(self, clip, spec):
         args = {edge: spec.get(edge, 0) for edge in ("left", "right", "top", "bottom")}
+        if not any(args.values()):
+            return clip, "pass-through"
         return self.core.std.CropRel(clip, **args), "VapourSynth std.CropRel"
 
     def detect_cuts(self, clip, threshold):
@@ -88,44 +106,68 @@ class Runner:
 
         return self.core.std.FrameEval(clip, mark_cut, prop_src=stats, clip_src=[cut, steady])
 
-    def native(self, clip, motion, spatial, refresh, index):
+    def native(self, clip, motion, model_nodes, refresh, index):
         before = clip_info(clip)
         ratio = rife_ratio(motion, float(clip.fps), refresh) if motion else Fraction(1)
-        if not spatial and ratio == 1:
+        if not model_nodes and ratio == 1:
             return clip, None
 
         model_ids = {}
+        def missing_registration(kind, key):
+            return clip, {
+                "node": "libaji", "backend": "unavailable", "error": f"缺少模型登记 {key}",
+                "input": before, "output": before, "factor": float(ratio), "preflight_blocked": True,
+                "models": [{"kind": kind, "label": str(key), "kernel": ""}],
+            }
+
         models = self.document["models"]
         plan_stages = []
+        display_models = []
+        use_vfg = ratio != 1 and motion.get("node") == "vfg"
         scene = (motion or {}).get("scene") or 0.15
-        if ratio != 1:
-            key = _resolve_rife_key(motion, self.settings)
-            meta = models["rife"].get(key)
+        if use_vfg:
+            display_models.append({"kind": "vfg", "label": "NVIDIA VFG", "kernel": "nvidia_vfg"})
+        elif ratio != 1:
+            key, meta = resolve_rife(motion, models["rife"], self.settings)
             if meta is None:
-                meta = next(iter(models["rife"].values()))
-                key = next(iter(models["rife"]))
+                return missing_registration("rife", key)
             code = int(meta["code"])
             model_ids["rife"] = key
             plan_stages.append(Stage("rife", rife_filename(code), meta["label"], code, scene))
-        if spatial:
-            key = _resolve_upscale_key(spatial, clip, self.settings)
-            if key not in models["upscale"]:
-                key = DEFAULTS["upscale"]
-            meta = models["upscale"][key]
-            model_ids["upscale"] = key
-            plan_stages.append(Stage("upscale", meta["file"], meta["label"]))
+        scale = 1
+        model_names = []
+        for spec in model_nodes:
+            kind = spec["node"]
+            key, meta = resolve_model(spec, models, clip.width * scale, clip.height * scale, self.settings)
+            if meta is None:
+                return missing_registration(kind, key)
+            model_ids[kind] = key
+            plan_stages.append(Stage(kind, meta["file"], meta["label"]))
+            model_names.append(Path(meta["file"]).stem)
+            if kind == "upscale":
+                scale *= 2
         stage = {
-            "node": "libaji", "backend": "libaji / CUDA native", "input": before, "output": before,
+            "node": "libaji", "backend": "NVIDIA VFG / CUDA" if use_vfg else "libaji / CUDA native",
+            "input": before, "output": before,
             **model_ids, "factor": float(ratio),
-            "models": [{"kind": model.kind, "label": model.label, "kernel": Path(model.model).stem}
-                       for model in plan_stages],
+            "models": display_models + [
+                {"kind": model.kind, "label": model.label, "kernel": Path(model.model).stem} for model in plan_stages
+            ],
         }
 
+        backend = "vfg" if use_vfg else "animejanai"
+        device = self.device or cuda_device(backend)
+        issue = backend_issue(backend, device)
+        if issue:
+            stage.update(backend="unavailable", error=issue, preflight_blocked=True)
+            return clip, stage
+        stage["device"] = {"ordinal": device.ordinal, "name": device.name}
+
         runtime = WORKSPACE / "runtime" / "animejanai"
-        for model in plan_stages:
-            folder = "rife" if model.kind == "rife" else "onnx"
-            if not (runtime / folder / model.model).is_file():
-                stage.update(backend="unavailable", error=f"缺少模型 {model.label}")
+        paths = [model_path(model.kind, model.model) for model in plan_stages]
+        for model, path in zip(plan_stages, paths):
+            if not path.is_file():
+                stage.update(backend="unavailable", error=f"缺少模型 {model.label}", preflight_blocked=True)
                 return clip, stage
         if clip.format.id not in (vs.YUV420P8, vs.YUV420P10) or clip.fps <= 0 or clip.width % 2 or clip.height % 2:
             stage.update(backend="unavailable", error="需要宽高为偶数的 8-bit 或 10-bit YUV420 和已知帧率")
@@ -144,20 +186,40 @@ class Runner:
         log_dir = STATE / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         log_name = f"libaji-{os.getpid()}-{self.log_id}-{index}.txt"
+        model_dir, rife_dir = graph_model_dirs(plan_stages, paths)
         options = {
             "library": str(runtime / "inference" / "aji.dll"), "config": str(config),
-            "models": str(runtime / "onnx"), "rife": str(runtime / "rife"),
+            "models": str(model_dir), "rife": str(rife_dir),
+            "device": device.ordinal,
             "stats": str(log_dir / log_name), "ratio_num": ratio.numerator, "ratio_den": ratio.denominator,
         }
-        for model in plan_stages:
-            arg = "rife_model" if model.kind == "rife" else "upscale"
-            options[arg] = Path(model.model).stem
+        if "rife" in model_ids:
+            options["rife_model"] = Path(plan_stages[0].model).stem
+        if model_names:
+            options.update(upscale=model_names, spatial_scale=scale)
+        temporal_radius = 3 * sum(model.kind == "temporalfix" for model in plan_stages)
+        if temporal_radius:
+            options["temporal_radius"] = temporal_radius
+            stage["temporal_radius"] = temporal_radius
+        if use_vfg:
+            options["vfg"] = str(NVIDIA_VFG)
+        if use_vfg or temporal_radius:
+            options["probe"] = self.probe
         source = self.detect_cuts(clip, scene) if ratio != 1 else clip
-        output = self.core.frelio_aji.Native(source, **options)
+        try:
+            output = self.core.frelio_aji.Native(source, **options)
+        except vs.Error as error:
+            if not use_vfg and not temporal_radius:
+                raise
+            stage.update(backend="unavailable", error=str(error), log=log_name)
+            return clip, stage
         stage.update(output=clip_info(output), log=log_name)
         return output, stage
 
     def shader(self, clip, spec):
+        shader = self.path(spec["file"])
+        if not shader.is_file():
+            raise FileNotFoundError(f"找不到着色器文件 {shader}")
         if not hasattr(self.core, "placebo"):
             self.core.std.LoadPlugin(str(self.path(self.document["placebo_plugin"])))
         if clip.format.color_family != vs.YUV:
@@ -168,7 +230,7 @@ class Runner:
         op = self.core.placebo.Shader
         args = {
             "width": clip.width, "height": clip.height,
-            **spec.get("args", {}), "shader": str(self.path(spec["file"])),
+            **spec.get("args", {}), "shader": str(shader),
         }
         output = op(input16, **args)
         return self.core.resize.Bicubic(output, format=source_format.id), "Vulkan / vs-placebo"
@@ -178,7 +240,7 @@ class Runner:
         operation = getattr(getattr(self.core, namespace), function)
         return operation(clip, **spec.get("args", {})), spec["filter"]
 
-    def build(self, clip, refresh, profile=None, display=""):
+    def build(self, clip, refresh, profile=None):
         if not clip.format or not clip.width or not clip.height:
             raise ValueError("The pipeline needs a constant-size, constant-format input")
 
@@ -187,10 +249,16 @@ class Runner:
             width=clip.width,
             height=clip.height,
             fps=float(clip.fps),
+            player="potplayer",
             override=profile,
         )
         profile_id = pipe["id"] if pipe is not None else "original"
         nodes = nodes_for_player(pipe, "potplayer") if pipe is not None else []
+        self.device = None
+        if any(n["node"] in MODEL_NODES or n["node"] in {"rife", "vfg"} for n in nodes):
+            wants_vfg = any(n["node"] == "vfg" for n in nodes)
+            backend = "vfg" if wants_vfg and not backend_issue("vfg") else "animejanai"
+            self.device = cuda_device(backend)
 
         original = clip
         stages = []
@@ -201,32 +269,42 @@ class Runner:
             kind = spec["node"]
             before = clip_info(clip)
 
-            if kind in {"rife", "upscale"}:
-                motion = spec if kind == "rife" else None
-                spatial = spec if kind == "upscale" else None
-                if motion and i + 1 < len(nodes) and nodes[i + 1]["node"] == "upscale":
-                    spatial = nodes[i + 1]
-                    i += 1
-                clip, stage = self.native(clip, motion, spatial, refresh, i)
-                if stage is not None:
+            if kind in {"rife", "vfg"} or kind in MODEL_NODES:
+                motion = spec if kind in {"rife", "vfg"} else None
+                start = i + 1 if motion else i
+                end = start
+                if kind != "vfg" or not backend_issue("animejanai", self.device):
+                    while (end < len(nodes) and end - start < MAX_SLOT_MODELS
+                           and nodes[end]["node"] in MODEL_NODES):
+                        end += 1
+                if motion and any(node["node"] == "temporalfix" for node in nodes[start:end]):
+                    end = start
+                clip, stage = self.native(clip, motion, nodes[start:end], refresh, i)
+                if stage and stage.get("error") and end - i > 1:
+                    # One unavailable backend or missing model should not disable its neighbours.
+                    for index in range(i, end):
+                        node = nodes[index]
+                        is_model = node["node"] in MODEL_NODES
+                        clip, part = self.native(clip, None if is_model else node, [node] if is_model else [],
+                                                 refresh, f"{i}-{index}")
+                        if part:
+                            stages.append(part)
+                elif stage:
                     stages.append(stage)
-            elif kind == "resize":
-                clip, backend = self.resize(clip, spec)
-                stages.append({"node": "resize", "backend": backend, "input": before, "output": clip_info(clip)})
-            elif kind == "crop":
-                clip, backend = self.crop(clip, spec)
-                stages.append({"node": "crop", "backend": backend, "input": before, "output": clip_info(clip)})
-            elif kind == "shader":
-                clip, backend = self.shader(clip, spec)
-                stages.append({"node": "shader", "backend": backend, "input": before, "output": clip_info(clip)})
-            elif kind == "vs":
-                clip, backend = self.plugin(clip, spec)
-                stages.append({"node": "vs", "backend": backend, "input": before, "output": clip_info(clip)})
+                i = end - 1
             else:
-                raise ValueError(f"Unknown node: {kind}")
-
-            if not isinstance(clip, vs.VideoNode):
-                raise TypeError(f"{kind} did not return a video clip")
+                operation = {"resize": self.resize, "crop": self.crop, "shader": self.shader, "vs": self.plugin}[kind]
+                try:
+                    output, backend = operation(clip, spec)
+                    if not isinstance(output, vs.VideoNode) or not output.format or not output.width or not output.height:
+                        raise ValueError("节点需要输出固定尺寸和格式的单路视频")
+                except (vs.Error, OSError, AttributeError, KeyError, TypeError, ValueError) as error:
+                    stages.append({"node": kind, "backend": "unavailable", "input": before, "output": before,
+                                   "error": str(error), "preflight_blocked": True})
+                else:
+                    if output is not clip:
+                        clip = output
+                        stages.append({"node": kind, "backend": backend, "input": before, "output": clip_info(clip)})
             i += 1
 
         return clip, {
@@ -236,11 +314,13 @@ class Runner:
             "output": clip_info(clip),
             "refresh": refresh,
             "stages": stages,
+            "source_radius": sum(math.ceil(s["temporal_radius"] * float(original.fps) / s["input"]["fps"])
+                                 for s in stages if s.get("temporal_radius") and not s.get("error")),
             "pass_through": clip is original,
         }
 
 
-def run(clip, refresh=60.0, config=None, profile=None, display=""):
+def run(clip, refresh=60.0, config=None, profile=None, *, probe=False):
     doc = read_document(config)
     base = Path(config).parent if config else HERE
-    return Runner(doc, base).build(clip, refresh, profile, display=display)
+    return Runner(doc, base, probe=probe).build(clip, refresh, profile)

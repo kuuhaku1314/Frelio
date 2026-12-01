@@ -3,20 +3,23 @@
 import json
 from pathlib import Path
 
-from engine import ASSETS, DATA, ROOT, atomic_text
+from engine import DATA, FACTORY_RULES, ROOT, USERDATA, USER_MODELS, atomic_text
 from policy import DEFAULTS, Policy
 
 
-UNIFIED_CONFIG = DATA / "rules.json"
-UNIFIED_TEMPLATE = ASSETS / "rules.json"
-SETTINGS_FILE = DATA / "settings.json"
+UNIFIED_CONFIG = USERDATA / "rules.json"
+UNIFIED_TEMPLATE = FACTORY_RULES
+SETTINGS_FILE = USERDATA / "settings.json"
 RUNTIME_DEFAULTS_FILE = ROOT / "potplayer" / "runtime.json"
 
 
 def config_path():
+    for kind in ("onnx", "rife"):
+        (USER_MODELS / kind).mkdir(parents=True, exist_ok=True)
     if not UNIFIED_CONFIG.exists():
-        UNIFIED_CONFIG.parent.mkdir(parents=True, exist_ok=True)
-        atomic_text(UNIFIED_CONFIG, UNIFIED_TEMPLATE.read_text(encoding="utf-8"))
+        template = json.loads(UNIFIED_TEMPLATE.read_text(encoding="utf-8-sig"))
+        template["models"] = {kind: {} for kind in template["models"]}
+        atomic_text(UNIFIED_CONFIG, json.dumps(template, ensure_ascii=False, indent=2) + "\n", overwrite=False)
     return UNIFIED_CONFIG
 
 
@@ -25,9 +28,11 @@ def read_settings():
     if SETTINGS_FILE.is_file():
         try:
             saved = json.loads(SETTINGS_FILE.read_text(encoding="utf-8-sig"))
-            for key, default in DEFAULTS.items():
-                if key in saved and type(saved[key]) is type(default):
-                    settings[key] = saved[key]
+            if isinstance(saved, dict):
+                settings.update(saved)
+                for key, default in DEFAULTS.items():
+                    if type(settings[key]) is not type(default):
+                        settings[key] = default
         except (OSError, ValueError, TypeError):
             pass
     return settings
