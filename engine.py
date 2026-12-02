@@ -21,7 +21,7 @@ INFERENCE = RUNTIME / "animejanai" / "inference"
 MODELS = RUNTIME / "animejanai" / "onnx"
 RIFE = RUNTIME / "animejanai" / "rife"
 NVIDIA_VFG = RUNTIME / "nvidia-vfg"
-BACKEND_LABELS = {"animejanai": "AnimeJaNai CUDA", "vfg": "NVIDIA VFG（PotPlayer）"}
+BACKEND_LABELS = {"animejanai": "AnimeJaNai CUDA", "vfg": "NVIDIA VFG（PotPlayer）", "vsr": "NVIDIA VSR（PotPlayer）"}
 
 
 @dataclass(frozen=True)
@@ -33,6 +33,14 @@ class CudaDevice:
     def supports(self, kind):
         if kind == "vfg":
             return self.capability == (8, 9) or self.capability[0] == 12
+        if kind == "vsr_streaming":
+            return self.capability[0] in (8, 12)
+        if kind == "vsr":
+            if self.capability == (7, 5):
+                # Turing GTX 16 and Quadro T-series also report SM 7.5 but lack tensor cores.
+                name = self.name.upper()
+                return "RTX" in name or name.endswith(" T4") or name == "T4"
+            return self.capability[0] in (8, 12)
         return kind == "animejanai" and self.capability[0] >= 8
 
 
@@ -65,10 +73,12 @@ def cuda_device(kind="animejanai"):
     return next((device for device in cuda_devices() if device.supports(kind)), None)
 
 
-def vfg_runtime_available():
+def vfx_runtime_available(kind):
+    feature = ("libs/nvVFXVideoFrameGeneration.dll",) if kind == "vfg" else (
+        "libs/nvVFXVideoSuperRes.dll", "libs/nvngx_vsr.dll")
     return all((NVIDIA_VFG / name).is_file() for name in (
-        "frelio-vfg-color.fatbin", "libs/NVVideoEffects.dll", "libs/nvVFXVideoFrameGeneration.dll",
-        "libs/NVCVImage.dll", "libs/cudart64_12.dll", "libs/nvngxruntime.dll",
+        "frelio-vfg-color.fatbin", "libs/NVVideoEffects.dll", "libs/NVCVImage.dll",
+        "libs/cudart64_12.dll", "libs/nvngxruntime.dll", *feature,
     ))
 
 
@@ -77,10 +87,13 @@ def backend_issue(kind, device=None):
     if device is None and not cuda_devices():
         return "未检测到可用的 NVIDIA CUDA 设备"
     if device is None or not device.supports(kind):
-        return "需要 RTX 40 或 50 系显卡" if kind == "vfg" else "需要 RTX 30 系或更新的显卡"
-    if kind == "vfg":
-        if not vfg_runtime_available():
-            return "缺少 NVIDIA VFG 运行库，请重新解压完整发行包"
+        return {"vfg": "需要 RTX 40 或 50 系显卡", "vsr": "需要支持 VSR 的 RTX 20、30、40 或 50 系显卡",
+                "vsr_streaming": "NVIDIA VSR 串流模式需要 RTX 30、40 或 50 系显卡"}.get(
+            kind, "需要 RTX 30 系或更新的显卡")
+    if kind in ("vfg", "vsr", "vsr_streaming"):
+        effect = "vfg" if kind == "vfg" else "vsr"
+        if not vfx_runtime_available(effect):
+            return f"缺少 NVIDIA {effect.upper()} 运行库，请重新解压完整发行包"
     elif not all((INFERENCE / name).is_file() for name in ("aji.dll", "aji_trt.dll", "nvinfer_11.dll")):
         return "缺少 AnimeJaNai 运行库"
     return ""

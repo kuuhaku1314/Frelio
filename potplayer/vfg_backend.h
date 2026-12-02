@@ -2,7 +2,7 @@
 // by the VFX runtime so the bridge does not depend on the SDK's struct layout.
 struct NvCVImage;
 
-class VideoFrameGeneration {
+class NvidiaVideoEffect {
     using Effect = void *;
     using Status = int;
     static constexpr int rgba = 6, rgb10a2 = 13, u8 = 1, p32 = 11;
@@ -13,6 +13,7 @@ class VideoFrameGeneration {
         CUdeviceptr pixels = 0;
         NvCVImage *image = nullptr;
         int64_t id = -1;
+        int width = 0, height = 0, pitch = 0;
     };
 
     struct Color {
@@ -22,12 +23,11 @@ class VideoFrameGeneration {
 
     Cuda &cuda_;
     CUstream stream_;
-    Library images_, effects_;
+    Library images_, effects_, ngxRuntime_, ngxVsr_, vsrFeature_;
     CUmodule module_ = nullptr;
     CUfunction toRgb_ = nullptr, fromRgb_ = nullptr;
     Effect effect_ = nullptr;
     Rgb left_, right_, output_;
-    int width_ = 0, height_ = 0, pitch_ = 0;
     bool tenBit_ = false;
     unsigned loadedMode_ = 1;
 
@@ -49,18 +49,21 @@ class VideoFrameGeneration {
     void verify(Status status, const char *operation) const {
         if (status != 0) {
             const char *detail = errorString_ ? errorString_(status) : nullptr;
-            throw std::runtime_error(std::string("NVIDIA VFG: ") + operation + " (" +
+            throw std::runtime_error(std::string("NVIDIA VFX: ") + operation + " (" +
                                      (detail ? detail : "VFX error") + ", " + std::to_string(status) + ")");
         }
     }
 
-    void makeImage(Rgb &image) {
-        check(cuda_.cuMemAlloc(&image.pixels, static_cast<size_t>(pitch_) * sizeof(uint32_t) * height_),
-              "Allocating an NVIDIA VFG RGB surface");
+    void makeImage(Rgb &image, int width, int height) {
+        image.width = width;
+        image.height = height;
+        image.pitch = (width + 7) / 8 * 8;
+        check(cuda_.cuMemAlloc(&image.pixels, static_cast<size_t>(image.pitch) * sizeof(uint32_t) * height),
+              "Allocating an NVIDIA VFX RGB surface");
         const int format = tenBit_ ? rgb10a2 : rgba, type = tenBit_ ? p32 : u8;
         verify(createImage_(1, 1, format, type, chunky, cpu, 1, &image.image), "creating an image descriptor");
         deallocImage_(image.image);
-        verify(initImage_(image.image, width_, height_, pitch_ * sizeof(uint32_t),
+        verify(initImage_(image.image, width, height, image.pitch * sizeof(uint32_t),
                           reinterpret_cast<void *>(image.pixels), format, type, chunky, gpu),
                "binding a CUDA image buffer");
     }
@@ -68,23 +71,23 @@ class VideoFrameGeneration {
     void launch(CUfunction op, int width, int height, void **args) {
         check(cuda_.cuLaunchKernel(op, (width + blockWidth - 1) / blockWidth, (height + blockHeight - 1) / blockHeight,
                                    1, blockWidth, blockHeight, 1, 0, stream_, args, nullptr),
-              "Converting the NVIDIA VFG frame on CUDA");
+              "Converting the NVIDIA VFX frame on CUDA");
     }
 
     void convert(const Surface &input, Rgb &rgb, int64_t id, Color color, int siting) {
         if (rgb.id == id)
             return;
         CUdeviceptr y = input.device, uv = y + input.lumaSize();
-        void *args[] = {&y, &uv, &rgb.pixels, &pitch_, &width_, &height_, &color, &siting};
-        launch(toRgb_, width_, height_, args);
+        void *args[] = {&y, &uv, &rgb.pixels, &rgb.pitch, &rgb.width, &rgb.height, &color, &siting};
+        launch(toRgb_, rgb.width, rgb.height, args);
         rgb.id = id;
     }
 
 public:
-    VideoFrameGeneration(Cuda &cuda, CUstream stream) : cuda_(cuda), stream_(stream) {}
+    NvidiaVideoEffect(Cuda &cuda, CUstream stream) : cuda_(cuda), stream_(stream) {}
 
     // Filter destroys this backend with its CUDA context current and stream drained.
-    ~VideoFrameGeneration() {
+    ~NvidiaVideoEffect() {
         if (effect_) destroyEffect_(effect_);
         for (auto *rgb : {&left_, &right_, &output_}) {
             if (rgb->image) destroyImage_(rgb->image);
@@ -93,19 +96,14 @@ public:
         if (module_) cuda_.cuModuleUnload(module_);
     }
 
-    const char *modeName() const {
+    const char *vfgModeName() const {
         static constexpr const char *names[] = {"Low", "Medium", "High"};
         return names[loadedMode_];
     }
 
-    void open(const std::filesystem::path &runtime, CUdevice device, int width, int height, bool tenBit, unsigned mode) {
-        int major = 0, minor = 0;
-        check(cuda_.cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device),
-              "Checking NVIDIA VFG GPU support");
-        check(cuda_.cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device),
-              "Checking NVIDIA VFG GPU support");
-        if (!(major == 8 && minor == 9) && major != 12)
-            throw std::runtime_error("NVIDIA VFG requires an RTX 40 or RTX 50 series GPU on Windows");
+private:
+    void openRuntime(const std::filesystem::path &runtime, bool tenBit) {
+        tenBit_ = tenBit;
         const auto bin = runtime / L"libs";
         const auto flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
         images_.open(bin / L"NVCVImage.dll", flags);
@@ -134,12 +132,20 @@ public:
         check(cuda_.cuModuleGetFunction(&toRgb_, module_, tenBit ? "p010ToRgb10" : "nv12ToRgba"), "Loading YUV to RGB");
         check(cuda_.cuModuleGetFunction(&fromRgb_, module_, tenBit ? "rgb10ToP010" : "rgbaToNv12"), "Loading RGB to YUV");
 
-        width_ = width;
-        height_ = height;
-        pitch_ = (width + 7) / 8 * 8;
-        tenBit_ = tenBit;
+    }
+
+public:
+    void openVfg(const std::filesystem::path &runtime, CUdevice device, int width, int height, bool tenBit, unsigned mode) {
+        int major = 0, minor = 0;
+        check(cuda_.cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device),
+              "Checking NVIDIA VFG GPU support");
+        check(cuda_.cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device),
+              "Checking NVIDIA VFG GPU support");
+        if (!(major == 8 && minor == 9) && major != 12)
+            throw std::runtime_error("NVIDIA VFG requires an RTX 40 or RTX 50 series GPU on Windows");
+        openRuntime(runtime, tenBit);
         for (auto *rgb : {&left_, &right_, &output_})
-            makeImage(*rgb);
+            makeImage(*rgb, width, height);
         verify(createEffect_("VideoFrameGeneration", &effect_), "creating the effect");
         verify(setStream_(effect_, "CudaStream", stream_), "binding the CUDA stream");
         verify(setU32_(effect_, "InputWidth", width), "setting the input width");
@@ -154,8 +160,30 @@ public:
         verify(setU32_(effect_, "FrameMultiplier", 0), "selecting explicit timesteps");
     }
 
-    void interpolate(const Surface &a, int64_t aId, const Surface &b, int64_t bId, const Surface &out,
-                     float time, int matrix, int range, int siting) {
+    void openVsr(const std::filesystem::path &runtime, const Surface &input, const Surface &output, unsigned mode) {
+        openRuntime(runtime, input.format == AJI_FMT_P010);
+        const auto bin = runtime / L"libs";
+        const auto flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+        ngxRuntime_.open(bin / L"nvngxruntime.dll", flags);
+        ngxVsr_.open(bin / L"nvngx_vsr.dll", flags);
+        vsrFeature_.open(bin / L"nvVFXVideoSuperRes.dll", flags);
+        makeImage(left_, input.width, input.height);
+        makeImage(output_, output.width, output.height);
+        verify(createEffect_("VideoSuperRes", &effect_), "creating the VSR effect");
+        verify(setU32_(effect_, "ImageEncodingMode", tenBit_ ? 1 : 0), "selecting the VSR input encoding");
+        verify(setImage_(effect_, "SrcImage0", left_.image), "binding the VSR source image");
+        verify(setImage_(effect_, "DstImage0", output_.image), "binding the VSR output image");
+        verify(setStream_(effect_, "CudaStream", nullptr), "binding the default CUDA stream");
+        verify(setU32_(effect_, "QualityLevel", mode), "selecting the VSR mode");
+        verify(setF32_(effect_, "Strength", 1.0f), "selecting VSR strength");
+        verify(loadEffect_(effect_), "loading the VSR model");
+        verify(getU32_(effect_, "QualityLevel", &loadedMode_), "reading the loaded VSR mode");
+        if (loadedMode_ != mode)
+            throw std::runtime_error("NVIDIA VSR loaded a different mode");
+    }
+
+private:
+    Color colorParams(int matrix, int range) const {
         const float factor = tenBit_ ? 4.0f : 1.0f;
         const float maximum = tenBit_ ? 1023.0f : 255.0f;
         const bool full = range == AJI_RANGE_FULL;
@@ -168,6 +196,19 @@ public:
             color.kr = 0.2990f;
             color.kb = 0.1140f;
         }
+        return color;
+    }
+
+    void writeYuv(const Surface &out, Color color) {
+        CUdeviceptr y = out.device, uv = y + out.lumaSize();
+        void *args[] = {&output_.pixels, &output_.pitch, &y, &uv, &output_.width, &output_.height, &color};
+        launch(fromRgb_, output_.width / 2, output_.height / 2, args);
+    }
+
+public:
+    void interpolate(const Surface &a, int64_t aId, const Surface &b, int64_t bId, const Surface &out,
+                     float time, int matrix, int range, int siting) {
+        const auto color = colorParams(matrix, range);
         if (right_.id == aId || left_.id == bId)
             std::swap(left_, right_);
         convert(a, left_, aId, color, siting);
@@ -176,8 +217,15 @@ public:
         verify(setImage_(effect_, "SrcImage1", right_.image), "binding the next image");
         verify(setF32_(effect_, "Timestep", time), "setting the interpolation time");
         verify(runEffect_(effect_, 1), "generating the frame");
-        CUdeviceptr y = out.device, uv = y + out.lumaSize();
-        void *args[] = {&output_.pixels, &pitch_, &y, &uv, &width_, &height_, &color};
-        launch(fromRgb_, width_ / 2, height_ / 2, args);
+        writeYuv(out, color);
+    }
+
+    void runVsr(const Surface &input, int64_t id, const Surface &out, int matrix, int range, int siting) {
+        const auto color = colorParams(matrix, range);
+        convert(input, left_, id, color, siting);
+        // On the tested SDK, a nonblocking custom stream can return the preceding VSR frame.
+        check(cuda_.cuStreamSynchronize(nullptr), "Completing the VSR input conversion");
+        verify(runEffect_(effect_, 0), "processing the current VSR frame"); // Synchronous SDK call.
+        writeYuv(out, color);
     }
 };

@@ -1,50 +1,132 @@
 {
-  "conditions": "RTX 5090  ·  1920 × 1080  ·  24 fps  ·  8-bit SDR",
-  "source": "Sintel trailer, H.264, 1920×1080 at 24 fps",
-  "driver": "621.24",
-  "measured_on": "2026-12-01",
-  "model_timing": "PotPlayer VapourSynth + native CUDA, sequential output requests from predecoded frames, 24 source frames warmup then 96 measured per trial, three trials",
-  "models": {
-    "note": "PotPlayer 原生 CUDA 滤镜，输入已预解码。耗时为三轮平均值，60 fps 的帧预算为 16.67 ms。",
-    "columns": ["模型", "目标输出", "ms/帧", "吞吐 fps"],
-    "rows": [
-      ["RIFE 4.25", "1080p · 60 fps", 2.04, 490.3],
-      ["RIFE 4.22 Lite", "1080p · 60 fps", 1.93, 518.8],
-      ["NVIDIA VFG Low", "1080p · 60 fps", 1.20, 833.6],
-      ["NVIDIA VFG Medium", "1080p · 60 fps", 2.41, 415.1],
-      ["NVIDIA VFG High", "1080p · 60 fps", 6.14, 162.9],
-      ["AnimeJaNai HD Performance 2×", "4K · 24 fps", 3.27, 306.2],
-      ["HD Performance Sharp 2×", "4K · 24 fps", 3.24, 308.7],
-      ["AnimeJaNai HD Balanced 2×", "4K · 24 fps", 5.12, 195.5],
-      ["HD Balanced Sharp 2×", "4K · 24 fps", 5.18, 193.0],
-      ["SD Compact 2×（手动指定）", "4K · 24 fps", 9.77, 102.4],
-      ["DeH264 压缩修复", "1080p · 24 fps", 11.76, 85.0],
-      ["TemporalFix S1", "1080p · 24 fps", 4.05, 246.6]
+  "conditions": "RTX 5090  ·  驱动 621.24  ·  PotPlayer 原生 CUDA 滤镜  ·  8-bit SDR",
+  "chains": {
+    "note": "《Sintel》1080p24 → 4K。吞吐是滤镜每秒能处理的输出帧数。2026-12-02，预解码并预热后测三轮。",
+    "groups": [
+      {
+        "title": "AnimeJaNai 超分与插帧",
+        "throughput": true,
+        "columns": ["节点顺序", "目标 fps", "ms/输出帧", "吞吐 fps"],
+        "rows": [
+          ["HD Performance → RIFE 4.25", 60, 7.18, 139.2],
+          ["HD Balanced → RIFE 4.25", 60, 7.86, 127.3],
+          ["HD Performance → TemporalFix → RIFE 4.25", 48, 12.44, 80.4],
+          ["HD Performance → TemporalFix → RIFE 4.25", 60, 12.42, 80.5],
+          ["DeH264 → HD Performance → RIFE 4.25", 60, 11.24, 89.0],
+          ["HD Performance → VFG High", 60, 7.89, 126.8],
+          ["RIFE 4.25 → HD Performance", 60, 4.35, 229.8]
+        ]
+      },
+      {
+        "title": "NVIDIA VSR 超分与插帧",
+        "throughput": true,
+        "columns": ["节点顺序", "目标 fps", "ms/输出帧", "吞吐 fps"],
+        "rows": [
+          ["VSR 普通 High → VFG High", 60, 7.82, 127.8],
+          ["VSR 普通 High → VFG Medium", 60, 4.3, 232.4]
+        ]
+      }
     ]
   },
-  "chains": {
-    "note": "按所列顺序测量 PotPlayer 整条滤镜的吞吐，包含节点间传递。插帧目标为 60 fps，RIFE 使用 4.25。",
-    "columns": ["节点顺序", "目标输出", "ms/帧", "吞吐 fps"],
-    "rows": [
-      ["RIFE → HD Performance", "4K · 60 fps", 4.67, 214.2],
-      ["RIFE → HD Balanced", "4K · 60 fps", 6.49, 154.1],
-      ["VFG Medium → HD Performance", "4K · 60 fps", 4.75, 210.7],
-      ["DeH264 → RIFE → HD Performance", "4K · 60 fps", 9.43, 106.0],
-      ["RIFE → DeH264 → HD Performance", "4K · 60 fps", 15.67, 63.8],
-      ["TemporalFix → RIFE → HD Performance", "4K · 60 fps", 6.31, 158.5],
-      ["RIFE → TemporalFix → HD Performance", "4K · 60 fps", 8.42, 118.8],
-      ["RIFE → HD Performance → TemporalFix", "4K · 60 fps", 19.08, 52.4]
+  "native4k": {
+    "note": "UVG Jockey 原生 3840×2160 实拍。每 5 个 120 fps 源帧取 1 个，保留 4K 尺寸，仅插帧。2026-12-02，预解码、预热后按输出帧计时，取三轮均值。",
+    "groups": [
+      {
+        "title": "4K 输入 24.000 fps → 4K 输出",
+        "throughput": true,
+        "columns": ["插帧模型", "目标 fps", "ms/输出帧", "吞吐 fps"],
+        "rows": [
+          ["RIFE 4.25", 60, 6.34, 157.7],
+          ["RIFE 4.25 · 2×", 48, 4.71, 212.4],
+          ["RIFE 4.22 Lite", 60, 6.08, 164.5],
+          ["VFG High", 60, 6.91, 144.7],
+          ["VFG High · 2×", 48, 4.91, 203.7],
+          ["VFG Medium", 60, 3.35, 298.4]
+        ]
+      },
+      {
+        "title": "4K 输入 23.976 fps → 4K 输出",
+        "note": "同一批图像改用 24000/1001 fps 时间基。2.5× 的目标为 60000/1001 fps。",
+        "throughput": true,
+        "columns": ["插帧模型", "目标 fps", "ms/输出帧", "吞吐 fps"],
+        "rows": [
+          ["VFG High · 固定 60 fps", 60, 8.45, 118.4],
+          ["VFG High · 2.5×", 59.94, 6.74, 148.4]
+        ]
+      }
+    ]
+  },
+  "models": {
+    "note": "《Sintel》1080p24 输入。预热后三轮测量包含模型推理、格式转换与帧传输。解码和显示在计时范围外。",
+    "groups": [
+      {
+        "title": "插帧 · 1080p 输出 · 2026-12-01",
+        "throughput": true,
+        "columns": ["模型", "目标 fps", "ms/输出帧", "吞吐 fps"],
+        "rows": [
+          ["RIFE 4.25", 60, 2.04, 490.3],
+          ["RIFE 4.22 Lite", 60, 1.93, 518.8],
+          ["NVIDIA VFG Low", 60, 1.2, 833.6],
+          ["NVIDIA VFG Medium", 60, 2.41, 415.1],
+          ["NVIDIA VFG High", 60, 6.14, 162.9]
+        ]
+      },
+      {
+        "title": "AnimeJaNai 超分 · 4K 输出 · 2026-12-01",
+        "throughput": true,
+        "columns": ["模型", "目标 fps", "ms/输出帧", "吞吐 fps"],
+        "rows": [
+          ["AnimeJaNai HD Performance 2×", 24, 3.27, 306.2],
+          ["HD Performance Sharp 2×", 24, 3.24, 308.7],
+          ["AnimeJaNai HD Balanced 2×", 24, 5.12, 195.5],
+          ["HD Balanced Sharp 2×", 24, 5.18, 193.0],
+          ["SD Compact 2×（手动指定）", 24, 9.77, 102.4]
+        ]
+      },
+      {
+        "title": "NVIDIA VSR 超分 · 4K 输出 · 2026-12-02",
+        "throughput": true,
+        "columns": ["模型", "目标 fps", "ms/输出帧", "吞吐 fps"],
+        "rows": [
+          ["NVIDIA VSR 普通片源 2× · High", 24, 3.32, 301.4],
+          ["NVIDIA VSR 高码率片源 2× · High", 24, 3.63, 275.5],
+          ["NVIDIA VSR 串流转码前 2× · Medium", 24, 2.34, 427.4],
+          ["NVIDIA VSR 串流转码前 2× · Ultra", 24, 4.83, 207.0]
+        ]
+      },
+      {
+        "title": "NVIDIA VSR 修复 · 1080p 输出 · 2026-12-02",
+        "throughput": true,
+        "columns": ["模型", "目标 fps", "ms/输出帧", "吞吐 fps"],
+        "rows": [
+          ["NVIDIA VSR 降噪 1× · Medium", 24, 1.59, 630.1],
+          ["NVIDIA VSR 去模糊 1× · Medium", 24, 1.59, 627.4]
+        ]
+      },
+      {
+        "title": "压缩修复与时序稳定 · 1080p 输出 · 2026-12-01",
+        "throughput": true,
+        "columns": ["模型", "目标 fps", "ms/输出帧", "吞吐 fps"],
+        "rows": [
+          ["DeH264 压缩修复", 24, 11.76, 85.0],
+          ["TemporalFix S1", 24, 4.05, 246.6]
+        ]
+      }
     ]
   },
   "playback": {
-    "note": "PotPlayer、LAV 与 MPC Video Renderer，目标 4K60。两轮各采样 6 秒，记录滤镜送帧率和整卡读数。",
-    "columns": ["节点顺序", "送帧 fps", "GPU %", "整卡 W"],
-    "rows": [
-      ["RIFE → HD Performance", 60.0, 41.6, 214],
-      ["DeH264 → RIFE → HD Performance", 60.0, 66.8, 370],
-      ["RIFE → DeH264 → HD Performance", 49.5, 90.0, 513],
-      ["TemporalFix → RIFE → HD Performance", 60.0, 47.9, 252],
-      ["RIFE → HD Performance → TemporalFix", 45.0, 94.5, 477]
+    "note": "《Sintel》1080p24 → 4K，2026-12-02。每条流程预热后播放约 12 秒，每半秒取一次整卡 GPU 占用和功耗。送帧 fps 是滤镜实际交给渲染器的速率。",
+    "groups": [
+      {
+        "title": "PotPlayer 内置解码与 EVR · 60 Hz 副屏",
+        "note": "三条流程在各自的采样窗口内，EVR 均无新增掉帧。",
+        "columns": ["节点顺序", "目标 fps", "送帧 fps", "GPU %", "整卡 W"],
+        "rows": [
+          ["HD Performance → RIFE 4.25", 60, 60.00, 41.7, 260.5],
+          ["HD Performance → TemporalFix → RIFE 4.25", 48, 48.00, 62.5, 344.5],
+          ["VSR 普通 High → VFG High", 60, 60.01, 41.0, 273.0]
+        ]
+      }
     ]
   }
 }

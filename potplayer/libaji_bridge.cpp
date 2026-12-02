@@ -6,6 +6,7 @@
 #include "aji.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <emmintrin.h>
@@ -14,6 +15,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -185,8 +187,12 @@ void pack(const VSAPI *vs, const VSFrame *frame, Surface &surface) {
     const auto *v = vs->getReadPtr(frame, 2);
     const auto ys = vs->getStride(frame, 0), us = vs->getStride(frame, 1), vs_ = vs->getStride(frame, 2);
     const int w = surface.width;
-    for (int row = 0; row < surface.height; ++row)
-        std::memcpy(surface.host + static_cast<size_t>(row) * w, y + row * ys, w);
+    if (ys == w) {
+        std::memcpy(surface.host, y, surface.lumaSize());
+    } else {
+        for (int row = 0; row < surface.height; ++row)
+            std::memcpy(surface.host + static_cast<size_t>(row) * w, y + row * ys, w);
+    }
     auto *uv = surface.host + surface.lumaSize();
     for (int row = 0; row < surface.height / 2; ++row, u += us, v += vs_, uv += w) {
         int x = 0;
@@ -209,8 +215,12 @@ void unpack(const VSAPI *vs, const Surface &surface, VSFrame *frame) {
     auto *v = vs->getWritePtr(frame, 2);
     const auto ys = vs->getStride(frame, 0), us = vs->getStride(frame, 1), vs_ = vs->getStride(frame, 2);
     const int w = surface.width;
-    for (int row = 0; row < surface.height; ++row)
-        std::memcpy(y + row * ys, surface.host + static_cast<size_t>(row) * w, w);
+    if (ys == w) {
+        std::memcpy(y, surface.host, surface.lumaSize());
+    } else {
+        for (int row = 0; row < surface.height; ++row)
+            std::memcpy(y + row * ys, surface.host + static_cast<size_t>(row) * w, w);
+    }
     const auto *uv = surface.host + surface.lumaSize();
     const auto mask = _mm_set1_epi16(255);
     for (int row = 0; row < surface.height / 2; ++row, u += us, v += vs_, uv += w) {
@@ -330,6 +340,8 @@ ColorInfo frameColor(const VSAPI *vs, const VSFrame *frame) {
             chroma == 1 ? AJI_SITING_CENTER : (chroma == 2 ? AJI_SITING_TOPLEFT : AJI_SITING_LEFT), chroma};
 }
 
+#include "vsr_backend.h"
+
 struct Filter {
     const VSAPI *vs;
     VSNode *source = nullptr;
@@ -345,7 +357,7 @@ struct Filter {
     CUcontext context = nullptr;
     CUstream stream = nullptr;
     aji_ctx *session = nullptr;
-    std::unique_ptr<VideoFrameGeneration> vfg;
+    std::unique_ptr<NvidiaVideoEffect> vfg;
     unsigned vfgMode = 1;
     bool vfgConfirmed = false;
     std::vector<Upload> uploads;
@@ -354,12 +366,20 @@ struct Filter {
     size_t nextUpload = 0;
     int64_t nextId = 0;
     Surface midpoint, result;
+    const VSFrame *heldSource = nullptr, *heldOutput = nullptr;
     bool ready = false;
     std::string startupError;
 
     explicit Filter(const VSAPI *api) : vs(api) {}
 
+    void clearHeld() {
+        if (heldSource) vs->freeFrame(heldSource);
+        if (heldOutput) vs->freeFrame(heldOutput);
+        heldSource = heldOutput = nullptr;
+    }
+
     ~Filter() {
+        clearHeld();
         for (const auto &upload : uploads)
             if (upload.frame) vs->freeFrame(upload.frame);
         if (source) vs->freeNode(source);
@@ -432,8 +452,8 @@ struct Filter {
             openAji();
         const bool tenBit = input.format.bitsPerSample == 10;
         if (!vfgPath.empty()) {
-            vfg = std::make_unique<VideoFrameGeneration>(cuda, stream);
-            vfg->open(std::filesystem::u8path(vfgPath), device, input.width, input.height, tenBit, vfgMode);
+            vfg = std::make_unique<NvidiaVideoEffect>(cuda, stream);
+            vfg->openVfg(std::filesystem::u8path(vfgPath), device, input.width, input.height, tenBit, vfgMode);
             if (evidence.empty()) {
                 char name[256]{};
                 check(cuda.cuDeviceGetName(name, sizeof(name), device), "Reading the NVIDIA VFG device name");
@@ -441,7 +461,7 @@ struct Filter {
             }
         }
         const int pixelFormat = tenBit ? AJI_FMT_P010 : AJI_FMT_NV12;
-        uploads.resize(temporalRadius ? 2 * temporalRadius + 1 : 4);
+        uploads.resize(temporalRadius ? 2 * temporalRadius + 1 : (ratioNum == ratioDen ? 1 : 4));
         for (auto &upload : uploads)
             upload.image.create(cuda, input.width, input.height, pixelFormat, true);
         if (ratioNum != ratioDen)
@@ -564,7 +584,7 @@ struct Filter {
             if (b && vfg && !vfgConfirmed) {
                 vfgConfirmed = true;
                 evidence += "\nNative kernels: nvidia_vfg (NVIDIA VFX SDK, ";
-                evidence += vfg->modeName();
+                evidence += vfg->vfgModeName();
                 evidence += ", ";
                 evidence += input.format.bitsPerSample == 10 ? "RGB10A2)\n" : "RGBA8)\n";
                 writeStats(evidence);
@@ -642,13 +662,18 @@ const VSFrame *VS_CC getFrame(int n, int reason, void *data, void **, VSFrameCon
     std::unique_ptr<const VSFrame, decltype(free)> a(vs->getFrameFilter(index, filter.source, frame), free);
     try {
         filter.ensureOpen();
-        const bool interpolate = hasNext &&
-            property(vs, vs->getFramePropertiesRO(a.get()), "_SceneChangeNext", 0) != 1;
+        const bool spatialMotion = !filter.spatialModels.empty() && !filter.temporalRadius && filter.ratioNum != filter.ratioDen;
+        const bool cut = (hasNext || spatialMotion) &&
+            property(vs, vs->getFramePropertiesRO(a.get()), "_SceneChangeNext", 0) == 1;
+        const bool interpolate = hasNext && !cut;
+        const bool spatialHold = spatialMotion && (cut || index + 1 == filter.input.numFrames);
+        if (filter.heldSource && (!spatialHold || filter.heldSource != a.get()))
+            filter.clearHeld();
         std::unique_ptr<const VSFrame, decltype(free)> b(
             hasNext && (interpolate || endPhase > filter.ratioNum)
                 ? vs->getFrameFilter(index + 1, filter.source, frame) : nullptr, free);
-        const bool copy = filter.spatialModels.empty() && !interpolate;
-        std::unique_ptr<VSFrame, decltype(free)> out(copy ? vs->copyFrame(a.get(), core) :
+        const VSFrame *copy = filter.spatialModels.empty() && !interpolate ? a.get() : filter.heldOutput;
+        std::unique_ptr<VSFrame, decltype(free)> out(copy ? vs->copyFrame(copy, core) :
             vs->newVideoFrame(&filter.output.format, filter.output.width, filter.output.height, a.get(), core), free);
         if (!copy)
             filter.render(a.get(), interpolate ? b.get() : nullptr,
@@ -656,6 +681,15 @@ const VSFrame *VS_CC getFrame(int n, int reason, void *data, void **, VSFrameCon
         // Spatial-only processing inherits each source frame's timing.
         if (filter.ratioNum != filter.ratioDen)
             filter.setTiming(out.get(), a.get(), b.get(), phase, endPhase);
+        // Only retain a processed cut/tail frame while another output can use the same source.
+        if (spatialHold && n + 1 < filter.output.numFrames && phase + filter.ratioDen < filter.ratioNum) {
+            if (!filter.heldOutput) {
+                filter.heldSource = vs->addFrameRef(a.get());
+                filter.heldOutput = vs->addFrameRef(out.get());
+            }
+        } else if (filter.heldOutput) {
+            filter.clearHeld();
+        }
         return out.release();
     } catch (const std::exception &error) {
         filter.writeStats(std::string("Native CUDA failed: ") + error.what());
@@ -752,7 +786,9 @@ void VS_CC create(const VSMap *in, VSMap *out, void *, VSCore *core, const VSAPI
 
 VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin *plugin, const VSPLUGINAPI *api) {
     api->configPlugin("org.frelio.libaji", "frelio_aji", "Frelio AnimeJaNai",
-                      VS_MAKE_VERSION(1, 2), VAPOURSYNTH_API_VERSION, 0, plugin);
+                      VS_MAKE_VERSION(1, 3), VAPOURSYNTH_API_VERSION, 0, plugin);
+    api->registerFunction("VideoSuperRes", "clip:vnode;fallback:vnode;runtime:data;quality:int:opt;device:int:opt;stats:data:opt;",
+                          "clip:vnode;", createVsr, nullptr, plugin);
     api->registerFunction("Native", "clip:vnode;library:data;config:data;models:data;rife:data;"
                           "upscale:data[]:opt;spatial_scale:int:opt;temporal_radius:int:opt;rife_model:data:opt;vfg:data:opt;vfg_mode:int:opt;device:int:opt;probe:int:opt;stats:data:opt;ratio_num:int:opt;ratio_den:int:opt;",
                           "clip:vnode;", create, nullptr, plugin);

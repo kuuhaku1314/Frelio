@@ -12,7 +12,7 @@ Frelio 自有源码采用 MIT 许可证。项目使用下列独立的第三方�
 | 1x DeH264 SPAN | TNTwise 训练的压缩修复模型，采用 CC BY 4.0。发行包使用 TheAnimeScripter 发布的 FP16 ONNX 转换版，文件原样分发。 [原始权重](https://github.com/TNTwise/Models/releases/tag/DeH264_V1_Batch) · [ONNX 文件](https://github.com/NevermindNilas/TAS-Models-Host/releases/download/main/1x_DeH264_SPAN_fp16_op20_slim.onnx) · [许可证](LICENSES/CC-BY-4.0.txt) |
 | TemporalFix | pifroggi 的时序稳定模型，发行包使用上游随 mpv-AnimeJaNai 3.12.6 分发的 S1 v1.1 FP16 ONNX，采用 Apache-2.0。[作者项目](https://github.com/pifroggi/vs_temporalfix) · [许可证](LICENSES/vs_temporalfix.txt) |
 | NVIDIA CUDA / TensorRT | AnimeJaNai 运行库的依赖。 [CUDA 许可](https://docs.nvidia.com/cuda/eula/index.html) · [TensorRT 许可](https://docs.nvidia.com/deeplearning/tensorrt/latest/reference/sla.html) |
-| NVIDIA Video Effects SDK | Video Frame Generation 运行库来自 NVIDIA `nvidia-vfx` 0.2.0.0 Windows x64 包。NVIDIA 软件与模型许可和第三方声明随发行包存放于 `runtime/nvidia-vfg/licenses/`。 [官方运行库](https://pypi.nvidia.com/nvidia-vfx/) · [VFG 使用条款](https://catalog.ngc.nvidia.com/orgs/nvidia/maxine/collections/nvvfxvideoframegeneration/-) |
+| NVIDIA Video Effects SDK | Video Frame Generation 和 Video Super Resolution 运行库来自 NVIDIA `nvidia-vfx` 0.2.0.0 Windows x64 包。NVIDIA 软件与模型许可和第三方声明随发行包存放于 `runtime/nvidia-vfg/licenses/`。 [官方运行库](https://pypi.nvidia.com/nvidia-vfx/) · [VFG](https://catalog.ngc.nvidia.com/orgs/nvidia/maxine/collections/nvvfxvideoframegeneration/-) · [VSR](https://catalog.ngc.nvidia.com/orgs/nvidia/maxine/collections/nvvfxvideosuperres/-) · [模型声明](LICENSES/NVIDIA-NOTICE.txt) |
 | vs-placebo | 可选的 VapourSynth GLSL 节点插件。 [项目与许可证](https://github.com/Lypheo/vs-placebo) |
 | Python / PyInstaller | 桌面程序运行时及打包工具。 [Python 许可](https://docs.python.org/3.13/license.html) · [PyInstaller 许可](https://pyinstaller.org/en/stable/license.html) |
 

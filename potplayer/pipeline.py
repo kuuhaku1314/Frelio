@@ -22,12 +22,15 @@ if str(WORKSPACE) not in sys.path:
 from animejanai import render_slots
 from engine import MODELS, NVIDIA_VFG, RIFE, USERDATA, atomic_text, backend_issue, cuda_device, model_path, native_model_dirs
 from policy import (
-    DEFAULT_VFG_MODE, MAX_SLOT_MODELS, MODEL_NODES, Plan, Stage, nodes_for_player,
-    resolve_model, resolve_rife, rife_filename, rife_ratio, select_pipeline,
+    DEFAULT_VFG_MODE, DEFAULT_VSR_SOURCE, MAX_SLOT_MODELS, MODEL_NODES,
+    VSR_NODE_LABELS, Plan, Stage, nodes_for_player, resolve_model, resolve_rife, rife_filename, rife_ratio,
+    select_pipeline, vsr_default_quality,
 )
 from potplayer.config import read_document, read_settings
 
 VFG_SDK_MODES = {"low": 0, "medium": 1, "high": 2}
+VSR_SDK_LOW_MODE = {"standard": 1, "vsr_denoise": 8, "vsr_deblur": 12, "high_bitrate": 16}
+VSR_QUALITY_OFFSET = {"low": 0, "medium": 1, "high": 2, "ultra": 3}
 
 
 def clip_info(clip):
@@ -108,6 +111,54 @@ class Runner:
 
         return self.core.std.FrameEval(clip, mark_cut, prop_src=stats, clip_src=[cut, steady])
 
+    def native_plugin(self):
+        if not hasattr(self.core, "frelio_aji"):
+            self.core.std.LoadPlugin(str(STATE / "frelio_libaji.dll"))
+        return self.core.frelio_aji
+
+    def log_path(self, kind, index):
+        directory = STATE / "logs"
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory / f"{kind}-{os.getpid()}-{self.log_id}-{index}.txt"
+
+    def video_super_res(self, clip, spec, index):
+        kind = spec["node"]
+        family = spec.get("source", DEFAULT_VSR_SOURCE) if kind == "vsr" else kind
+        quality = spec.get("quality", vsr_default_quality(kind, family))
+        if family == "streaming":
+            sdk_mode = {"medium": 21, "ultra": 23}[quality]
+        else:
+            sdk_mode = VSR_SDK_LOW_MODE[family] + VSR_QUALITY_OFFSET[quality]
+        before = clip_info(clip)
+        stage = {"node": kind, "quality": quality, "sdk_mode": sdk_mode,
+                 "backend": "NVIDIA VSR / CUDA", "input": before, "output": before}
+        if kind == "vsr":
+            stage["source"] = family
+        required = "vsr_streaming" if family == "streaming" else "vsr"
+        device = self.device if self.device and self.device.supports(required) else cuda_device(required)
+        issue = backend_issue(required, device)
+        if issue:
+            stage.update(backend="unavailable", error=issue, preflight_blocked=True)
+            return clip, stage
+        if clip.format.id not in (vs.YUV420P8, vs.YUV420P10) or clip.width % 2 or clip.height % 2:
+            # DirectShow probes multiple decoder formats; P016 must not disconnect a usable NV12/P010 graph.
+            stage.update(backend="unavailable", error="NVIDIA VSR 需要宽高为偶数的 8-bit 或 10-bit YUV420")
+            return clip, stage
+        try:
+            log = self.log_path(kind, index)
+            fallback = clip
+            if kind == "vsr":
+                fallback = self.core.resize.Bicubic(clip, width=clip.width * 2, height=clip.height * 2)
+            output = self.native_plugin().VideoSuperRes(
+                clip, fallback=fallback, runtime=str(NVIDIA_VFG), quality=sdk_mode,
+                device=device.ordinal, stats=str(log),
+            )
+        except (vs.Error, OSError, AttributeError) as error:
+            stage.update(backend="unavailable", error=str(error), preflight_blocked=True)
+            return clip, stage
+        stage.update(output=clip_info(output), device={"ordinal": device.ordinal, "name": device.name}, log=log.name)
+        return output, stage
+
     def native(self, clip, motion, model_nodes, refresh, index):
         before = clip_info(clip)
         ratio = rife_ratio(motion, float(clip.fps), refresh) if motion else Fraction(1)
@@ -176,8 +227,6 @@ class Runner:
             stage.update(backend="unavailable", error="需要宽高为偶数的 8-bit 或 10-bit YUV420 和已知帧率")
             return clip, stage
 
-        if not hasattr(self.core, "frelio_aji"):
-            self.core.std.LoadPlugin(str(STATE / "frelio_libaji.dll"))
         plan = Plan("libaji", "", tuple(plan_stages), ratio)
         content = render_slots({1: ("Frelio PotPlayer", plan)})
         key = sha256(content.encode("utf-8")).hexdigest()[:16]
@@ -186,15 +235,13 @@ class Runner:
             config.parent.mkdir(parents=True, exist_ok=True)
             atomic_text(config, content)
 
-        log_dir = STATE / "logs"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        log_name = f"libaji-{os.getpid()}-{self.log_id}-{index}.txt"
+        log = self.log_path("libaji", index)
         model_dir, rife_dir = graph_model_dirs(plan_stages, paths)
         options = {
             "library": str(runtime / "inference" / "aji.dll"), "config": str(config),
             "models": str(model_dir), "rife": str(rife_dir),
             "device": device.ordinal,
-            "stats": str(log_dir / log_name), "ratio_num": ratio.numerator, "ratio_den": ratio.denominator,
+            "stats": str(log), "ratio_num": ratio.numerator, "ratio_den": ratio.denominator,
         }
         if "rife" in model_ids:
             options["rife_model"] = Path(plan_stages[0].model).stem
@@ -211,13 +258,13 @@ class Runner:
             options["probe"] = self.probe
         source = self.detect_cuts(clip, scene) if ratio != 1 else clip
         try:
-            output = self.core.frelio_aji.Native(source, **options)
+            output = self.native_plugin().Native(source, **options)
         except vs.Error as error:
             if not use_vfg and not temporal_radius:
                 raise
-            stage.update(backend="unavailable", error=str(error), log=log_name)
+            stage.update(backend="unavailable", error=str(error), log=log.name)
             return clip, stage
-        stage.update(output=clip_info(output), log=log_name)
+        stage.update(output=clip_info(output), log=log.name)
         return output, stage
 
     def shader(self, clip, spec):
@@ -263,6 +310,8 @@ class Runner:
             wants_vfg = any(n["node"] == "vfg" for n in nodes)
             backend = "vfg" if wants_vfg and not backend_issue("vfg") else "animejanai"
             self.device = cuda_device(backend)
+        elif any(n["node"] == "vsr" and n.get("source") == "streaming" for n in nodes):
+            self.device = cuda_device("vsr_streaming")
 
         original = clip
         stages = []
@@ -273,7 +322,10 @@ class Runner:
             kind = spec["node"]
             before = clip_info(clip)
 
-            if kind in {"rife", "vfg"} or kind in MODEL_NODES:
+            if kind in VSR_NODE_LABELS:
+                clip, stage = self.video_super_res(clip, spec, i)
+                stages.append(stage)
+            elif kind in {"rife", "vfg"} or kind in MODEL_NODES:
                 motion = spec if kind in {"rife", "vfg"} else None
                 start = i + 1 if motion else i
                 end = start

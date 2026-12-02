@@ -28,13 +28,17 @@ if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
 
 $output = (New-Item -ItemType Directory -Force (Join-Path $cache 'runtime')).FullName
 $kernel = Join-Path $output 'frelio-vfg-color.fatbin'
-& (Join-Path $CudaSdk 'bin/nvcc.exe') --fatbin --generate-code 'arch=compute_89,code=sm_89' --generate-code 'arch=compute_120,code=sm_120' -o $kernel (Join-Path $project 'potplayer/vfg_color.cu')
+$architectures = foreach ($sm in '75', '80', '86', '89', '120') {
+    "--generate-code=arch=compute_$sm,code=sm_$sm"
+}
+& (Join-Path $CudaSdk 'bin/nvcc.exe') --fatbin @architectures -o $kernel (Join-Path $project 'potplayer/vfg_color.cu')
 if ($LASTEXITCODE -ne 0) { throw 'Building the NVIDIA VFG color conversion kernels failed.' }
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archive = [IO.Compression.ZipFile]::OpenRead($wheelFile)
 try {
-    $libs = @('cudart64_12.dll', 'NVCVImage.dll', 'nvngxruntime.dll', 'nvVFXVideoFrameGeneration.dll', 'NVVideoEffects.dll')
+    $libs = @('cudart64_12.dll', 'NVCVImage.dll', 'nvngxruntime.dll', 'nvVFXVideoFrameGeneration.dll',
+              'NVVideoEffects.dll', 'nvVFXVideoSuperRes.dll', 'nvngx_vsr.dll')
     $binaryDirectory = (New-Item -ItemType Directory -Force (Join-Path $output 'libs')).FullName
     foreach ($name in $libs) {
         $entry = $archive.GetEntry("nvvfx/libs/$name")

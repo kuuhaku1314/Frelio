@@ -12,9 +12,11 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from engine import BACKEND_LABELS, USERDATA, USER_MODELS, backend_issue
 from potplayer.config import UNIFIED_CONFIG as RULES
 from policy import (
-    DEFAULTS, DEFAULT_REPAIR_MODELS, DEFAULT_TARGET_FPS, DEFAULT_VFG_MODE, POTPLAYER_OPERATIONS,
-    RESERVED_PIPELINE_IDS, RESOLUTIONS, RIFE_PLAYERS, SD_SIZE, VFG_MODE_LABELS,
+    DEFAULTS, DEFAULT_REPAIR_MODELS, DEFAULT_TARGET_FPS, DEFAULT_VFG_MODE, DEFAULT_VSR_SOURCE, INTERPOLATION_FACTORS,
+    POTPLAYER_OPERATIONS, RESERVED_PIPELINE_IDS, RESOLUTIONS, RIFE_PLAYERS, SD_SIZE, VFG_MODE_LABELS,
+    VSR_DEFAULT_QUALITY, VSR_NODE_LABELS, VSR_QUALITY_LABELS, VSR_SOURCE_LABELS,
     enabled_rules, format_rule_conditions, interpolation_players, mpv_required_operation, nodes_for_player,
+    vsr_default_quality, vsr_quality_options,
 )
 from ui_theme import (
     ACCENT,
@@ -47,7 +49,8 @@ NODE_TYPES = {
     "vfg": "NVIDIA VFG 插帧 · PotPlayer",
     "restore": "画面修复 (1×)",
     "temporalfix": "时序稳定 (TemporalFix)",
-    "upscale": "AnimeJaNai 超分 (2×)",
+    "upscale": "视频超分 (2×)",
+    **{kind: f"{label} {'2×' if kind == 'vsr' else '1×'} · PotPlayer" for kind, label in VSR_NODE_LABELS.items()},
     "resize": "缩放到尺寸上限",
     "crop": "画面裁剪",
     "shader": "GLSL 着色器",
@@ -81,8 +84,8 @@ def _model_label(doc, kind, key):
 
 
 def _rife_rate_text(spec):
-    if spec.get("factor") in (2, 4):
-        return f"固定 {spec['factor']}×"
+    if spec.get("factor") in INTERPOLATION_FACTORS:
+        return f"固定 {spec['factor']:g}×"
     if spec.get("max_fps") is not None:
         return f"上限 {spec['max_fps']} fps"
     return f"固定 {spec.get('target_fps') or DEFAULT_TARGET_FPS} fps"
@@ -92,6 +95,16 @@ def _vfg_label(spec):
     return f"NVIDIA VFG · {VFG_MODE_LABELS[spec.get('mode', DEFAULT_VFG_MODE)]}"
 
 
+def _vsr_label(spec):
+    kind = spec["node"]
+    source = spec.get("source", DEFAULT_VSR_SOURCE)
+    quality = VSR_QUALITY_LABELS[spec.get("quality", vsr_default_quality(kind, source))]
+    label = VSR_NODE_LABELS[kind]
+    if kind == "vsr":
+        return f"{label} 2× · {VSR_SOURCE_LABELS[source]} · {quality}"
+    return f"{label} 1× · {quality}"
+
+
 def node_chain_token(spec, doc, settings):
     kind = spec.get("node", "")
     if kind == "rife":
@@ -99,6 +112,8 @@ def node_chain_token(spec, doc, settings):
         return f"{name} ({_rife_rate_text(spec)})"
     if kind == "vfg":
         return f"{_vfg_label(spec)} ({_rife_rate_text(spec)})"
+    if kind in VSR_NODE_LABELS:
+        return _vsr_label(spec)
     if kind in DEFAULT_REPAIR_MODELS:
         return _model_label(doc, kind, spec.get("model", DEFAULT_REPAIR_MODELS[kind]))
     if kind == "upscale":
@@ -123,6 +138,8 @@ def node_row_label(spec, doc, settings):
         return f"{prefix}{m_lbl} · {_rife_rate_text(spec)} · {player}"
     if kind == "vfg":
         return f"{prefix}{_vfg_label(spec)} · {_rife_rate_text(spec)} · PotPlayer"
+    if kind in VSR_NODE_LABELS:
+        return f"{prefix}{_vsr_label(spec)} · PotPlayer"
     if kind in DEFAULT_REPAIR_MODELS:
         return prefix + _model_label(doc, kind, spec.get("model", DEFAULT_REPAIR_MODELS[kind])) + " · 1×"
     if kind == "upscale":
@@ -204,7 +221,7 @@ class PipelinesPage(tk.Frame):
 
         tk.Label(
             self,
-            text="从上到下匹配流程。没有命中时保持原画。",
+            text="自动匹配从上到下，只使用第一条命中的已启用流程。没有命中时保持原画。",
             bg=CANVAS_BG, fg=MUTED, font=ui_font(9), anchor="w",
         ).pack(fill="x", pady=(0, 12))
 
@@ -850,11 +867,12 @@ class PipelinesPage(tk.Frame):
                 add_row(row_idx, "模型档位", option_picker("mode", VFG_MODE_LABELS, DEFAULT_VFG_MODE))
             row_idx += 1
 
-            rate_modes = {"max_fps": "按刷新率分频", "target_fps": "固定帧率", 2: "固定 2×", 4: "固定 4×"}
+            rate_modes = {"max_fps": "按刷新率分频", "target_fps": "固定帧率",
+                          **{factor: f"固定 {factor:g}×" for factor in INTERPOLATION_FACTORS}}
             rate_keys = list(rate_modes)
 
             def rate_mode():
-                if spec.get("factor") in (2, 4):
+                if spec.get("factor") in INTERPOLATION_FACTORS:
                     return spec["factor"]
                 return "max_fps" if spec.get("max_fps") is not None else "target_fps"
 
@@ -941,6 +959,46 @@ class PipelinesPage(tk.Frame):
             scene_ent.bind("<FocusOut>", commit_scene)
             scene_ent.bind("<Return>", commit_scene)
 
+        elif kind == "vsr":
+            sources = tuple(VSR_SOURCE_LABELS)
+            source_box = ttk.Combobox(drawer, state="readonly", values=tuple(VSR_SOURCE_LABELS.values()),
+                                      style="Fluent.TCombobox")
+            quality_box = ttk.Combobox(drawer, state="readonly", style="Fluent.TCombobox")
+            add_row(row_idx, "片源类型", source_box)
+            add_row(row_idx + 1, "画质档位", quality_box)
+            hint = tk.Label(drawer, text="适用于重新编码前放大画面，需 RTX 30 系或更新的显卡。",
+                            bg=INPUT_BG, fg=MUTED, font=ui_font(8), anchor="w")
+
+            def sync_source():
+                source = spec.get("source", DEFAULT_VSR_SOURCE)
+                options = vsr_quality_options(source)
+                source_box.set(VSR_SOURCE_LABELS[source])
+                quality_box.configure(values=tuple(options.values()))
+                quality_box.set(options[spec.get("quality", vsr_default_quality(kind, source))])
+                if source == "streaming":
+                    hint.grid(row=row_idx + 2, column=1, sticky="w")
+                else:
+                    hint.grid_remove()
+
+            def choose_source(_):
+                source = sources[source_box.current()]
+                previous = spec.get("source", DEFAULT_VSR_SOURCE)
+                quality = spec.get("quality", vsr_default_quality(kind, previous))
+                if quality not in vsr_quality_options(source):
+                    quality = vsr_default_quality(kind, source)
+                self._update_spec(card, spec, {"source": source, "quality": quality})
+                sync_source()
+
+            def choose_quality(_):
+                options = vsr_quality_options(spec.get("source", DEFAULT_VSR_SOURCE))
+                set_param("quality", tuple(options)[quality_box.current()])
+                sync_source()
+
+            source_box.bind("<<ComboboxSelected>>", choose_source)
+            quality_box.bind("<<ComboboxSelected>>", choose_quality)
+            sync_source()
+        elif kind in VSR_NODE_LABELS:
+            add_row(row_idx, "处理强度", option_picker("quality", VSR_QUALITY_LABELS, VSR_DEFAULT_QUALITY[kind]))
         elif kind in DEFAULT_REPAIR_MODELS:
             add_row(row_idx, "修复模型" if kind == "restore" else "时序模型", model_picker(DEFAULT_REPAIR_MODELS[kind]))
         elif kind == "upscale":
@@ -1296,6 +1354,8 @@ class PipelinesPage(tk.Frame):
         _, pipe = self._find_pipeline(pid)
         occupied = set().union(*(interpolation_players(node) for node in pipe["nodes"] if node.get("enabled", True)))
         menu = fluent_menu(self)
+        menu.add_command(label="同一流程中，PotPlayer 插帧只能启用 RIFE 或 VFG 之一", state="disabled")
+        vsr_unavailable = backend_issue("vsr")
         for k, lbl in NODE_TYPES.items():
             if k == "rife":
                 scope = next((key for key, players in RIFE_PLAYERS.items() if not players & occupied), None)
@@ -1303,9 +1363,13 @@ class PipelinesPage(tk.Frame):
                 menu.add_command(label=title, state="normal" if scope else "disabled",
                                  command=lambda: self._add_node(pid, "rife", scope))
             elif k == "vfg":
-                if "potplayer" not in occupied:
-                    menu.add_command(label=f"{lbl}（本机不可用）" if backend_issue("vfg") else lbl,
-                                     command=lambda: self._add_node(pid, "vfg"))
+                menu.add_command(label=f"{lbl}（本机不可用）" if backend_issue("vfg") else lbl,
+                                 state="disabled" if "potplayer" in occupied else "normal",
+                                 command=lambda: self._add_node(pid, "vfg"))
+                menu.add_separator()
+            elif k in VSR_NODE_LABELS:
+                menu.add_command(label=f"{lbl}（本机不可用）" if vsr_unavailable else lbl,
+                                 command=lambda kind=k: self._add_node(pid, kind))
             elif k in DEFAULT_REPAIR_MODELS and not self.store.doc["models"][k]:
                 menu.add_command(label=lbl, state="disabled")
             else:
@@ -1335,6 +1399,8 @@ class PipelinesPage(tk.Frame):
         if kind in DEFAULT_REPAIR_MODELS:
             model = next(iter(self.store.doc["models"][kind]), DEFAULT_REPAIR_MODELS[kind])
             nodes.append({"node": kind, "model": model, "enabled": True})
+        elif kind in VSR_NODE_LABELS:
+            nodes.append({"node": kind, "quality": VSR_DEFAULT_QUALITY[kind], "enabled": True})
         else:
             nodes.append(defaults[kind])
         previous_drawer = self.open_drawer

@@ -20,13 +20,16 @@ mpv 与 PotPlayer 共用 `userdata/rules.json`。根目录的 `rules.json` 提�
 - `models.rife` 用上游版本码选择对应的 RIFE ONNX。`models.upscale` 用模型目录内的 ONNX 文件名注册超分模型。
 - `pipelines` 是有序流程数组，每条流程包含 `id`、`name`、`enabled`（流程开关）、`rules_enabled`（规则集开关）、`rules`（附属准入规则数组，每条含 `name`、`enabled`、`if`）与 `nodes`（有序逻辑节点数组）。
 - 「处理流程」的匹配条件可分别配置源视频宽度、高度和帧率。尺寸预设仅填入宽高范围，上下限都包含边界。
-- 每条规则可选 `if.requires_backend`。`animejanai` 检查 CUDA 显卡和 AnimeJaNai 运行库，`vfg` 还要求使用 PotPlayer 以及支持 VFG 的设备和运行库。省略时仅使用片源条件。所需后端不可用时继续按列表匹配，手动选定流程时直接执行该流程，并显示各节点的实际状态。
-- `rife` 节点默认固定 60 fps，可选 `factor`（固定 `2`× / `4`×）、`target_fps`（固定输出目标）或 `max_fps`（按屏幕刷新率整数分频，取不超过上限的最高帧率）。固定输出目标低于源帧率时保留源帧率。每个播放器在一个流程中最多启用一个 RIFE，可配置 `scene`、`model` 和 `player`（`all`、`mpv` 或 `potplayer`）。
-- `vfg` 节点在 PotPlayer 中使用 NVIDIA VFG。`mode` 可取 `low`、`medium`、`high`，省略时使用 `medium`。档位可与插帧目标和切镜阈值独立配置。例如 `{"node": "vfg", "mode": "high", "factor": 2}` 表示用 High 档插到源帧率的两倍。一个流程中，PotPlayer 可启用 RIFE 或 VFG 中的一项。mpv 可以在同一流程使用单独指定给它的 RIFE 节点。
+- 每条规则可选 `if.requires_backend`。`animejanai` 检查 CUDA 显卡和 AnimeJaNai 运行库。`vfg` 与 `vsr` 分别检查 PotPlayer 及相应效果所需的显卡和运行库。省略时仅使用片源条件。所需后端不可用时继续按列表匹配，手动选定流程时直接执行该流程，并显示各节点的实际状态。
+- `rife` 和 `vfg` 默认固定 60 fps，可选 `factor`（`2`、`2.5` 或 `4` 倍）、`target_fps`（固定输出目标）或 `max_fps`（按屏幕刷新率整数分频，取不超过上限的最高帧率）。例如 `{"node": "rife", "factor": 2.5}` 使用精确的 5/2 倍率，将 24000/1001 fps 转为 60000/1001 fps。固定输出目标低于源帧率时保留源帧率。每个播放器在一个流程中最多启用一个 RIFE，可配置 `scene`、`model` 和 `player`（`all`、`mpv` 或 `potplayer`）。
+- `vfg` 节点在 PotPlayer 中使用 NVIDIA VFG。`mode` 可取 `low`、`medium`、`high`，省略时使用 `medium`。档位可与插帧目标和切镜阈值独立配置。例如 `{"node": "vfg", "mode": "high", "factor": 2}` 表示用 High 档插到源帧率的两倍。**同一流程中，每个播放器只可启用一个插帧节点。** RIFE 与 VFG 的适用播放器重叠时互斥。配置 `{"node": "rife", "player": "mpv"}` 和 `{"node": "vfg"}` 即可让两个播放器各用一种。
+- `{"node": "vsr", "source": "high_bitrate", "quality": "high"}` 在 PotPlayer 中对高码率、压缩痕迹少的片源做 2× 超分。省略 `source` 或指定 `standard` 使用普通片源模式。两种模式均保留帧率，默认画质为 `high`。模型准备期间先输出双三次缩放画面。
+- `{"node": "vsr", "source": "streaming", "quality": "medium"}` 是面向串流转码前的 2× 超分。可选 `medium`（默认，SDK 模式 21）或 `ultra`（模式 23），需要 Ampere 或更新的受支持 GPU。流程启用此节点并使用规则条件 `if.requires_backend: "vsr"` 时，匹配会检查该模式的显卡要求。[NVIDIA Streaming 模式](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoSuperResolution.html#streaming-modes-21-and-23)
+- `{"node": "vsr_denoise", "quality": "medium"}` 降低噪点，`{"node": "vsr_deblur", "quality": "medium"}` 处理轻微模糊。两个节点保留输入尺寸和帧率，准备期间传递该节点的输入帧。两者与普通、高码率超分均可选 `low`、`medium`、`high`、`ultra`。降噪和去模糊默认使用 `medium`。处理顺序取自流程，节点在首次请求帧时后台加载，诊断页分别报告实际状态。[NVIDIA VSR 模式](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoSuperResolution.html#choosing-a-vsr-mode)
 - `upscale` 支持选择具体模型或自动选择（`source`）。输入宽 ≤ 1280 且高 ≤ 720 使用 SD Compact，其余使用设置中的 HD 模型。另有 `resize`、`crop`、`shader` 和 `vs` 节点。
 - `restore` 使用 `models.restore` 中登记的单帧 1× 修复模型，例如 `{"node": "restore", "model": "deh264"}`。DeH264 用于 H.264 压缩痕迹。所有新节点都追加到列表末尾，拖动后按保存的顺序执行。修复放在插帧前时，插帧模型读取修复后的源帧。放在插帧后时，修复模型也会处理生成的中间帧。
 - `temporalfix` 使用 `models.temporalfix` 登记的七帧 1× TemporalFix 模型，例如 `{"node": "temporalfix", "model": "s1"}`。在节点输入帧率为 24 fps 时，三帧前瞻约为 125 ms。脚本保持中心帧的时间戳及色彩标记，缓存按当前流程的时间窗口分配。时序稳定与插帧的先后同样由列表决定。
-- 自动匹配时从上到下选择第一个符合条件的已启用流程。规则集关闭或没有启用的子规则时，该流程匹配所有视频。有启用的子规则时，命中任意一条即可。若全部未命中，则原画直通。
+- 自动匹配按流程列表从上到下检查已启用的流程，**命中第一条即停止，只执行该流程中适用于当前播放器的已启用节点**。关闭规则集或没有启用的子规则时，该流程匹配所有视频，适合放在列表末尾兜底。有启用的子规则时，命中其中任意一条即可。全部流程未命中时原画直通。
 - 两个播放器读取同一个 `nodes` 列表。mpv 将节点按顺序编译为一个或多个原生 AnimeJaNai 滤镜，NVDEC 路径在滤镜间传递 CUDA 帧。PotPlayer 的 VapourSynth 脚本在相邻模型间复用原生节点，每组最多四个模型。当时序稳定需要读取插帧生成的相邻帧时，脚本将插帧输出连接到下一组模型。
 
 mpv 脚本在打开视频或配置变更时请求一次播放计划，之后由 mpv 内部运行滤镜。PotPlayer 在打开视频或重载滤镜时读取配置。
@@ -70,5 +73,7 @@ VFG 运行库位于发行包的 `runtime/nvidia-vfg/`，适用于 Windows 上的
 `data/potplayer/status.json` 记录滤镜输入和输出的帧规格。实时送帧情况可结合播放器的掉帧数、队列和抖动判断。处理首帧时，节点检查所选模型的 CUDA 内核，并将结果写入 `data/potplayer/logs/`。
 
 空间处理保留源帧时长。PotPlayer 的 RIFE 和 VFG 按插帧相位细分输入帧的实际时间间隔。解码端跳过源帧或片源帧率变化时，输出保留经过的播放时间。
+
+插帧和随后的单帧超分或修复在同一原生节点内运行时，切镜和片尾有时需要多次显示同一张源帧。连续输出时，滤镜会复用这张图像的空间处理结果，并为每次输出分别设置时间戳。TemporalFix 按相邻帧的时序窗口取样。
 
 外部滤镜位于 `data/potplayer/external-filter/frelio_vapoursynth_filter_64.ax`，使用 Frelio 独立的 DirectShow 类标识。跳转和停止播放时，滤镜暂停接收新请求，等已发出的异步取帧回调结束，再释放脚本。 [重建滤镜](BUILD.md#potplayer-滤镜)

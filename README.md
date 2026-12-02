@@ -2,18 +2,24 @@
 
 Frelio 是 Windows x64 上的本地视频增强控制面板。它将 RIFE 插帧、AnimeJaNai 超分和其他视频处理节点编排为流程，使用 NVIDIA CUDA 原生推理。一次配置后，直接在 PotPlayer 或 mpv-AnimeJaNai 中打开视频。Frelio 界面用于修改规则、查看状态，可最小化到托盘，也可在播放时退出。
 
-RIFE、AnimeJaNai 和 TemporalFix 的原生内核适用于 GeForce RTX 30、40、50 系。PotPlayer 的 NVIDIA VFG 支持 RTX 40、50 系。首次使用时，自动规则会检查本机后端。没有可用推理设备时仍可播放原画，PotPlayer 流程也可单独使用裁剪和尺寸缩放。 [AnimeJaNai 硬件支持](https://github.com/the-database/mpv-AnimeJaNai/releases/tag/3.12.0) · [NVIDIA VFG 硬件要求](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoFrameGeneration.html#hardware-requirements)
+RIFE、AnimeJaNai 和 TemporalFix 的原生内核适用于 GeForce RTX 30、40、50 系。PotPlayer 的 NVIDIA VSR 标准超分支持 RTX 20、30、40、50 系，NVIDIA VFG 插帧支持 RTX 40、50 系。自动规则会检查本机后端。没有可用推理设备时仍可播放原画，PotPlayer 流程也可单独使用裁剪和尺寸缩放。 [AnimeJaNai 硬件支持](https://github.com/the-database/mpv-AnimeJaNai/releases/tag/3.12.0) · [NVIDIA VFX 要求](https://docs.nvidia.com/maxine/vfx/latest/WindowsVFXSDK/GetStartedonWindows.html) · [VFG 硬件要求](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoFrameGeneration.html#hardware-requirements)
 
 ## PotPlayer 快速开始
 
 1. 解压发行包到固定目录并运行 `Frelio.exe`。发行包已内置便携版 Python 3.13 与 VapourSynth R77 运行时，无需单独安装 Python 或 VapourSynth，电脑只需自备 64 位 PotPlayer。
 2. 在 Frelio 打开「设置 → Frelio 滤镜」，点击「注册」，同意 Windows 的管理员提示。Windows 会将同一个系统滤镜指向当前目录。即使旧目录已经删除，也可以在新目录直接点「注册」修复。
 3. 在 PotPlayer 打开「F5 → 滤镜 → 全局滤镜优先权 → 添加系统滤镜」。添加 **Frelio VapourSynth Filter**，设为「强制使用」。如果列表已有其他 VapourSynth 滤镜，将其设为「不使用」。保存并重启 PotPlayer。
-4. 正常打开视频。Frelio 主页会显示选中的流程、滤镜输出和实际推理后端。
+4. 使用 PotPlayer 当前的视频渲染器打开视频即可，包括 PotPlayer 自带的渲染器。Frelio 滤镜先处理视频帧，再将结果交给渲染器显示。主页会显示选中的流程、滤镜输出和实际推理后端。
 
 使用「添加系统滤镜」创建的条目会随新的注册路径生效，重新打开 PotPlayer 即可。如果曾用「添加外部滤镜」指定旧 `.ax` 文件，请将那一项换成上述系统滤镜。移除滤镜时，先在 PotPlayer 停用或移除该条目，再在 Frelio 点击「注销」。
 
 发行包已内置 NVIDIA VFG。Windows 上的 RTX 40／50 系可在「处理流程」中添加「NVIDIA VFG 插帧」，或在流程菜单切换 PotPlayer 插帧后端。展开 VFG 节点，在「模型档位」选择 Low、Medium 或 High，再按需要设置插帧倍率或目标帧率。保存后重新打开视频，主页会显示本次播放使用的档位。「设置 → PotPlayer 增强支持」可查看本机显卡和运行库状态。
+
+**真人视频可使用 NVIDIA VSR。** 在 PotPlayer 流程里添加「NVIDIA VSR 超分 2×」。一般网络视频选「普通片源」，放大时也会减轻压缩痕迹。蓝光转存等画面干净的片源可选「高码率片源」，保留更多原有纹理。两种模式均有 Low、Medium、High、Ultra 四档画质。想先超分再插帧，就把这个节点放在 RIFE 或 VFG 前面。
+
+「串流转码前」适合在重新编码前放大干净或轻度压缩的素材，提供 Medium、Ultra 两档，需 RTX 30 系或更新的受支持显卡。日常播放已压制的视频，优先按压缩程度选择「普通片源」或「高码率片源」。[NVIDIA 对 Streaming 模式的说明](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoSuperResolution.html#streaming-modes-21-and-23)
+
+暗部有明显噪点时，可单独添加「NVIDIA VSR 降噪」；画面轻微失焦时，可添加「NVIDIA VSR 去模糊」。两者都保留当前分辨率，按流程里的顺序运行。打开视频后，各节点在播放器内后台加载。超分准备期间先用双三次缩放，降噪和去模糊准备期间先传递各自的输入画面，主页会显示实际启用的效果。[NVIDIA 模式说明](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoSuperResolution.html#choosing-a-vsr-mode)
 
 ## 升级到新目录
 
@@ -35,15 +41,17 @@ script="D:/Apps/Frelio/mpv/frelio.lua"
 
 ## 处理流程
 
-- 在「主页 → 播放流程」选择自动匹配、原画或指定流程。
-- 「性能参考」提供 RTX 5090 上 1080p 片源的实测数据，可查看单个模型耗时、不同节点顺序的吞吐，以及 PotPlayer 播放时的显卡占用和功耗。
+- **自动匹配只使用从上到下第一条命中的已启用流程。** 只执行这条流程里为当前播放器启用的节点，顺序由上到下。全部未命中时播放原画。在「主页 → 播放流程」也可以手动指定一条流程。
+- 「性能参考」以 RTX 5090 实测常用的超分、修复和插帧组合，可对照先超分与先插帧的处理速度。「原生 4K」单列 3840×2160 片源直接插帧的结果。单个模型耗时和 PotPlayer 实播负载也可分别查看。
 - 主页区分目标规格和已确认的滤镜规格。实际播放掉帧与显示节奏可在播放器中查看。
-- 在「处理流程」按源视频宽度、高度和帧率设置规则。新增节点放在末尾，拖动手柄即可调整顺序。播放器按列表从上到下处理各自启用的节点。自动匹配选择第一个符合条件的已启用流程，全部未命中时原画直通。
+- 在「处理流程」按源视频宽度、高度和帧率设置规则。例如「1080p 双增强」和「所有视频只插帧」都能命中时，把「1080p 双增强」排在前面即可优先使用。新增节点放在流程末尾，拖动手柄可调整顺序。
 - 同一份流程可以在不同电脑上使用。要优先使用 VFG，可给第一条流程的规则选择「所需后端 → NVIDIA VFG（PotPlayer）」，下一条配置 RIFE 并选择「AnimeJaNai CUDA」。打开视频时按当前播放器、可见显卡和运行库匹配。硬件满足要求后，实际能跑到的帧率还取决于片源、节点顺序和所选模型。
 - 出厂的「双增强」先用 AnimeJaNai 超分，再用 RIFE 插到目标 60 fps。升级时复制的个人流程沿用原有顺序，可以在「处理流程」拖动节点调整。高分辨率视频可在 PotPlayer 手动选择「降至 1080p 后插帧」。
 - 低码率 H.264 片源出现方块或轮廓周围的碎点时，新配置可在主页手动选择「修复压缩痕迹」。已有自定义配置可在处理流程中添加「画面修复 (1×)」。DeH264 单独使用时保留源分辨率和帧率。
 - 超分后的线条或纹理在相邻帧间闪动时，可手动添加「时序稳定 (TemporalFix)」并拖到超分后。模型取连续七帧，保留当前尺寸和帧率，需要等待后续三帧。
-- 插帧支持固定倍率、固定帧率与按屏幕刷新率分频。超分节点可以按源尺寸选模型，也可以手动指定。PotPlayer 的「插帧 → 超分」相邻时在同一个原生节点内执行，中间帧保留在显存。
+- **同一流程里，每个播放器只能启用一个插帧节点。** PotPlayer 的 RIFE 与 VFG 互斥。若希望 mpv 用 RIFE、PotPlayer 用 VFG，在 RIFE 节点的「适用播放器」里选择「mpv」，然后添加 VFG。
+- 插帧可选择固定倍率、固定帧率或按屏幕刷新率分频。选「固定 2.5×」时，23.976 fps 片源输出约 59.94 fps，24.000 fps 片源输出 60 fps。需要两种片源都输出 60 fps 时选「固定帧率」。
+- 超分节点可以按源尺寸选模型，也可以手动指定。PotPlayer 的「插帧 → 超分」相邻时在同一个原生节点内执行，中间帧保留在显存。
 - 最小化可收起到系统托盘。可在设置中开启登录 Windows 时启动。
 
 模型、配置字段、添加自定义模型与播放器接入方式见 [流程接口](docs/PIPELINE.md#添加自定义模型)。

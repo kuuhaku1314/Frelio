@@ -1,4 +1,4 @@
-"""A skipped source frame must leave its elapsed time on the playback clock."""
+"""Interpolation rates and timing across the playback paths."""
 
 from fractions import Fraction
 from pathlib import Path
@@ -6,8 +6,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from engine import DATA, FACTORY_RULES, RIFE, backend_issue
-from policy import DEFAULTS, Policy
+from animejanai import render_slots
+from engine import DATA, FACTORY_RULES, RIFE, backend_issue, model_path
+from policy import DEFAULTS, Policy, Source, rife_ratio
 
 try:
     import vapoursynth as vs
@@ -15,7 +16,79 @@ except ImportError:
     vs = None
 
 
+class PlaybackRateTest(unittest.TestCase):
+    def test_source_multiplier_and_fixed_60(self):
+        ntsc = Fraction(24000, 1001)
+        for rate, scaled in ((Fraction(24), Fraction(60)), (ntsc, Fraction(60000, 1001))):
+            for kind in ("rife", "vfg"):
+                with self.subTest(rate=rate, node=kind):
+                    ratio = rife_ratio({"node": kind, "factor": 2.5}, float(rate), 60)
+                    self.assertEqual(ratio, Fraction(5, 2))
+                    self.assertEqual(rate * ratio, scaled)
+                    self.assertEqual(rate * rife_ratio({"node": kind, "target_fps": 60}, float(rate), 60), 60)
+
+    def test_fixed_factor_validation(self):
+        policy = Policy(FACTORY_RULES)
+        for kind in ("rife", "vfg"):
+            node = {"node": kind}
+            policy.pipelines[:] = [{"id": "cadence", "nodes": [node]}]
+            for value in (2, 2.5, 4):
+                node["factor"] = value
+                policy.validate()
+            for value in (True, 3, 2.55, "2.5"):
+                node["factor"] = value
+                with self.subTest(node=kind, factor=value), self.assertRaises(ValueError):
+                    policy.validate()
+
+    def test_mpv_rife_receives_fractional_multiplier(self):
+        policy = Policy(FACTORY_RULES)
+        policy.pipelines[:] = [{"id": "cadence", "nodes": [{"node": "rife", "factor": 2.5}]}]
+        with patch("policy.model_path", return_value=Path(__file__)):
+            plan = policy.resolve(Source(1920, 1080, 24000 / 1001, 60), "cadence", DEFAULTS)
+        slot = render_slots({1: ("test", plan)})
+        self.assertIn("chain_1_rife_factor_numerator=5\n", slot)
+        self.assertIn("chain_1_rife_factor_denominator=2\n", slot)
+
+
 class InterpolationTimingTest(unittest.TestCase):
+    def test_fused_cut_and_tail_preserve_pixels_and_output_timestamps(self):
+        dll = DATA / "potplayer" / "frelio_libaji.dll"
+        policy = Policy(FACTORY_RULES)
+        weight = policy.models["upscale"]["performance"]["file"]
+        if (vs is None or not dll.is_file() or not model_path("upscale", weight).is_file()
+                or not (RIFE / "rife_v4.25.onnx").is_file() or backend_issue("animejanai")):
+            self.skipTest("Requires the native bridge and bundled RIFE and HD Performance weights")
+        from potplayer import pipeline
+
+        if not hasattr(vs.core, "frelio_aji"):
+            vs.core.std.LoadPlugin(str(dll))
+        source = vs.core.std.BlankClip(width=160, height=96, length=1, fpsnum=24, fpsden=1,
+                                       format=vs.YUV420P8, color=[32, 128, 128])
+        light = vs.core.std.BlankClip(source, color=[220, 128, 128])
+        source = source + light + source + light
+
+        def stamp(n, f):
+            out = f.copy()
+            out.props["_AbsoluteTime"] = n / 24
+            return out
+
+        source = source.std.ModifyFrame(source, stamp)
+        motion = {"node": "rife", "factor": 2.5, "model": "rife425", "scene": 0.15}
+        upscale = {"node": "upscale", "model": "performance"}
+        doc = {**policy.document, "pipelines": [{"id": "fused", "nodes": [motion, upscale]},
+                                                {"id": "spatial", "nodes": [upscale]}]}
+        with tempfile.TemporaryDirectory() as temp, patch.object(pipeline, "STATE", Path(temp)):
+            runner = pipeline.Runner(doc, FACTORY_RULES.parent, DEFAULTS)
+            fused, _ = runner.build(source, 60, profile="fused")
+            spatial, _ = runner.build(source, 60, profile="spatial")
+            fused.std.SetVideoCache(mode=0)
+            for n in (*range(10), 8, 1, 6, 8):
+                with fused.get_frame(n) as actual, spatial.get_frame(n * 2 // 5) as reference:
+                    self.assertEqual([bytes(p) for p in actual], [bytes(p) for p in reference])
+                    self.assertAlmostEqual(actual.props["_AbsoluteTime"], n / 60, delta=1e-7)
+                    self.assertAlmostEqual(actual.props["_DurationNum"] / actual.props["_DurationDen"],
+                                           1 / 60, delta=1e-7)
+
     def test_fractional_interpolation_preserves_source_gaps_and_cuts(self):
         dll = DATA / "potplayer" / "frelio_libaji.dll"
         if vs is None or not dll.is_file() or not (RIFE / "rife_v4.25.onnx").is_file():

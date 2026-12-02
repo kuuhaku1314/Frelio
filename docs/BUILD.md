@@ -24,9 +24,9 @@ Frelio 对固定版本上游滤镜的改动集中在 `potplayer/frelio-filter.pa
 | --- | --- |
 | `runtime/vapoursynth/` | 便携版 64 位 Python 3.13 Embeddable + VapourSynth R77（运行 `./tools/Prepare-VapourSynthRuntime.ps1` 自动准备，使 PotPlayer 发行包零外部 Python 依赖）。 |
 | `runtime/animejanai/inference/` | AnimeJaNai 的 `aji.dll`、原生后端 DLL 及其匹配的 CUDA / TensorRT 依赖。 |
-| `runtime/animejanai/onnx/` | 根目录 `rules.json` 所列的超分、修复和时序模型。本地缺少 DeH264 或 TemporalFix 时，打包脚本下载指定的 FP16 ONNX 并校验 SHA256。 |
+| `runtime/animejanai/onnx/` | 根目录 `rules.json` 所列的超分、修复和时序模型。本地缺少 DeH264 或 TemporalFix 时，打包脚本下载指定的 ONNX 并校验 SHA256。 |
 | `runtime/animejanai/rife/` | `rife_v4.25.onnx` 和 `rife_v4.22_lite.onnx`。 |
-| `build/third-party/nvidia-vfg/nvidia_vfx-0.2.0.0-cp312-abi3-win_amd64.whl` | 从 [NVIDIA 官方索引](https://pypi.nvidia.com/nvidia-vfx/) 下载的 NVIDIA VFG 构建资源。 |
+| `build/third-party/nvidia-vfg/nvidia_vfx-0.2.0.0-cp312-abi3-win_amd64.whl` | 从 [NVIDIA 官方索引](https://pypi.nvidia.com/nvidia-vfx/) 下载的 NVIDIA VFG 与 VSR 构建资源。两种效果共用一套颜色转换内核及 SDK 基础库。 |
 | `data/potplayer/libvs_placebo.dll` | 可选。PotPlayer 的 GLSL 节点使用。 |
 
 播放器、推理库与模型的来源见 [第三方组件](../THIRD_PARTY_NOTICES.md)。已验证的 mpv 二进制来自 [mpv-winbuild 的 41868e1757 构建](https://github.com/the-database/mpv-winbuild/releases/tag/2026-11-15-41868e1757-addons-43698509897)。
@@ -39,6 +39,6 @@ Frelio 对固定版本上游滤镜的改动集中在 `potplayer/frelio-filter.pa
 ./tools/Build-Release.ps1
 ```
 
-输出为 `build/release/Frelio-Windows-x64.zip`，包含 VFG 运行库、CUDA 格式转换内核及 NVIDIA 随附的许可文件。可用 `-VfgWheel` 指定 wheel 的本地路径。所有构建产物已就绪时，可用 `-SkipBuild` 直接打包。播放器由使用者自备。
+输出为 `build/release/Frelio-Windows-x64.zip`，包含 VFG 与 VSR 运行库、CUDA 格式转换内核及 NVIDIA 随附的许可文件。可用 `-VfgWheel` 指定 wheel 的本地路径。所有构建产物已就绪时，可用 `-SkipBuild` 直接打包。播放器由使用者自备。
 
 `userdata/` 保存可复制到下一版的个人规则、设置和模型。发行包只建立空的个人模型目录，内置 ONNX 按根目录 `rules.json` 的清单打包。滤镜状态和会话缓存位于 `data/`。脚本下载的第三方源码、编译中间文件和本地测试记录位于 `build/`。

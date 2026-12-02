@@ -36,7 +36,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $project 'build/package/Frelio/app-libs') -Destination $payload -Recurse
     $files = @(
         'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'LICENSES/avisynth_filter.txt', 'LICENSES/CC-BY-4.0.txt',
-        'LICENSES/vs_temporalfix.txt',
+        'LICENSES/vs_temporalfix.txt', 'LICENSES/NVIDIA-NOTICE.txt',
         'animejanai.py', 'engine.py', 'policy.py', 'rules.json', 'mpv/frelio.lua',
         'docs/PIPELINE.md', 'docs/BUILD.md',
         'potplayer/config.py', 'potplayer/display.py', 'potplayer/frelio.vpy', 'potplayer/pipeline.py',
@@ -52,6 +52,7 @@ try {
     $vfgFiles = @(
         'frelio-vfg-color.fatbin', 'libs/NVVideoEffects.dll', 'libs/nvVFXVideoFrameGeneration.dll',
         'libs/NVCVImage.dll', 'libs/cudart64_12.dll', 'libs/nvngxruntime.dll',
+        'libs/nvVFXVideoSuperRes.dll', 'libs/nvngx_vsr.dll',
         'licenses/NVIDIA-Open-Model-License-Agreements-24-10-2025.pdf',
         'licenses/NVIDIA-Software-License-Agreement-2025.05.05.pdf',
         'licenses/product-specific-terms-for-nvidia-ai-products-2025.05.05.pdf',

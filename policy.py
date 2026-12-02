@@ -16,8 +16,16 @@ DEFAULTS = {
     "rife": "rife425", "upscale": "performance",
 }
 DEFAULT_TARGET_FPS = 60
+INTERPOLATION_FACTORS = (2, 2.5, 4)
 DEFAULT_VFG_MODE = "medium"
 VFG_MODE_LABELS = {"low": "低（Low）", "medium": "中（Medium）", "high": "高（High）"}
+DEFAULT_VSR_QUALITY = "high"
+VSR_QUALITY_LABELS = {"low": "低（Low）", "medium": "中（Medium）", "high": "高（High）", "ultra": "极高（Ultra）"}
+DEFAULT_VSR_SOURCE = "standard"
+VSR_SOURCE_LABELS = {"standard": "普通片源", "high_bitrate": "高码率片源", "streaming": "串流转码前"}
+VSR_STREAMING_QUALITIES = {key: VSR_QUALITY_LABELS[key] for key in ("medium", "ultra")}
+VSR_NODE_LABELS = {"vsr": "NVIDIA VSR 超分", "vsr_denoise": "NVIDIA VSR 降噪", "vsr_deblur": "NVIDIA VSR 去模糊"}
+VSR_DEFAULT_QUALITY = {"vsr": DEFAULT_VSR_QUALITY, "vsr_denoise": "medium", "vsr_deblur": "medium"}
 
 RESOLUTIONS = ((854, 480), (1280, 720), (1920, 1080), (2560, 1440), (3840, 2160))
 SD_SIZE = (1280, 720)
@@ -35,7 +43,10 @@ NUMERIC_RULE_FIELDS = {
 MODEL_NODES = {"restore", "upscale", "temporalfix"}
 DEFAULT_REPAIR_MODELS = {"restore": "deh264", "temporalfix": "s1"}
 MAX_SLOT_MODELS = 4
-POTPLAYER_OPERATIONS = {"resize": "尺寸缩放", "crop": "画面裁剪", "shader": "vs-placebo 着色器", "vs": "自定义 VapourSynth"}
+POTPLAYER_OPERATIONS = {
+    "resize": "尺寸缩放", "crop": "画面裁剪", "shader": "vs-placebo 着色器",
+    "vs": "自定义 VapourSynth", **VSR_NODE_LABELS,
+}
 ALLOWED_NODE_KINDS = MODEL_NODES | POTPLAYER_OPERATIONS.keys() | {"rife", "vfg"}
 
 
@@ -79,6 +90,14 @@ def registered_filename(kind, model):
 def resolve_rife(spec, models, settings):
     key = spec.get("model", settings.get("rife", DEFAULTS["rife"]))
     return key, models.get(key)
+
+
+def vsr_default_quality(kind, source=DEFAULT_VSR_SOURCE):
+    return "medium" if kind == "vsr" and source == "streaming" else VSR_DEFAULT_QUALITY[kind]
+
+
+def vsr_quality_options(source):
+    return VSR_STREAMING_QUALITIES if source == "streaming" else VSR_QUALITY_LABELS
 
 
 def upscale_model_key(key, width, height, settings):
@@ -127,7 +146,7 @@ def mpv_required_operation(node, width=None, height=None):
 def rife_ratio(node, fps, refresh):
     if fps <= 0:
         return Fraction(1)
-    if node.get("factor") in (2, 4):
+    if node.get("factor") in INTERPOLATION_FACTORS:
         return Fraction(node["factor"])
     target = node.get("target_fps")
     cap = node.get("max_fps")
@@ -164,7 +183,7 @@ def validate_condition_dict(conditions):
             raise ValueError(f"规则上限小于下限：{field}")
 
 
-def _match_rule(conditions, width, height, fps, player):
+def _match_rule(conditions, width, height, fps, player, nodes):
     fields = {"width": width, "height": height, "fps": fps}
     for key, value in conditions.items():
         if key == "requires_backend":
@@ -174,8 +193,11 @@ def _match_rule(conditions, width, height, fps, player):
         if (boundary == "min" and actual < value) or (boundary == "max" and actual > value):
             return False, ""
     if required := conditions.get("requires_backend"):
-        if required == "vfg" and player != "potplayer":
-            return False, "VFG 仅支持 PotPlayer"
+        if required in {"vfg", "vsr"} and player != "potplayer":
+            return False, f"{required.upper()} 仅支持 PotPlayer"
+        if required == "vsr" and any(node["node"] == "vsr" and node.get("enabled", True)
+                                     and node.get("source") == "streaming" for node in nodes):
+            required = "vsr_streaming"
         if issue := backend_issue(required):
             return False, issue
     return True, ""
@@ -250,7 +272,7 @@ def select_pipeline(document, *, width, height, fps, player="potplayer", overrid
         issue = ""
         for rule in rules:
             conditions = rule.get("if", {})
-            matches, unavailable = _match_rule(conditions, width, height, fps, player)
+            matches, unavailable = _match_rule(conditions, width, height, fps, player, pipe["nodes"])
             if matches:
                 return pipe, skipped + (rule.get("name") or format_rule_conditions(conditions))
             issue = unavailable or issue
@@ -337,7 +359,7 @@ class Policy:
                         raise ValueError(f"流程 {pid} 包含无效的 RIFE 播放器选项")
                     if node["enabled"]:
                         if players & motion_players:
-                            raise ValueError(f"流程 {pid} 中，每个播放器只能启用一个插帧节点")
+                            raise ValueError(f"流程 {pid} 中，每个播放器只能启用一个插帧节点（RIFE 或 VFG）")
                         motion_players.update(players)
                     if kind == "rife":
                         model_key = node.get("model", DEFAULTS["rife"])
@@ -347,9 +369,9 @@ class Policy:
                         mode = node.get("mode", DEFAULT_VFG_MODE)
                         if not isinstance(mode, str) or mode not in VFG_MODE_LABELS:
                             raise ValueError(f"流程 {pid} 的 VFG 模型档位须为 low、medium 或 high")
-                    if "factor" in node and node["factor"] is not None:
-                        if type(node["factor"]) is not int or node["factor"] not in (2, 4):
-                            raise ValueError(f"流程 {pid} 的固定插帧倍率仅支持 2× 或 4×")
+                    factor = node.get("factor")
+                    if factor is not None and (type(factor) not in (int, float) or factor not in INTERPOLATION_FACTORS):
+                        raise ValueError(f"流程 {pid} 的固定插帧倍率仅支持 2×、2.5× 或 4×")
                     if "max_fps" in node and node["max_fps"] is not None:
                         if not (15 <= node["max_fps"] <= 240):
                             raise ValueError(f"流程 {pid} 的帧率上限需在 15–240 之间")
@@ -366,6 +388,17 @@ class Policy:
                     model_key = node.get("model", "source")
                     if not isinstance(model_key, str) or not model_key.strip():
                         raise ValueError(f"流程 {pid} 的超分模型标识无效")
+                elif kind in VSR_NODE_LABELS:
+                    source = node.get("source", DEFAULT_VSR_SOURCE)
+                    if kind == "vsr":
+                        if not isinstance(source, str) or source not in VSR_SOURCE_LABELS:
+                            raise ValueError(f"流程 {pid} 的 VSR 片源类型须为 standard、high_bitrate 或 streaming")
+                    elif "source" in node:
+                        raise ValueError(f"流程 {pid} 的片源类型仅适用于 VSR 超分节点")
+                    quality = node.get("quality", vsr_default_quality(kind, source))
+                    options = vsr_quality_options(source)
+                    if not isinstance(quality, str) or quality not in options:
+                        raise ValueError(f"流程 {pid} 的 VSR 画质档位可选 {'、'.join(options)}")
                 elif kind in DEFAULT_REPAIR_MODELS:
                     key = node.get("model", DEFAULT_REPAIR_MODELS[kind])
                     if not isinstance(key, str) or not key.strip():

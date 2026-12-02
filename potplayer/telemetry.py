@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 
 from engine import DATA
+from policy import VSR_NODE_LABELS, VSR_SOURCE_LABELS
 from potplayer.setup import filter_status, is_potplayer_alive
 
 
@@ -21,6 +22,30 @@ def _native_log(stage):
         return (STATE_DIR / "logs" / name).read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
         return ""
+
+
+def _vsr_state(entry, log):
+    kind = entry["node"]
+    quality = entry["quality"].title()
+    if kind == "vsr" and entry.get("source") == "high_bitrate":
+        quality = f"High Bitrate {quality}"
+    elif kind == "vsr" and entry.get("source") == "streaming":
+        quality = f"Streaming {quality}"
+    elif kind == "vsr_denoise":
+        quality = f"Denoise {quality}"
+    elif kind == "vsr_deblur":
+        quality = f"Deblur {quality}"
+    size = f"{entry['output']['width']}x{entry['output']['height']}"
+    lines = log.splitlines()
+    fallback = f"Fallback output: {size}" in lines
+    failed = re.search(r"(?m)^Native CUDA failed: (.+)$", log)
+    if failed:
+        return ("fallback" if fallback else "unavailable"), failed[1].strip()
+    kernel = re.search(r"(?m)^Native kernels: nvidia_vsr \(NVIDIA VFX SDK, ([^,()\n]+), (RGBA8|RGB10A2)\)$", log)
+    mode_matches = "sdk_mode" not in entry or f"VSR mode: {entry['sdk_mode']}" in lines
+    if kernel and kernel[1] == quality and mode_matches and f"New Video Resolution: {size}" in lines:
+        return "cuda-native", ""
+    return ("warming" if fallback else "pending"), ""
 
 
 def read_snapshot():
@@ -82,7 +107,9 @@ def _playback_status(raw, modified):
     logs = []
     warnings = []
     runtime_failed = False
-    vfg_mode = ""
+    active_backends = []
+    vsr_preparing = ""
+    vsr_fallback = ""
     gpu = ""
     stage_titles = {
         "shader": "GLSL 着色器", "resize": "尺寸缩放", "crop": "画面裁剪", "vs": "VapourSynth",
@@ -93,18 +120,52 @@ def _playback_status(raw, modified):
         kind = entry.get("node")
         if not isinstance(kind, str):
             raise ValueError("状态文件中的节点缺少类型")
-        if kind == "libaji":
-            models = entry.get("models") or []
-            labels = [item["label"] for item in models]
-            if models and models[0]["kind"] in {"rife", "vfg"}:
-                labels[0] += f"（{entry.get('factor', 1):.3g}×）"
-            entry["display_title"] = " → ".join(labels) or "AnimeJaNai"
+        if kind == "libaji" or kind in VSR_NODE_LABELS:
             log = _native_log(entry)
             if log:
                 logs.append(log)
             device = re.search(r"(?m)^GPU:\s*(.+)$", log)
             if device:
                 gpu = device.group(1).strip()
+        if kind in VSR_NODE_LABELS:
+            if kind == "vsr":
+                name = "NVIDIA VSR"
+                family = entry.get("source", "standard")
+                if family != "standard":
+                    name += f" {VSR_SOURCE_LABELS[family]}"
+                scale, fallback = "2×", "常规缩放"
+            else:
+                name = VSR_NODE_LABELS[kind]
+                scale, fallback = "1×", "输入直通"
+            title = f"{name} {entry['quality'].title()}"
+            entry["display_title"] = f"{title} {scale}"
+            if issue := entry.get("error"):
+                entry.update(state="unavailable", display_title=f"{title} · 未启用")
+                warnings.append(f"{title}：{issue}")
+            else:
+                state, error = _vsr_state(entry, log)
+                entry["state"] = state
+                native_stages.append(state)
+                if state == "cuda-native":
+                    active_backends.append(title)
+                elif state in {"warming", "pending"}:
+                    if not vsr_preparing:
+                        vsr_preparing = f"{title} 正在准备"
+                        if state == "warming":
+                            vsr_preparing += f" · 临时{fallback}"
+                else:
+                    runtime_failed |= state == "unavailable"
+                    warnings.append(f"{title}：{error}")
+                if state in {"warming", "fallback"}:
+                    entry["display_title"] += f" · {fallback}"
+                if state == "fallback" and not vsr_fallback:
+                    vsr_fallback = f"{title} 不可用 · {fallback}"
+        elif kind == "libaji":
+            models = entry.get("models") or []
+            labels = [item["label"] for item in models]
+            if models and models[0]["kind"] in {"rife", "vfg"}:
+                labels[0] += f"（{entry.get('factor', 1):.3g}×）"
+            entry["display_title"] = " → ".join(labels) or "AnimeJaNai"
             runtime_error = log if log.startswith("Native CUDA failed: ") else ""
             issue = entry.get("error")
             kernels = set(re.findall(r"Native kernels:\s*([^\s(]+)\s*\(", log))
@@ -112,8 +173,8 @@ def _playback_status(raw, modified):
             if "nvidia_vfg" in kernels:
                 confirmed_mode = re.search(r"Native kernels: nvidia_vfg \(NVIDIA VFX SDK, (Low|Medium|High),", log)
                 if confirmed_mode:
-                    vfg_mode = confirmed_mode[1]
-                    entry["active_vfg_mode"] = vfg_mode.lower()
+                    active_backends.append(f"NVIDIA VFG {confirmed_mode[1]}")
+                    entry["active_vfg_mode"] = confirmed_mode[1].lower()
             if issue or runtime_error:
                 entry["state"] = "unavailable"
                 entry["display_title"] += " · 未启用" if issue else " · 失败"
@@ -140,10 +201,15 @@ def _playback_status(raw, modified):
     if warnings:
         if runtime_failed:
             summary, tone = "增强处理失败", "amber"
+        elif vsr_fallback:
+            summary, tone = vsr_fallback, "amber"
         else:
             summary, tone = ("原画直通" if pass_through else "部分节点未启用"), "amber"
     elif confirmed:
-        summary, tone = f"NVIDIA VFG {vfg_mode} · CUDA" if vfg_mode else "CUDA 原生", "accent"
+        names = " + ".join(dict.fromkeys(active_backends))
+        summary, tone = f"{names} · CUDA" if names else "CUDA 原生", "accent"
+    elif vsr_preparing:
+        summary, tone = vsr_preparing, "amber"
     elif native_stages:
         summary, tone = "正在确认处理方式", "amber"
     elif stages and not pass_through:

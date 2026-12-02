@@ -478,6 +478,7 @@ class Window:
             f"本机可见 CUDA 设备：{devices or '未检测到'}",
             f"RIFE / AnimeJaNai：{backend_issue('animejanai') or '显卡和运行库就绪'}",
             f"NVIDIA VFG：{backend_issue('vfg') or '显卡和运行库就绪'}",
+            f"NVIDIA VSR：{backend_issue('vsr') or '显卡和运行库就绪'}",
             f"统一配置文件：{RULES}",
             *([self.store.error] if self.store.error else []),
             *([snap["error"]] if snap.get("error") else []),
@@ -557,7 +558,7 @@ class Window:
                                    padx=16, pady=10)
         self._gpu_label.pack(fill="x")
         self._hardware_labels = {}
-        for kind, title in (("animejanai", "RIFE / AnimeJaNai"), ("vfg", "NVIDIA VFG")):
+        for kind, title in (("animejanai", "RIFE / AnimeJaNai"), ("vfg", "NVIDIA VFG"), ("vsr", "NVIDIA VSR")):
             def label_for(parent, kind=kind):
                 label = tk.Label(parent, bg=CARD_BG, font=ui_font(9), anchor="e")
                 self._hardware_labels[kind] = label
