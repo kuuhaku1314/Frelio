@@ -1,6 +1,7 @@
 """Generate a playback plan for the script loaded by a standalone mpv."""
 
 from dataclasses import asdict, replace
+from itertools import groupby
 import ctypes
 import json
 import math
@@ -68,7 +69,47 @@ def _reap_sessions(current):
             continue
 
 
-def write_plan(token, width, height, fps, refresh):
+def pixel_bit_depth(name):
+    """Component depth of the decoded pixel format, including NVDEC surface formats."""
+    if not isinstance(name, str):
+        return None
+    fmt = re.sub(r"(?:le|be)$", "", name)
+    if fmt in {"nv12", "nv21", "nv16", "nv24", "nv42", "yuyv422", "uyvy422",
+               "rgb24", "bgr24", "rgba", "bgra", "argb", "abgr", "rgb0", "bgr0", "0rgb", "0bgr"}:
+        return 8
+    if fmt in {"x2rgb10", "x2bgr10", "rgb10a2", "v210", "y210", "y410"}:
+        return 10
+    planar = re.fullmatch(r"(?:yuv[aj]?\d{3}p|gbra?p|gr[ae]y)(8|9|10|12|14|16)?", fmt)
+    if planar:
+        return int(planar[1] or 8)
+    semiplanar = re.fullmatch(r"p[024](10|12|16)", fmt)
+    return int(semiplanar[1]) if semiplanar else None
+
+
+def playback_groups(stages):
+    for conversion, run in groupby(stages, key=lambda s: s.kind == "depth8"):
+        group = tuple(run)
+        if conversion:
+            yield group
+        else:
+            yield from native_groups(group)
+
+
+def depth8_filter(pixel_format, hardware):
+    fmt = re.sub(r"(?:le|be)$", "", pixel_format)
+    if hardware:
+        if hardware == "cuda" and fmt in {"p010", "yuv420p10"}:
+            return "scale_cuda=format=nv12", "FFmpeg / CUDA"
+        raise ValueError(f"mpv 的 10-bit 转 8-bit 不支持 {hardware}[{fmt}]。NVDEC 的 P010 输入可在显存内转换")
+    packed = {"p010": "yuv420p", "p210": "yuv422p", "p410": "yuv444p", "v210": "yuv422p", "y210": "yuv422p"}
+    planar = re.fullmatch(r"(yuva?\d{3}p|gbra?p|gray)10", fmt)
+    target = planar[1] if planar else packed.get(fmt)
+    if not target:
+        raise ValueError(f"mpv 的 10-bit 转 8-bit 不支持 {fmt} 输入")
+    return f"zscale=dither=ordered,format=pix_fmts={target}", "FFmpeg / zimg"
+
+
+def write_plan(token, width, height, fps, refresh, pixel_format="", hardware=""):
     if not SESSION_ID.fullmatch(token):
         raise ValueError("无效的 mpv 会话标识")
     session = MPV_DATA / token
@@ -80,27 +121,40 @@ def write_plan(token, width, height, fps, refresh):
         fps, refresh = float(fps), float(refresh)
         if width <= 0 or height <= 0 or not all(map(math.isfinite, (fps, refresh))) or fps < 0 or refresh <= 0:
             raise ValueError("无法读取 mpv 的画面参数")
-        source = Source(width, height, fps, refresh)
+        source = Source(width, height, fps, refresh, pixel_bit_depth(pixel_format))
         settings = read_settings()
         plan = Policy(config_path()).resolve(source, "auto", settings)
         result = {"profile": plan.profile, "reason": plan.reason or "原画直通", "stats_files": [],
                   "stages": [asdict(stage) for stage in plan.stages]}
-        if plan.stages and (issue := backend_issue("animejanai")):
+        model_stages = [s for s in plan.stages if s.kind != "depth8"]
+        converts = len(model_stages) != len(plan.stages)
+        # AnimeJaNai otherwise expands 4:2:0 to 16-bit 4:4:4. Preserve P010 before
+        # the requested conversion and NV12 after it, including between native slots.
+        keep_420 = converts and bool(re.fullmatch(r"(?:p010|yuv420p10)(?:le|be)?", pixel_format))
+        if model_stages and (issue := backend_issue("animejanai")):
             result["error"] = issue
         elif plan.stages:
-            models, rife = native_model_dirs(session, plan.stages)
+            if model_stages:
+                models, rife = native_model_dirs(session, model_stages)
             filters, labels, logs = [], [], []
-            for number, group in enumerate(native_groups(plan.stages), 1):
+            for number, group in enumerate(playback_groups(plan.stages), 1):
+                if group[0].kind == "depth8":
+                    graph, result["depth_backend"] = depth8_filter(pixel_format, hardware)
+                    labels.append("frelio_depth8")
+                    filters.append(f"@frelio_depth8:lavfi=[{graph}]")
+                    continue
                 config, stats = _native_files(session, number)
                 label = "frelio_aji" if number == 1 else f"frelio_aji_{number}"
                 slot = {1: ("Frelio mpv", replace(plan, stages=group))}
                 atomic_text(config, render_slots(slot, reuse_held_frames=settings["reuse_duplicates"]))
-                filters.append(filter_option(config, stats, models=models, rife=rife, label=label))
+                filters.append(filter_option(config, stats, models=models, rife=rife, label=label, keep_420=keep_420))
                 labels.append(label)
                 logs.append(str(stats))
             scale = 2 ** sum(stage.kind == "upscale" for stage in plan.stages)
-            result.update(filter=",".join(filters), labels=labels, stats_files=logs,
-                          target={"width": width * scale, "height": height * scale, "fps": fps * float(plan.ratio)})
+            target = {"width": width * scale, "height": height * scale, "fps": fps * float(plan.ratio)}
+            if keep_420 or plan.stages[-1].kind == "depth8":
+                target["bit_depth"] = 8
+            result.update(filter=",".join(filters), labels=labels, stats_files=logs, target=target)
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         result = {"error": str(error)}
 
@@ -132,7 +186,9 @@ def read_snapshot():
             continue
 
         logs, states = [], []
-        for number, group in enumerate(native_groups(stages), 1):
+        for number, group in enumerate(playback_groups(stages), 1):
+            if group[0].kind == "depth8":
+                continue
             _, path_stats = _native_files(session, number)
             try:
                 log = path_stats.read_text(encoding="utf-8", errors="replace")
@@ -144,19 +200,25 @@ def read_snapshot():
         device = re.search(r"(?m)^GPU:\s*(.+)$", stats)
         error = raw.get("error") or plan.get("error") or ""
         bypassed = raw.get("bypassed") is True
-        confirmed = bool(states) and all(state == "cuda-native" for state in states)
+        converter = plan.get("depth_backend")
+        output_depth = pixel_bit_depth(raw.get("output_format"))
+        confirmed = bool(states or converter) and all(state == "cuda-native" for state in states)
+        if converter and plan["target"].get("bit_depth") == 8:
+            confirmed = confirmed and output_depth == 8
         failed = bool(error or {"unavailable", "inactive"}.intersection(states))
         if bypassed:
             backend, tone, output_state = "原画直通", "amber", "ready"
         elif failed:
             backend, tone, output_state = "原生 CUDA 不可用", "amber", "unconfirmed"
         elif confirmed:
-            backend, tone, output_state = "CUDA 原生", "accent", "ready"
+            backend, tone, output_state = "CUDA 原生" if states else converter, "accent", "ready"
         elif stages:
             backend, tone, output_state = "正在确认处理方式", "amber", "target"
         else:
             backend, tone, output_state = "原画直通", "muted", "ready"
-        source = raw.get("input", {})
+        source = dict(raw.get("input") or {})
+        if depth := pixel_bit_depth(source.get("format")):
+            source["bit_depth"] = depth
         output = {}
         if bypassed or not stages:
             output = source
@@ -166,6 +228,8 @@ def read_snapshot():
             # mpv's sampled FPS and renderer dimensions can still refer to the
             # previous filter after a switch. Use the active chain's output.
             output = dict(source)
+            if output_depth:
+                output.update(bit_depth=output_depth, format=raw["output_format"])
             sizes = re.findall(r"New Video Resolution:\s*(\d+)x(\d+)", stats)
             rates = re.findall(r"New Video FPS:\s*([0-9.]+)", stats)
             if sizes:

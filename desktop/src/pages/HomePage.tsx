@@ -133,13 +133,19 @@ export function HomePage({
   const out = state !== "unconfirmed" ? snap?.output || {} : {};
 
   let resValue = "—";
-  let resSub = inp.width && inp.height ? `源视频 ${inp.width}×${inp.height}` : "等待滤镜输出尺寸";
+  const depthLabel = inp.bit_depth && out.bit_depth && inp.bit_depth !== out.bit_depth
+    ? `${inp.bit_depth}-bit → ${out.bit_depth}-bit`
+    : inp.bit_depth ? `${inp.bit_depth}-bit` : "";
+  const sourceSize = inp.width && inp.height
+    ? `源视频 ${inp.width}×${inp.height}${depthLabel ? ` · ${depthLabel}` : ""}`
+    : "";
+  let resSub = sourceSize || "等待滤镜输出尺寸";
   let resTone: "neutral" | "blue" | "amber" = "neutral";
   if (out.width && out.height) {
     resValue = `${out.width} × ${out.height}`;
     const scale = formatScale(inp.width, inp.height, out.width, out.height);
     const upscaled = Boolean(inp.width && out.width > inp.width);
-    resSub = scale && inp.width ? `源视频 ${inp.width}×${inp.height} · ${scale}` : resSub;
+    if (scale && sourceSize) resSub = `${sourceSize} · ${scale}`;
     resTone = isTarget ? "amber" : upscaled ? "blue" : "neutral";
   }
 

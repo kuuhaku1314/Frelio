@@ -35,10 +35,14 @@ local function config_key()
         "\0" .. (read_file(utils.join_path(userdata, "settings.json")) or "")
 end
 
+local function matches_label(filter, label)
+    local name = label == "frelio_depth8" and "lavfi" or "animejanai"
+    return filter.label == label and filter.name == name
+end
+
 local function owns(filter)
-    if filter.name ~= "animejanai" then return false end
     for _, label in ipairs(attached) do
-        if filter.label == label then return true end
+        if matches_label(filter, label) then return true end
     end
     return false
 end
@@ -47,7 +51,7 @@ local function attachment_issue()
     if #attached == 0 then return end
     local next_label = 1
     for _, filter in ipairs(mp.get_property_native("vf", {})) do
-        if filter.name == "animejanai" and filter.label == attached[next_label] then
+        if matches_label(filter, attached[next_label]) then
             if filter.enabled == false then return "mpv 已停用 Frelio 滤镜" end
             next_label = next_label + 1
             if next_label > #attached then return end
@@ -66,12 +70,15 @@ local function native_order_issue()
             actual[#actual + 1] = name
         end
     end
-    local stages = pending_order.stages
-    if #actual < #stages then return end
+    local models = {}
+    for _, stage in ipairs(pending_order.stages) do
+        if stage.kind ~= "depth8" then models[#models + 1] = stage.model:gsub("%.onnx$", "") end
+    end
+    if #actual < #models then return end
     pending_order = nil
-    if #actual ~= #stages then return "mpv 原生滤镜报告的模型数量与配置不符" end
-    for i, stage in ipairs(stages) do
-        if actual[i] ~= stage.model:gsub("%.onnx$", "") then
+    if #actual ~= #models then return "mpv 原生滤镜报告的模型数量与配置不符" end
+    for i, model in ipairs(models) do
+        if actual[i] ~= model then
             return "mpv 原生滤镜报告的模型顺序与配置不符"
         end
     end
@@ -86,11 +93,17 @@ local function install_filters(plan)
     end
     attached = labels
     if not mp.commandv("vf", "add", plan.filter) then
-        return "无法加载 AnimeJaNai，请检查播放器构建和渲染配置"
+        return "无法加载 Frelio 滤镜，请检查播放器构建和渲染配置"
     end
     local issue = attachment_issue()
     if not issue and #plan.stages > 1 then pending_order = plan end
     return issue
+end
+
+local function decoded_format(params)
+    local hw = params["hw-pixelformat"]
+    if hw and hw ~= "" then return hw end
+    return params.pixelformat or ""
 end
 
 local function publish()
@@ -103,7 +116,9 @@ local function publish()
         token = current_token,
         error = error_message,
         bypassed = error_message ~= nil and #attached == 0,
-        input = {width = source.w, height = source.h, fps = mp.get_property_number("container-fps", 0)},
+        input = {width = source.w, height = source.h, fps = mp.get_property_number("container-fps", 0),
+                 format = decoded_format(source)},
+        output_format = decoded_format(mp.get_property_native("video-out-params", {})),
         refresh = mp.get_property_number("display-fps", 60),
         frame_drops = mp.get_property_number("frame-drop-count"),
         avsync = mp.get_property_number("avsync"),
@@ -163,7 +178,9 @@ local function update()
     local fps = mp.get_property_number("container-fps", 0)
     local refresh = mp.get_property_number("display-fps", 60)
     if refresh <= 0 then refresh = 60 end
-    local key = string.format("%dx%d/%.4f/%.2f", params.w, params.h, fps, refresh)
+    local format = decoded_format(params)
+    local hardware = params["hw-pixelformat"] and format ~= params.pixelformat and params.pixelformat or ""
+    local key = string.format("%dx%d/%.4f/%.2f/%s/%s", params.w, params.h, fps, refresh, hardware, format)
     if key == signature then return end
     signature = key
     cancel_request()
@@ -182,7 +199,7 @@ local function update()
     local result_path = utils.join_path(data, "mpv-direct/" .. token .. "/plan.json")
     request = mp.command_native_async({
         name = "subprocess",
-        args = {app, "--mpv-plan", token, tostring(params.w), tostring(params.h), tostring(fps), tostring(refresh)},
+        args = {app, "--mpv-plan", token, tostring(params.w), tostring(params.h), tostring(fps), tostring(refresh), format, hardware},
         playback_only = true,
     }, function(success, result)
         if current ~= generation or not active then

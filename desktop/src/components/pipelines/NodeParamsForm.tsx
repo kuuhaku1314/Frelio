@@ -368,6 +368,9 @@ export function NodeParamsForm({
         </div>
       )}
 
+      {kind === "depth8" && (
+        <p className="text-[12px] text-[#8E8E96]">仅在输入为 10-bit 时转换。放在超分或插帧前，可让后续节点处理 8-bit 画面。</p>
+      )}
       {kind === "resize" && (
         <>
           <div className="grid grid-cols-[104px_1fr] items-center gap-3">

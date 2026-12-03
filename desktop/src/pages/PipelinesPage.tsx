@@ -594,6 +594,8 @@ export function PipelinesPage({
       node = { node: "upscale", model: "source", enabled: true };
     } else if (kind === "restore" || kind === "temporalfix") {
       node = { node: kind, model: boot.catalog.default_repair_models[kind], enabled: true };
+    } else if (kind === "depth8") {
+      node = { node: "depth8", enabled: true };
     } else if (kind === "resize") {
       node = { node: "resize", width: 1920, height: 1080, method: "spline36", enabled: true };
     } else if (kind === "crop") {
@@ -754,6 +756,7 @@ export function PipelinesPage({
       onClick: () => addNode("vsr_deblur"),
     },
     { section: "几何与自定义" },
+    { label: "10-bit 转 8-bit", onClick: () => addNode("depth8") },
     { label: "尺寸缩放 (Resize)", hint: "PotPlayer", onClick: () => addNode("resize") },
     { label: "画面裁剪 (Crop)", hint: "PotPlayer", onClick: () => addNode("crop") },
     { label: "GLSL 着色器", hint: "PotPlayer", onClick: () => addNode("shader") },

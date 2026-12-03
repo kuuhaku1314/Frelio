@@ -46,11 +46,11 @@ pub fn resolve_python_exe(root: &Path) -> PathBuf {
     PathBuf::from("python")
 }
 
-/// Fast headless CLI entrypoint for `mpv/frelio.lua` (`Frelio.exe --mpv-plan SESSION W H FPS HZ`).
+/// Headless entrypoint for `mpv/frelio.lua` (`--mpv-plan SESSION W H FPS HZ [PIXEL_FORMAT [HARDWARE]]`).
 pub fn run_mpv_plan(plan_args: &[String]) -> i32 {
     let root = resolve_project_root();
     let python = resolve_python_exe(&root);
-    let script = r#"import sys; sys.path.insert(0, sys.argv[1]); from mpv_direct import write_plan; write_plan(*sys.argv[2:7])"#;
+    let script = r#"import sys; sys.path.insert(0, sys.argv[1]); from mpv_direct import write_plan; write_plan(*sys.argv[2:])"#;
     let status = Command::new(python)
         .creation_flags(CREATE_NO_WINDOW)
         .current_dir(&root)

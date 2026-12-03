@@ -6,7 +6,9 @@ import unittest
 from unittest.mock import patch
 
 from engine import FACTORY_RULES
+from mpv_direct import depth8_filter, pixel_bit_depth, playback_groups, write_plan
 from policy import (
+    DEFAULTS,
     DEFAULT_VFG_MODE,
     DEFAULT_VSR_QUALITY,
     VFG_MODE_LABELS,
@@ -25,6 +27,69 @@ class PipelinePolicyTest(unittest.TestCase):
 
     def _pipe(self, pid):
         return next(p for p in self.policy.pipelines if p["id"] == pid)
+
+    def test_bit_depth_rule_matches_decoder_input_on_both_players(self):
+        ten = {"id": "ten", "nodes": [{"node": "upscale"}], "rules": [{"if": {"bit_depth": 10, "width_max": 1920}}]}
+        eight = {"id": "eight", "nodes": [], "rules": [{"if": {"bit_depth": 8}}]}
+        fallback = {"id": "other", "nodes": [], "rules": []}
+        self.policy.pipelines[:] = [ten, eight, fallback]
+        self.policy.validate()
+        for depth, width, want in [(8, 1920, eight), (10, 1920, ten), (10, 3840, fallback),
+                                  (12, 1920, fallback), (None, 1920, fallback)]:
+            with self.subTest(depth=depth, width=width):
+                pipe, reason = select_pipeline(self.policy.document, width=width, height=1080, fps=24, bit_depth=depth)
+                self.assertIs(pipe, want)
+                source = Source(width, 1080, 24, 60, depth)
+                self.assertEqual(self.policy.resolve(source, "auto", {}).profile, want["id"])
+                if depth in (8, 10) and width == 1920:
+                    self.assertIn(f"{depth}-bit", reason)
+        ten["rules"][0]["enabled"] = False
+        self.assertIs(select_pipeline(self.policy.document, width=1920, height=1080, fps=24, bit_depth=8)[0], ten)
+        for invalid in ("10", 10.0, True, None, 12):
+            ten["rules"][0]["if"]["bit_depth"] = invalid
+            with self.assertRaisesRegex(ValueError, "位深"):
+                self.policy.validate()
+
+    def test_mpv_component_depth_for_software_and_hardware_formats(self):
+        for fmt, depth in (("nv12", 8), ("yuv420p", 8), ("yuvj444p", 8), ("p010", 10),
+                           ("p010le", 10), ("yuv420p10le", 10), ("yuv422p10", 10),
+                           ("gbrp10", 10), ("p016", 16), ("yuv420p12", 12), ("cuda", None), ("", None)):
+            with self.subTest(fmt=fmt):
+                self.assertEqual(pixel_bit_depth(fmt), depth)
+
+    def test_mpv_depth_conversion_preserves_order_and_skips_eight_bit(self):
+        pipe = self._pipe("both")
+        pipe["nodes"] = [{"node": "upscale"}, {"node": "depth8"}, {"node": "depth8"},
+                         {"node": "rife", "model": "rife425", "factor": 2}]
+        for bits, groups in ((10, [["upscale"], ["depth8"], ["rife"]]), (8, [["upscale", "rife"]])):
+            with self.subTest(bits=bits), patch("policy.model_path") as path:
+                path.return_value.is_file.return_value = True
+                plan = self.policy.resolve(Source(1920, 1080, 24, 60, bits), pipe["id"], {})
+                self.assertEqual([[s.kind for s in g] for g in playback_groups(plan.stages)], groups)
+        self.assertEqual(depth8_filter("p010le", "cuda")[0], "scale_cuda=format=nv12")
+        self.assertIn("yuv422p", depth8_filter("yuv422p10", "")[0])
+        with self.assertRaisesRegex(ValueError, "NVDEC"):
+            depth8_filter("p010", "d3d11")
+
+    def test_mpv_only_requests_eight_bit_native_output_for_an_active_conversion(self):
+        with TemporaryDirectory() as temp:
+            base = Path(temp)
+            rules = base / "rules.json"
+            doc = self.policy.document
+            doc["models"] = {}
+            doc["pipelines"] = [{"id": "convert", "nodes": [{"node": "depth8"}, {"node": "upscale"}]}]
+            rules.write_text(json.dumps(doc), encoding="utf-8")
+            with (patch("mpv_direct.MPV_DATA", base), patch("mpv_direct.config_path", return_value=rules),
+                  patch("mpv_direct.read_settings", return_value=DEFAULTS), patch("mpv_direct.backend_issue", return_value=""),
+                  patch("mpv_direct.native_model_dirs", return_value=(base, base)), patch("policy.model_path") as model):
+                model.return_value.is_file.return_value = True
+                for fmt, active in (("p010", True), ("nv12", False)):
+                    write_plan("0-1-1", 1920, 1080, 24, 60, fmt, "cuda")
+                    plan = json.loads((base / "0-1-1/plan.json").read_text(encoding="utf-8"))
+                    self.assertNotIn("error", plan, plan)
+                    self.assertEqual("frelio_depth8" in plan["labels"], active)
+                    self.assertEqual("output-444=%2%no" in plan["filter"], active)
+                    self.assertEqual(plan["target"].get("bit_depth"), 8 if active else None)
 
     def test_factory_1080p_double_enhancement_selects_one_motion_backend(self):
         for player, has_vfg, profile, motion in [

@@ -4,7 +4,7 @@ Frelio 将源信息和屏幕信息解析成播放计划。`policy.py` 负责选�
 
 | 接口 | 输入 | 输出 |
 | --- | --- | --- |
-| 规则解析 | `Source(width, height, fps, refresh)`、播放模式、用户设置 | `Plan(profile, reason, stages, ratio)` |
+| 规则解析 | `Source(width, height, fps, refresh, bit_depth)`、播放模式、用户设置 | `Plan(profile, reason, stages, ratio)` |
 | 原生槽位编译 | 计划、推理偏好、槽位 ID | 独立会话的 `animejanai.conf` |
 | mpv 滤镜控制 | 当前视频规格、播放计划 | 挂载或移除 `@frelio_aji` |
 | 运行状态 | 当前槽位的原生统计 | 按节点返回 `cuda-native`、`unavailable`、`pending` 或 `inactive` |
@@ -20,6 +20,8 @@ mpv 与 PotPlayer 共用 `userdata/rules.json`。根目录的 `rules.json` 提�
 - `models.rife` 用上游版本码选择对应的 RIFE ONNX。`models.upscale` 用模型目录内的 ONNX 文件名注册超分模型。
 - `pipelines` 是有序流程数组，每条流程包含 `id`、`name`、`enabled`（流程开关）、`rules_enabled`（规则集开关）、`rules`（附属准入规则数组，每条含 `name`、`enabled`、`if`）与 `nodes`（有序逻辑节点数组）。
 - 「处理流程」的匹配条件可分别配置源视频宽度、高度和帧率。尺寸预设仅填入宽高范围，上下限都包含边界。
+- `if.bit_depth` 可设为整数 `8` 或 `10`，省略表示不限。PotPlayer 读取进入滤镜的 VapourSynth 格式，mpv 读取解码器输出的像素格式。解码位深未知时，继续匹配其他规则。
+- `{"node": "depth8"}` 按流程顺序将 10-bit 输入量化为 8-bit，其他位深直接通过。规则始终按流程入口匹配。PotPlayer 使用 zimg 有序抖动，保留尺寸、色度采样、色彩属性和时间戳。mpv 的 NVDEC P010 路径使用 `scale_cuda` 输出 NV12，常见软件解码 YUV 输入使用 `zscale`。转换 10-bit 4:2:0 片源时，mpv 的 AnimeJaNai 槽位也保留 4:2:0，让后续节点继续处理 8-bit。其他硬件表面的 10-bit 转换会在诊断中提示。HDR 片源仍使用原传递曲线。
 - 每条规则可选 `if.requires_backend`。`animejanai` 检查 CUDA 显卡和 AnimeJaNai 运行库。`vfg` 与 `vsr` 分别检查 PotPlayer 及相应效果所需的显卡和运行库。省略时仅使用片源条件。所需后端不可用时继续按列表匹配，手动选定流程时直接执行该流程，并显示各节点的实际状态。
 - `rife` 和 `vfg` 默认固定 60 fps，可选 `factor`（`2`、`2.5` 或 `4` 倍）、`target_fps`（固定输出目标）或 `max_fps`（按屏幕刷新率整数分频，取不超过上限的最高帧率）。例如 `{"node": "rife", "factor": 2.5}` 使用精确的 5/2 倍率，将 24000/1001 fps 转为 60000/1001 fps。固定输出目标低于源帧率时保留源帧率。每个播放器在一个流程中最多启用一个 RIFE，可配置 `scene`、`model` 和 `player`（`all`、`mpv` 或 `potplayer`）。
 - `vfg` 节点在 PotPlayer 中使用 NVIDIA VFG。`mode` 可取 `low`、`medium`、`high`，省略时使用 `medium`。档位可与插帧目标和切镜阈值独立配置。例如 `{"node": "vfg", "mode": "high", "factor": 2}` 表示用 High 档插到源帧率的两倍。**同一流程中，每个播放器只可启用一个插帧节点。** RIFE 与 VFG 的适用播放器重叠时互斥。配置 `{"node": "rife", "player": "mpv"}` 和 `{"node": "vfg"}` 即可让两个播放器各用一种。

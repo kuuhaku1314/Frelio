@@ -112,6 +112,7 @@ def _playback_status(raw, modified):
     vsr_fallback = ""
     gpu = ""
     stage_titles = {
+        "depth8": "10-bit 转 8-bit",
         "shader": "GLSL 着色器", "resize": "尺寸缩放", "crop": "画面裁剪", "vs": "VapourSynth",
     }
 

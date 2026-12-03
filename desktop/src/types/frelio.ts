@@ -13,6 +13,7 @@ export interface RuleCondition {
   height_max?: number;
   fps_min?: number;
   fps_max?: number;
+  bit_depth?: number;
   requires_backend?: "animejanai" | "vfg" | "vsr" | string;
 }
 
@@ -32,6 +33,7 @@ export interface PipelineNode {
     | "vsr_deblur"
     | "restore"
     | "temporalfix"
+    | "depth8"
     | "resize"
     | "crop"
     | "shader"
@@ -115,8 +117,8 @@ export interface PlayerSnapshot {
   filter_note?: string;
   profile?: string;
   rule?: string;
-  input?: { width?: number; height?: number; fps?: number };
-  output?: { width?: number; height?: number; fps?: number };
+  input?: { width?: number; height?: number; fps?: number; bit_depth?: number };
+  output?: { width?: number; height?: number; fps?: number; bit_depth?: number };
   output_state?: "ready" | "target" | "unconfirmed";
   refresh?: number;
   updated_at?: number;
@@ -160,6 +162,7 @@ export interface CatalogMeta {
   modes: Record<string, string>;
   defaults: FrelioSettings;
   default_target_fps: number;
+  rule_bit_depths: number[];
   min_target_fps: number;
   max_target_fps: number;
   interpolation_factors: number[];

@@ -20,9 +20,7 @@ profile = os.environ.get("FRELIO_POTPLAYER_PROFILE") or None
 probe = bool(globals().get("VpsFilterIsProbe"))
 result, status = api["run"](source, refresh, profile=profile, probe=probe)
 VpsFilterSourceRadius = status["source_radius"]
-VpsFilterDisconnect = status["pass_through"] and all(
-    stage.get("preflight_blocked") for stage in status["stages"]
-)
+VpsFilterDisconnect = status.pop("disconnect")
 if not probe or VpsFilterDisconnect:
     status.update(display=device, pid=os.getpid(), updated_at=time.time())
     video_path = globals().get("VpsFilterSourcePath")

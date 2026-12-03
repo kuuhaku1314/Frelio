@@ -44,11 +44,13 @@ class DesktopBridgeTest(unittest.TestCase):
             # Valid edit commits atomically
             edited = copy.deepcopy(boot["doc"])
             edited["pipelines"][0]["name"] = "测试插帧流程"
+            edited["pipelines"][0]["rules"][0]["if"]["bit_depth"] = 10
             res = desktop_bridge.handle_request(state, {"method": "save_rules", "params": {"doc": edited}})
             self.assertTrue(res["ok"])
             self.assertEqual(res["doc"]["pipelines"][0]["name"], "测试插帧流程")
             on_disk = json.loads(rules_file.read_text(encoding="utf-8"))
             self.assertEqual(on_disk["pipelines"][0]["name"], "测试插帧流程")
+            self.assertEqual(on_disk["pipelines"][0]["rules"][0]["if"]["bit_depth"], 10)
 
             # Invalid pipeline edit fails validation and leaves disk untouched
             bad = copy.deepcopy(res["doc"])

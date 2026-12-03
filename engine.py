@@ -123,11 +123,13 @@ def model_path(kind, filename):
     return shipped if shipped.is_file() else USER_MODELS / folder.name / filename
 
 
-def filter_option(config, stats, *, models, rife, label):
+def filter_option(config, stats, *, models, rife, label, keep_420=False):
     options = {
         "lib": INFERENCE / "aji.dll", "conf": config, "stats": stats,
         "model-dir": models, "rife-model-dir": rife, "stream-mode": "required", "slot": 1,
     }
+    if keep_420:
+        options["output-444"] = "no"
     # mpv's length-quoted syntax preserves the colon in absolute drive paths.
     filter_string = f"@{label}:animejanai"
     for key, value in options.items():

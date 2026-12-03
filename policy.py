@@ -41,6 +41,7 @@ NUMERIC_RULE_FIELDS = {
     "width_min", "width_max", "height_min", "height_max",
     "fps_min", "fps_max",
 }
+RULE_BIT_DEPTHS = (8, 10)
 
 MODEL_NODES = {"restore", "upscale", "temporalfix"}
 DEFAULT_REPAIR_MODELS = {"restore": "deh264", "temporalfix": "s1"}
@@ -49,7 +50,7 @@ POTPLAYER_OPERATIONS = {
     "resize": "尺寸缩放", "crop": "画面裁剪", "shader": "vs-placebo 着色器",
     "vs": "自定义 VapourSynth", **VSR_NODE_LABELS,
 }
-ALLOWED_NODE_KINDS = MODEL_NODES | POTPLAYER_OPERATIONS.keys() | {"rife", "vfg"}
+ALLOWED_NODE_KINDS = MODEL_NODES | POTPLAYER_OPERATIONS.keys() | {"rife", "vfg", "depth8"}
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,7 @@ class Source:
     height: int
     fps: float
     refresh: float
+    bit_depth: int | None = None
 
 
 @dataclass(frozen=True)
@@ -168,6 +170,10 @@ def validate_condition_dict(conditions):
     if not isinstance(conditions, dict):
         raise ValueError("规则条件必须是对象")
     for key, value in conditions.items():
+        if key == "bit_depth":
+            if type(value) is not int or value not in RULE_BIT_DEPTHS:
+                raise ValueError("视频位深请选择 8-bit 或 10-bit")
+            continue
         if key == "requires_backend":
             if type(value) is not str or value not in BACKEND_LABELS:
                 raise ValueError("规则所需后端无效")
@@ -185,10 +191,12 @@ def validate_condition_dict(conditions):
             raise ValueError(f"规则上限小于下限：{field}")
 
 
-def _match_rule(conditions, width, height, fps, player, nodes):
+def _match_rule(conditions, width, height, fps, bit_depth, player, nodes):
+    if "bit_depth" in conditions and conditions["bit_depth"] != bit_depth:
+        return False, ""
     fields = {"width": width, "height": height, "fps": fps}
     for key, value in conditions.items():
-        if key == "requires_backend":
+        if key not in NUMERIC_RULE_FIELDS:
             continue
         field, boundary = key.rsplit("_", 1)
         actual = fields[field]
@@ -230,6 +238,8 @@ def format_rule_conditions(conditions):
     elif f_max is not None:
         parts.append("< 58 fps" if f_max == 57.999 else f"≤ {_num(f_max)} fps")
 
+    if depth := conditions.get("bit_depth"):
+        parts.append(f"{depth}-bit")
     if required := conditions.get("requires_backend"):
         parts.append(f"{BACKEND_LABELS[required]} 可用")
     return " · ".join(parts) if parts else "匹配所有视频"
@@ -241,7 +251,7 @@ def enabled_rules(pipe):
     return [rule for rule in pipe.get("rules", []) if rule.get("enabled", True)]
 
 
-def select_pipeline(document, *, width, height, fps, player="potplayer", override=None):
+def select_pipeline(document, *, width, height, fps, bit_depth=None, player="potplayer", override=None):
     """Unified matching engine shared by all playback frontends.
 
     - Global disabled (`enabled=False`) without manual override -> inactive (passthrough).
@@ -274,7 +284,7 @@ def select_pipeline(document, *, width, height, fps, player="potplayer", overrid
         issue = ""
         for rule in rules:
             conditions = rule.get("if", {})
-            matches, unavailable = _match_rule(conditions, width, height, fps, player, pipe["nodes"])
+            matches, unavailable = _match_rule(conditions, width, height, fps, bit_depth, player, pipe["nodes"])
             if matches:
                 return pipe, skipped + (rule.get("name") or format_rule_conditions(conditions))
             issue = unavailable or issue
@@ -443,6 +453,7 @@ class Policy:
             width=source.width,
             height=source.height,
             fps=source.fps,
+            bit_depth=source.bit_depth,
             player="mpv",
             override=override,
         )
@@ -453,10 +464,15 @@ class Policy:
         stages, skipped = [], []
         ratio = Fraction(1)
         width, height = source.width, source.height
+        depth = source.bit_depth
 
         for node in enabled_nodes:
             kind = node["node"]
-            if kind == "rife":
+            if kind == "depth8":
+                if depth == 10:
+                    stages.append(Stage("depth8", "", "10-bit 转 8-bit"))
+                    depth = 8
+            elif kind == "rife":
                 if source.fps <= 0:
                     skipped.append("无法读取源帧率，跳过插帧")
                     continue

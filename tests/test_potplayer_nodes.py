@@ -17,6 +17,48 @@ except ImportError:
 
 @unittest.skipUnless(vs is not None and sys.platform == "win32", "Requires VapourSynth on Windows")
 class PotPlayerNodeTest(unittest.TestCase):
+    def test_depth8_converts_only_ten_bit_and_preserves_timing_and_color(self):
+        from potplayer import pipeline
+
+        runner = pipeline.Runner({"pipelines": [{"id": "convert", "nodes": [{"node": "depth8"}, {"node": "depth8"}]}]},
+                                 Path("."), DEFAULTS)
+        for fmt in (vs.YUV420P8, vs.YUV420P10, vs.YUV422P10, vs.YUV444P10, vs.YUV420P16):
+            source = vs.core.std.BlankClip(width=96, height=64, format=fmt, fpsnum=24000, fpsden=1001)
+            if source.format.bits_per_sample == 10:
+                props = dict(_Matrix=9, _Primaries=9, _Transfer=16, _Range=0, _AbsoluteTime=4.25, TestTag=12)
+                if source.format.subsampling_w or source.format.subsampling_h:
+                    props["_ChromaLocation"] = 0
+                source = source.std.BlankClip(color=[65, 514, 513]).std.SetFrameProps(**props)
+            out, status = runner.build(source, 60)
+            if source.format.bits_per_sample != 10:
+                self.assertIs(out, source)
+                self.assertFalse(status["stages"])
+                continue
+            self.assertEqual([s["node"] for s in status["stages"]], ["depth8"])
+            self.assertEqual((out.width, out.height, out.num_frames, out.fps), (96, 64, source.num_frames, source.fps))
+            self.assertEqual(out.format.id, source.format.replace(bits_per_sample=8).id)
+            with source.get_frame(0) as a, out.get_frame(0) as b, out.get_frame(1) as same:
+                for prop in (*props, "_DurationNum", "_DurationDen"):
+                    self.assertEqual(a.props[prop], b.props[prop])
+                self.assertTrue({16, 17}.issuperset(bytes(b[0])))
+                self.assertEqual(bytes(b[0]), bytes(same[0]))
+
+    def test_probe_keeps_unmatched_depth_available_while_another_depth_has_a_rule(self):
+        from potplayer import pipeline
+
+        doc = {"pipelines": [{"id": "ten", "rules": [{"if": {"bit_depth": 10, "width_max": 1920}}],
+                              "nodes": [{"node": "crop", "left": 2}]}]}
+        runner = pipeline.Runner(doc, Path("."), DEFAULTS, probe=True)
+        for fmt, w, profile, bypass, disconnect in (
+            (vs.YUV420P16, 1920, "original", True, False), (vs.YUV420P8, 1920, "original", True, False),
+            (vs.YUV420P10, 1920, "ten", False, False), (vs.YUV420P8, 3840, "original", True, True),
+        ):
+            with self.subTest(fmt=fmt, width=w):
+                src = vs.core.std.BlankClip(width=w, height=1080, format=fmt)
+                _, status = runner.build(src, 60)
+                self.assertEqual((status["profile"], status["pass_through"], status["disconnect"]),
+                                 (profile, bypass, disconnect))
+
     def test_noop_crop_and_resize_allow_directshow_to_disconnect(self):
         from potplayer import pipeline
 

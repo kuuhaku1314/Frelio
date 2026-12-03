@@ -77,6 +77,7 @@ export function RuleEditorForm({
   const [fpsMin, setFpsMin] = useState(cond.fps_min != null ? String(cond.fps_min) : "");
   const [fpsMax, setFpsMax] = useState(cond.fps_max != null ? String(cond.fps_max) : "");
   const [backend, setBackend] = useState<string>(cond.requires_backend || "");
+  const [bitDepth, setBitDepth] = useState(cond.bit_depth?.toString() || "");
   const [error, setError] = useState("");
 
   const sizePreset = detectSizePreset(wMin, wMax, hMin, hMax);
@@ -128,6 +129,7 @@ export function RuleEditorForm({
       if (backend) {
         nextCond.requires_backend = backend;
       }
+      if (bitDepth) nextCond.bit_depth = Number(bitDepth);
 
       setError("");
       const updated: PipelineRule = {
@@ -261,6 +263,19 @@ export function RuleEditorForm({
           </div>
         </div>
       )}
+
+      <div className="grid grid-cols-[104px_1fr] items-center gap-3">
+        <label className="text-[12px] text-[#8E8E96]">视频位深</label>
+        <Select
+          value={bitDepth}
+          options={[
+            { value: "", label: "不限" },
+            ...catalog.rule_bit_depths.map((depth) => ({ value: String(depth), label: `${depth}-bit` })),
+          ]}
+          onChange={setBitDepth}
+          className="w-[180px]"
+        />
+      </div>
 
       {/* Required Backend */}
       <div className="grid grid-cols-[104px_1fr] items-center gap-3">

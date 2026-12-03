@@ -22,7 +22,7 @@ if str(WORKSPACE) not in sys.path:
 from animejanai import render_slots
 from engine import MODELS, NVIDIA_VFG, RIFE, USERDATA, atomic_text, backend_issue, cuda_device, model_path, native_model_dirs
 from policy import (
-    DEFAULTS, DEFAULT_VFG_MODE, DEFAULT_VSR_SOURCE, MAX_SLOT_MODELS, MODEL_NODES,
+    DEFAULTS, DEFAULT_VFG_MODE, DEFAULT_VSR_SOURCE, MAX_SLOT_MODELS, MODEL_NODES, RULE_BIT_DEPTHS,
     VSR_NODE_LABELS, Plan, Stage, nodes_for_player, resolve_model, resolve_rife, rife_filename, rife_ratio,
     select_pipeline, vsr_default_quality,
 )
@@ -39,6 +39,7 @@ def clip_info(clip):
         "height": clip.height,
         "fps": float(clip.fps),
         "format": clip.format.name if clip.format else None,
+        "bit_depth": clip.format.bits_per_sample if clip.format else None,
     }
 
 
@@ -98,6 +99,12 @@ class Runner:
         if not any(args.values()):
             return clip, "pass-through"
         return self.core.std.CropRel(clip, **args), "VapourSynth std.CropRel"
+
+    def depth8(self, clip, _spec):
+        if clip.format.bits_per_sample != 10:
+            return clip, "pass-through"
+        output_format = clip.format.replace(bits_per_sample=8)
+        return self.core.resize.Point(clip, format=output_format.id, dither_type="ordered"), "VapourSynth / zimg"
 
     def detect_cuts(self, clip, threshold):
         if threshold is None or clip.num_frames < 2:
@@ -299,14 +306,10 @@ class Runner:
         if not clip.format or not clip.width or not clip.height:
             raise ValueError("The pipeline needs a constant-size, constant-format input")
 
-        pipe, reason = select_pipeline(
-            self.document,
-            width=clip.width,
-            height=clip.height,
-            fps=float(clip.fps),
-            player="potplayer",
-            override=profile,
-        )
+        source_params = dict(width=clip.width, height=clip.height, fps=float(clip.fps),
+                             player="potplayer", override=profile)
+        depth = clip.format.bits_per_sample
+        pipe, reason = select_pipeline(self.document, bit_depth=depth, **source_params)
         profile_id = pipe["id"] if pipe is not None else "original"
         nodes = nodes_for_player(pipe, "potplayer") if pipe is not None else []
         self.device = None
@@ -353,7 +356,8 @@ class Runner:
                     stages.append(stage)
                 i = end - 1
             else:
-                operation = {"resize": self.resize, "crop": self.crop, "shader": self.shader, "vs": self.plugin}[kind]
+                operation = {"depth8": self.depth8, "resize": self.resize, "crop": self.crop,
+                             "shader": self.shader, "vs": self.plugin}[kind]
                 try:
                     output, backend = operation(clip, spec)
                     if not isinstance(output, vs.VideoNode) or not output.format or not output.width or not output.height:
@@ -372,6 +376,18 @@ class Runner:
             lookahead = stage.get("temporal_radius") or stage.get("held_lookahead")
             if lookahead and not stage.get("error"):
                 source_radius += math.ceil(lookahead * float(original.fps) / stage["input"]["fps"])
+        disconnect = clip is original and all(stage.get("preflight_blocked") for stage in stages)
+        if disconnect and self.probe:
+            # A disconnect during DirectShow negotiation vetoes every decoder format.
+            # Offer passthrough for this candidate if another depth could use a different pipeline.
+            for other_depth in RULE_BIT_DEPTHS:
+                if other_depth != depth:
+                    other, _ = select_pipeline(self.document, bit_depth=other_depth, **source_params)
+                    other_nodes = nodes_for_player(other, "potplayer") if other else []
+                    converts = other_depth == 10 and any(node["node"] == "depth8" for node in other_nodes)
+                    if other_nodes and (other is not pipe or converts):
+                        disconnect = False
+                        break
         return clip, {
             "profile": profile_id,
             "reason": reason,
@@ -381,6 +397,7 @@ class Runner:
             "stages": stages,
             "source_radius": source_radius,
             "pass_through": clip is original,
+            "disconnect": disconnect,
         }
 
 

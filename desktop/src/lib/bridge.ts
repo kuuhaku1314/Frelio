@@ -162,6 +162,7 @@ export function nodeCategory(kind: string, catalog: CatalogMeta): { label: strin
   if (kind in catalog.vsr_node_labels) return { label: "NVIDIA VSR", tone: "violet" };
   if (kind in catalog.default_repair_models) return { label: "修复", tone: "amber" };
   if (kind === "resize" || kind === "crop") return { label: "几何", tone: "neutral" };
+  if (kind === "depth8") return { label: "位深", tone: "neutral" };
   return { label: "扩展", tone: "neutral" };
 }
 
@@ -183,6 +184,7 @@ export function nodeDisplayTitle(
   catalog: CatalogMeta
 ): string {
   const kind = node.node;
+  if (kind === "depth8") return "10-bit 转 8-bit";
   if (kind === "rife") {
     const m = modelLabel(doc, "rife", node.model || settings.rife || catalog.defaults.rife);
     return `${m} · ${rateLabel(node, catalog)}`;
@@ -224,6 +226,7 @@ export function nodeChainToken(
   catalog: CatalogMeta
 ): string {
   const kind = node.node;
+  if (kind === "depth8") return "10-bit 转 8-bit";
   if (kind === "rife") {
     const m = modelLabel(doc, "rife", node.model || settings.rife || catalog.defaults.rife);
     return `${m} (${rateLabel(node, catalog)})`;
@@ -303,6 +306,7 @@ export function formatRuleConditionChips(cond: RuleCondition, catalog: CatalogMe
   } else if (fMax != null) {
     parts.push(fMax === 57.999 ? "< 58 fps" : `≤ ${num(fMax)} fps`);
   }
+  if (cond.bit_depth != null) parts.push(`${cond.bit_depth}-bit`);
   if (cond.requires_backend) {
     parts.push(`${catalog.backend_labels[cond.requires_backend] || cond.requires_backend} 可用`);
   }

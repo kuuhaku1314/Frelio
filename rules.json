@@ -38,6 +38,24 @@
       ]
     },
     {
+      "id": "rtx5090_pro",
+      "name": "5090Pro",
+      "enabled": false,
+      "rules_enabled": true,
+      "rules": [
+        {
+          "enabled": true,
+          "if": {"width_max": 1920, "height_max": 1080, "fps_max": 24, "requires_backend": "vfg"}
+        }
+      ],
+      "nodes": [
+        {"node": "depth8", "enabled": true},
+        {"node": "upscale", "model": "balanced_sharp", "enabled": true},
+        {"node": "temporalfix", "model": "s1", "enabled": true},
+        {"node": "vfg", "mode": "high", "factor": 2.5, "scene": 0.15, "enabled": true}
+      ]
+    },
+    {
       "id": "upscale",
       "name": "只超分",
       "enabled": false,
