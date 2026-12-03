@@ -3,16 +3,39 @@ param([switch]$StageOnly)
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
-    $spec = (New-Item -ItemType Directory -Force (Join-Path $PSScriptRoot 'build/pyinstaller')).FullName
-    $package = Join-Path $PSScriptRoot 'build/package'
-    $icon = Join-Path $PSScriptRoot 'assets/frelio.ico'
-    $reference = Join-Path $PSScriptRoot 'assets/performance-rtx5090.json'
-    python -m PyInstaller --noconfirm --windowed --onedir --contents-directory app-libs --name Frelio --workpath (Join-Path $spec 'work') --specpath $spec --distpath $package --icon $icon --add-data "$icon;assets" --add-data "$reference;assets" (Join-Path $PSScriptRoot 'frelio.py')
-    if ($LASTEXITCODE -ne 0) { throw "PyInstaller exited with $LASTEXITCODE" }
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'rules.json') -Destination (Join-Path $package 'Frelio/rules.json')
+    $desktop = Join-Path $PSScriptRoot 'desktop'
+    $tauri = Join-Path $desktop 'src-tauri'
+    $package = Join-Path $PSScriptRoot 'build/package/Frelio'
+    New-Item -ItemType Directory -Force $package | Out-Null
+
+    Push-Location $desktop
+    try {
+        if (-not (Test-Path -LiteralPath (Join-Path $desktop 'node_modules'))) {
+            npm install
+            if ($LASTEXITCODE -ne 0) { throw "npm install exited with $LASTEXITCODE" }
+        }
+        npm run build
+        if ($LASTEXITCODE -ne 0) { throw "Frontend build exited with $LASTEXITCODE" }
+    } finally {
+        Pop-Location
+    }
+
+    Push-Location $tauri
+    try {
+        cargo build --release --features custom-protocol
+        if ($LASTEXITCODE -ne 0) { throw "cargo build --release exited with $LASTEXITCODE" }
+    } finally {
+        Pop-Location
+    }
+
+    $exe = Join-Path $tauri 'target/release/frelio.exe'
+    if (-not (Test-Path -LiteralPath $exe)) {
+        throw "Expected release executable at $exe"
+    }
+    Copy-Item -LiteralPath $exe -Destination (Join-Path $package 'Frelio.exe') -Force
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'rules.json') -Destination (Join-Path $package 'rules.json') -Force
     if (-not $StageOnly) {
-        Copy-Item -LiteralPath (Join-Path $package 'Frelio/app-libs') -Destination . -Recurse -Force
-        Copy-Item -LiteralPath (Join-Path $package 'Frelio/Frelio.exe') -Destination .\Frelio.exe -Force
+        Copy-Item -LiteralPath $exe -Destination (Join-Path $PSScriptRoot 'Frelio.exe') -Force
     }
 } finally {
     Pop-Location

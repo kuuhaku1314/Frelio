@@ -22,7 +22,7 @@ if str(WORKSPACE) not in sys.path:
 from animejanai import render_slots
 from engine import MODELS, NVIDIA_VFG, RIFE, USERDATA, atomic_text, backend_issue, cuda_device, model_path, native_model_dirs
 from policy import (
-    DEFAULT_VFG_MODE, DEFAULT_VSR_SOURCE, MAX_SLOT_MODELS, MODEL_NODES,
+    DEFAULTS, DEFAULT_VFG_MODE, DEFAULT_VSR_SOURCE, MAX_SLOT_MODELS, MODEL_NODES,
     VSR_NODE_LABELS, Plan, Stage, nodes_for_player, resolve_model, resolve_rife, rife_filename, rife_ratio,
     select_pipeline, vsr_default_quality,
 )
@@ -63,6 +63,7 @@ class Runner:
         self.document = document
         self.base = base
         self.settings = settings or read_settings()
+        self.reuse_duplicates = self.settings.get("reuse_duplicates", DEFAULTS["reuse_duplicates"])
         self.core = vs.core
         self.probe = probe
         self.device = None
@@ -151,7 +152,7 @@ class Runner:
                 fallback = self.core.resize.Bicubic(clip, width=clip.width * 2, height=clip.height * 2)
             output = self.native_plugin().VideoSuperRes(
                 clip, fallback=fallback, runtime=str(NVIDIA_VFG), quality=sdk_mode,
-                device=device.ordinal, stats=str(log),
+                device=device.ordinal, stats=str(log), reuse_duplicates=self.reuse_duplicates,
             )
         except (vs.Error, OSError, AttributeError) as error:
             stage.update(backend="unavailable", error=str(error), preflight_blocked=True)
@@ -228,7 +229,7 @@ class Runner:
             return clip, stage
 
         plan = Plan("libaji", "", tuple(plan_stages), ratio)
-        content = render_slots({1: ("Frelio PotPlayer", plan)})
+        content = render_slots({1: ("Frelio PotPlayer", plan)}, reuse_held_frames=self.reuse_duplicates)
         key = sha256(content.encode("utf-8")).hexdigest()[:16]
         config = STATE / "libaji-configs" / f"{key}.conf"
         if not config.exists():
@@ -242,6 +243,7 @@ class Runner:
             "models": str(model_dir), "rife": str(rife_dir),
             "device": device.ordinal,
             "stats": str(log), "ratio_num": ratio.numerator, "ratio_den": ratio.denominator,
+            "reuse_duplicates": self.reuse_duplicates,
         }
         if "rife" in model_ids:
             options["rife_model"] = Path(plan_stages[0].model).stem
@@ -251,6 +253,8 @@ class Runner:
         if temporal_radius:
             options["temporal_radius"] = temporal_radius
             stage["temporal_radius"] = temporal_radius
+        elif self.reuse_duplicates and ratio == 1 and scale > 1:
+            stage["held_lookahead"] = 2
         if use_vfg:
             options["vfg"] = str(NVIDIA_VFG)
             options["vfg_mode"] = VFG_SDK_MODES[mode]
@@ -363,6 +367,11 @@ class Runner:
                         stages.append({"node": kind, "backend": backend, "input": before, "output": clip_info(clip)})
             i += 1
 
+        source_radius = 0
+        for stage in stages:
+            lookahead = stage.get("temporal_radius") or stage.get("held_lookahead")
+            if lookahead and not stage.get("error"):
+                source_radius += math.ceil(lookahead * float(original.fps) / stage["input"]["fps"])
         return clip, {
             "profile": profile_id,
             "reason": reason,
@@ -370,8 +379,7 @@ class Runner:
             "output": clip_info(clip),
             "refresh": refresh,
             "stages": stages,
-            "source_radius": sum(math.ceil(s["temporal_radius"] * float(original.fps) / s["input"]["fps"])
-                                 for s in stages if s.get("temporal_radius") and not s.get("error")),
+            "source_radius": source_radius,
             "pass_through": clip is original,
         }
 

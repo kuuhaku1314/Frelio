@@ -189,8 +189,11 @@ struct VsrNode {
     std::shared_ptr<VsrSession> session;
     std::atomic<bool> useModel{false};
     bool confirmed = false;
+    bool reuseDuplicates = true;
+    SpatialFrameCache spatialCache;
+    bool notedReuse = false;
 
-    explicit VsrNode(const VSAPI *api) : vs(api) {}
+    explicit VsrNode(const VSAPI *api) : vs(api), spatialCache(api) {}
     ~VsrNode() {
         if (session && session->state.load() == VsrState::ready && error.empty()) {
             try { retainVsrForSeek(session); } catch (...) { /* Optional seek handoff. */ }
@@ -239,6 +242,17 @@ const VSFrame *VS_CC getVsrFrame(int n, int reason, void *data, void **frameData
     std::unique_ptr<const VSFrame, decltype(free)> src(vs->getFrameFilter(n, node.source, frame), free);
     if (node.error.empty()) {
         try {
+            if (node.reuseDuplicates) {
+                if (auto *cached = node.spatialCache.reuse(n, src.get(), true, core)) {
+                    node.spatialCache.remember(n, src.get(), cached);
+                    if (!node.notedReuse) {
+                        node.publish(node.lastStatus + "\nExact duplicate: reused spatial output");
+                        node.notedReuse = true;
+                    }
+                    return cached;
+                }
+                node.spatialCache.frames.clear();
+            }
             std::unique_ptr<VSFrame, decltype(free)> out(vs->newVideoFrame(&node.output.format,
                 node.output.width, node.output.height, src.get(), core), free);
             node.session->render(vs, src.get(), out.get());
@@ -250,6 +264,7 @@ const VSFrame *VS_CC getVsrFrame(int n, int reason, void *data, void **frameData
                     "\nVSR mode: " + std::to_string(node.config.mode.id));
                 node.confirmed = true;
             }
+            if (node.reuseDuplicates) node.spatialCache.remember(n, src.get(), out.get());
             return out.release();
         } catch (const std::exception &e) {
             node.error = e.what();
@@ -269,6 +284,7 @@ const VSFrame *VS_CC getVsrFrame(int n, int reason, void *data, void **frameData
 void VS_CC createVsr(const VSMap *in, VSMap *out, void *, VSCore *core, const VSAPI *vs) {
     try {
         auto n = std::make_unique<VsrNode>(vs);
+        n->reuseDuplicates = property(vs, in, "reuse_duplicates", 1) != 0;
         n->source = vs->mapGetNode(in, "clip", 0, nullptr);
         n->fallback = vs->mapGetNode(in, "fallback", 0, nullptr);
         const auto &source = *vs->getVideoInfo(n->source);

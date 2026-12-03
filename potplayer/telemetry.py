@@ -184,6 +184,8 @@ def _playback_status(raw, modified):
                                           else "增强处理失败，详见诊断"))
             elif expected and expected <= kernels:
                 entry["state"] = "cuda-native"
+            elif expected - kernels == {"nvidia_vfg"} and "Exact duplicate: skipped interpolation" in log:
+                entry["state"] = "reused"
             else:
                 entry["state"] = "pending"
             if not issue:
@@ -194,6 +196,11 @@ def _playback_status(raw, modified):
                 warnings.append(f"{entry['display_title']}：{issue}")
                 entry["display_title"] += " · 未启用"
                 entry["state"] = "unavailable"
+        held = re.search(r"(?m)^Held frames: reused (\d+) of ([1-9]\d*)$", log) if kind == "libaji" else None
+        if held:
+            entry["display_title"] += f" · 静帧复用 {int(held[1]) / int(held[2]):.0%}"
+        elif (kind == "libaji" or kind in VSR_NODE_LABELS) and "Exact duplicate:" in log:
+            entry["display_title"] += " · 已复用重复帧"
         stages.append(entry)
 
     confirmed = bool(native_stages) and all(state == "cuda-native" for state in native_stages)
@@ -210,6 +217,8 @@ def _playback_status(raw, modified):
         summary, tone = f"{names} · CUDA" if names else "CUDA 原生", "accent"
     elif vsr_preparing:
         summary, tone = vsr_preparing, "amber"
+    elif "reused" in native_stages and "pending" not in native_stages:
+        summary, tone = "重复帧复用 · 等待首次插值", "cyan"
     elif native_stages:
         summary, tone = "正在确认处理方式", "amber"
     elif stages and not pass_through:

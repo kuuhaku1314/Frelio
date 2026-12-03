@@ -9,10 +9,12 @@ __pycache__/
 /data/
 /userdata/
 /Frelio.exe
-/Frelio.spec
-/app-libs/
 *.dll
 *.ax
 *.onnx
 *.engine
 *.pdb
+/desktop/node_modules/
+/desktop/dist/
+/desktop/src-tauri/target/
+/desktop/src-tauri/gen/

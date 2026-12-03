@@ -13,9 +13,11 @@ from engine import BACKEND_LABELS, FACTORY_RULES, backend_issue, model_path
 MODES = {"auto": "自动", "original": "原画", "rife": "只插帧", "upscale": "只超分", "both": "双增强"}
 RESERVED_PIPELINE_IDS = {"auto", "original"}
 DEFAULTS = {
-    "rife": "rife425", "upscale": "performance",
+    "rife": "rife425", "upscale": "performance", "reuse_duplicates": True,
+    "interpolation": {"node": "rife"},
 }
 DEFAULT_TARGET_FPS = 60
+MIN_TARGET_FPS, MAX_TARGET_FPS = 15, 240
 INTERPOLATION_FACTORS = (2, 2.5, 4)
 DEFAULT_VFG_MODE = "medium"
 VFG_MODE_LABELS = {"low": "低（Low）", "medium": "中（Medium）", "high": "高（High）"}
@@ -373,11 +375,11 @@ class Policy:
                     if factor is not None and (type(factor) not in (int, float) or factor not in INTERPOLATION_FACTORS):
                         raise ValueError(f"流程 {pid} 的固定插帧倍率仅支持 2×、2.5× 或 4×")
                     if "max_fps" in node and node["max_fps"] is not None:
-                        if not (15 <= node["max_fps"] <= 240):
+                        if type(node["max_fps"]) not in (int, float) or not (MIN_TARGET_FPS <= node["max_fps"] <= MAX_TARGET_FPS):
                             raise ValueError(f"流程 {pid} 的帧率上限需在 15–240 之间")
                     target = node.get("target_fps")
                     if target is not None:
-                        if type(target) is not int or not 15 <= target <= 240:
+                        if type(target) is not int or not MIN_TARGET_FPS <= target <= MAX_TARGET_FPS:
                             raise ValueError(f"流程 {pid} 的固定帧率需为 15–240 的整数")
                         if node.get("factor") is not None or node.get("max_fps") is not None:
                             raise ValueError(f"流程 {pid} 的固定帧率只能单独使用")

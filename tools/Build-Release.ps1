@@ -33,13 +33,15 @@ try {
         throw 'Prepare the portable runtime with tools/Prepare-VapourSynthRuntime.ps1 before packaging.'
     }
     Copy-ReleaseFile 'build/package/Frelio/Frelio.exe' 'Frelio.exe'
-    Copy-Item -LiteralPath (Join-Path $project 'build/package/Frelio/app-libs') -Destination $payload -Recurse
     $files = @(
         'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'LICENSES/avisynth_filter.txt', 'LICENSES/CC-BY-4.0.txt',
         'LICENSES/vs_temporalfix.txt', 'LICENSES/NVIDIA-NOTICE.txt',
-        'animejanai.py', 'engine.py', 'policy.py', 'rules.json', 'mpv/frelio.lua',
+        'animejanai.py', 'desktop_bridge.py', 'engine.py', 'mpv_direct.py', 'policy.py', 'rules.json',
+        'assets/performance-rtx5090.json', 'mpv/frelio.lua',
         'docs/PIPELINE.md', 'docs/BUILD.md',
+        'docs/images/home.png', 'docs/images/pipelines.png', 'docs/images/performance.png',
         'potplayer/config.py', 'potplayer/display.py', 'potplayer/frelio.vpy', 'potplayer/pipeline.py',
+        'potplayer/setup.py', 'potplayer/telemetry.py',
         'potplayer/runtime.json', 'potplayer/identity.glsl',
         'data/potplayer/frelio_libaji.dll',
         'data/potplayer/external-filter/frelio_vapoursynth_filter_64.ax',

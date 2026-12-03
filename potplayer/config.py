@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from engine import DATA, FACTORY_RULES, ROOT, USERDATA, USER_MODELS, atomic_text
-from policy import DEFAULTS, Policy
+from policy import DEFAULTS, VFG_MODE_LABELS, Policy
 
 
 UNIFIED_CONFIG = USERDATA / "rules.json"
@@ -35,6 +35,9 @@ def read_settings():
                         settings[key] = default
         except (OSError, ValueError, TypeError):
             pass
+    choice = settings["interpolation"]
+    if choice.get("node") != "vfg" or not isinstance(choice.get("mode"), str) or choice["mode"] not in VFG_MODE_LABELS:
+        settings["interpolation"] = DEFAULTS["interpolation"].copy()
     return settings
 
 

@@ -82,7 +82,10 @@ class PortableDataTest(unittest.TestCase):
             initial = json.loads(config_file.read_text(encoding="utf-8"))
             self.assertEqual(initial["pipelines"], self.factory["pipelines"])
             combined = next(p for p in initial["pipelines"] if p["id"] == "both")
-            self.assertEqual([node["node"] for node in combined["nodes"]], ["upscale", "rife"])
+            pot = policy.nodes_for_player(combined, "potplayer")
+            self.assertEqual([n["node"] for n in pot], ["upscale", "vfg"])
+            self.assertEqual((pot[1]["mode"], pot[1]["target_fps"]), ("high", 60))
+            self.assertEqual([n["node"] for n in policy.nodes_for_player(combined, "mpv")], ["upscale", "rife"])
             self.assertFalse(any(initial["models"].values()))
             config_file.write_text("already copied", encoding="utf-8")
             self.assertEqual(config.config_path().read_text(encoding="utf-8"), "already copied")
@@ -104,47 +107,45 @@ class PortableDataTest(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "Windows desktop")
     def test_external_model_registration_survives_desktop_autosave(self):
-        import frelio
+        import desktop_bridge
 
         document = {**self.factory, "models": {}}
         rules = self.write("userdata/rules.json", document)
-        self.enterContext(patch.object(frelio, "RULES", rules))
-        self.enterContext(patch.object(frelio, "config_path", return_value=rules))
-        self.enterContext(patch.object(frelio, "read_settings", return_value=policy.DEFAULTS))
-        self.enterContext(patch.object(frelio, "filter_status", return_value=(False, "")))
-        self.enterContext(patch.object(frelio.messagebox, "showerror"))
-        store = frelio.ConfigStore()
+        self.enterContext(patch.object(desktop_bridge, "RULES", rules))
+        self.enterContext(patch.object(desktop_bridge, "config_path", return_value=rules))
+        self.enterContext(patch.object(desktop_bridge, "read_settings", return_value=policy.DEFAULTS))
+        self.enterContext(patch.object(desktop_bridge, "filter_status", return_value=(False, "")))
+        store = desktop_bridge.BridgeState()
         model = {"mine": {"file": "custom.onnx", "label": "自定义修复"}}
         self.write("userdata/rules.json", {**document, "models": {"restore": model}})
         edited = rules.read_bytes()
-        self.assertFalse(store.set_enabled(False))
+        self.assertFalse(store.set_enabled(False)["ok"])
         self.assertEqual(rules.read_bytes(), edited)
-        store.reload_config()
-        self.assertTrue(store.set_enabled(False))
-        self.assertTrue(store.set_enabled(True))
+        self.assertTrue(store.reload_rules()["ok"])
+        self.assertTrue(store.set_enabled(False)["ok"])
+        self.assertTrue(store.set_enabled(True)["ok"])
         self.assertEqual(json.loads(rules.read_bytes())["models"]["restore"], model)
 
     @unittest.skipUnless(sys.platform == "win32", "Windows desktop")
     def test_invalid_personal_rules_survive_until_reloaded(self):
-        import frelio
+        import desktop_bridge
 
         rules = self.write("userdata/rules.json", {})
         broken = b'{"pipelines":'
         rules.write_bytes(broken)
-        self.enterContext(patch.object(frelio, "RULES", rules))
-        self.enterContext(patch.object(frelio, "config_path", return_value=rules))
-        self.enterContext(patch.object(frelio, "read_settings", return_value=policy.DEFAULTS))
-        self.enterContext(patch.object(frelio, "filter_status", return_value=(True, "")))
-        self.enterContext(patch.object(frelio.messagebox, "showerror"))
-        store = frelio.ConfigStore()
+        self.enterContext(patch.object(desktop_bridge, "RULES", rules))
+        self.enterContext(patch.object(desktop_bridge, "config_path", return_value=rules))
+        self.enterContext(patch.object(desktop_bridge, "read_settings", return_value=policy.DEFAULTS))
+        self.enterContext(patch.object(desktop_bridge, "filter_status", return_value=(True, "")))
+        store = desktop_bridge.BridgeState()
         self.assertTrue(store.error)
-        self.assertFalse(store.set_enabled(False))
+        self.assertFalse(store.set_enabled(False)["ok"])
         self.assertEqual(rules.read_bytes(), broken)
         fixed = {**self.factory, "models": {}}
         self.write("userdata/rules.json", fixed)
-        store.reload_config()
+        self.assertTrue(store.reload_rules()["ok"])
         self.assertFalse(store.error)
-        self.assertTrue(store.set_enabled(False))
+        self.assertTrue(store.set_enabled(False)["ok"])
         saved = json.loads(rules.read_bytes())
         self.assertFalse(saved["enabled"])
         self.assertEqual(saved["models"], {})

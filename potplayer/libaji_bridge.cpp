@@ -87,6 +87,13 @@ public:
     X(aji_last_error, "aji_last_error") \
     X(aji_destroy, "aji_destroy")
 
+#define AJI_HELD_FUNCTIONS(X) \
+    X(aji_held_create, "aji_held_create") \
+    X(aji_held_decide, "aji_held_decide") \
+    X(aji_held_set_anchor, "aji_held_set_anchor") \
+    X(aji_held_reset, "aji_held_reset") \
+    X(aji_held_destroy, "aji_held_destroy")
+
 #define DECLARE(fn, symbol) decltype(&::fn) fn = nullptr;
 #define BIND(fn, symbol) fn = library.bind<decltype(fn)>(symbol);
 
@@ -103,12 +110,15 @@ struct Cuda {
 struct Aji {
     Library library;
     AJI_FUNCTIONS(DECLARE)
+    AJI_HELD_FUNCTIONS(DECLARE)
 
     void open(const std::string &path) {
         library.open(std::filesystem::u8path(path),
                      LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
         AJI_FUNCTIONS(BIND)
     }
+
+    void bindHeld() { AJI_HELD_FUNCTIONS(BIND) }
 };
 
 #undef DECLARE
@@ -322,6 +332,7 @@ struct Upload {
     Surface image;
     const VSFrame *frame = nullptr;
     int64_t id = -1;
+    int index = -1; // Source position when this slot is used for held-frame lookahead.
 };
 
 struct ColorInfo {
@@ -340,6 +351,7 @@ ColorInfo frameColor(const VSAPI *vs, const VSFrame *frame) {
             chroma == 1 ? AJI_SITING_CENTER : (chroma == 2 ? AJI_SITING_TOPLEFT : AJI_SITING_LEFT), chroma};
 }
 
+#include "frame_reuse.h"
 #include "vsr_backend.h"
 
 struct Filter {
@@ -366,20 +378,41 @@ struct Filter {
     size_t nextUpload = 0;
     int64_t nextId = 0;
     Surface midpoint, result;
-    const VSFrame *heldSource = nullptr, *heldOutput = nullptr;
+    bool reuseDuplicates = true;
+    RetainedFrames comparedPair;
+    bool pairEqual = false;
+    SpatialFrameCache spatialCache;
+    bool notedMotionReuse = false, notedSpatialReuse = false;
+    bool requestHeld = false;
+    aji_held *held = nullptr;
+    int heldLast = -1;
+    double heldLastPts = std::numeric_limits<double>::quiet_NaN();
+    double heldExpectedPts = std::numeric_limits<double>::quiet_NaN();
+    bool cutAfterLast = false;
+    uint64_t heldSeen = 0, heldReused = 0;
     bool ready = false;
     std::string startupError;
 
-    explicit Filter(const VSAPI *api) : vs(api) {}
+    explicit Filter(const VSAPI *api) : vs(api), comparedPair(api), spatialCache(api) {}
 
-    void clearHeld() {
-        if (heldSource) vs->freeFrame(heldSource);
-        if (heldOutput) vs->freeFrame(heldOutput);
-        heldSource = heldOutput = nullptr;
+    bool duplicatePair(const VSFrame *a, const VSFrame *b, bool anotherPhase) {
+        if (!reuseDuplicates) return false;
+        if (a != comparedPair.first || b != comparedPair.second) {
+            pairEqual = samePicture(vs, a, b);
+            if (anotherPhase) comparedPair.store(a, b);
+        }
+        if (!anotherPhase) comparedPair.clear();
+        return pairEqual;
+    }
+
+    void noteReuse(bool &noted, const char *message) {
+        if (noted) return;
+        noted = true;
+        evidence += message;
+        writeStats(evidence);
     }
 
     ~Filter() {
-        clearHeld();
         for (const auto &upload : uploads)
             if (upload.frame) vs->freeFrame(upload.frame);
         if (source) vs->freeNode(source);
@@ -387,6 +420,10 @@ struct Filter {
             return;
         if (cuda.cuCtxPushCurrent(context) == CUDA_SUCCESS) {
             if (stream) cuda.cuStreamSynchronize(stream);
+            if (held) {
+                if (heldSeen) writeHeldStats();
+                aji.aji_held_destroy(&held);
+            }
             vfg.reset();
             if (session) aji.aji_destroy(&session);
             for (auto &upload : uploads) upload.image.release(cuda);
@@ -468,6 +505,7 @@ struct Filter {
             midpoint.create(cuda, input.width, input.height, pixelFormat, spatialModels.empty());
         if (!spatialModels.empty())
             result.create(cuda, output.width, output.height, pixelFormat, true);
+        if (requestHeld) openHeld(pixelFormat);
         if (!temporalRadius) writeStats(evidence);
         ready = true;
     }
@@ -493,14 +531,7 @@ struct Filter {
         }
     }
 
-    Upload &upload(const VSFrame *frame, const Upload *keep = nullptr) {
-        for (auto &entry : uploads)
-            if (entry.frame == frame)
-                return entry;
-        if (&uploads[nextUpload] == keep)
-            nextUpload = (nextUpload + 1) % uploads.size();
-        auto &entry = uploads[nextUpload];
-        nextUpload = (nextUpload + 1) % uploads.size();
+    void stageUpload(Upload &entry, const VSFrame *frame) {
         if (entry.image.format == AJI_FMT_P010)
             packP010(vs, frame, entry.image);
         else
@@ -510,8 +541,24 @@ struct Filter {
         if (entry.frame) vs->freeFrame(entry.frame);
         entry.frame = vs->addFrameRef(frame);
         entry.id = nextId++;
+    }
+
+    Upload &upload(const VSFrame *frame, const Upload *keep = nullptr) {
+        for (auto &entry : uploads)
+            if (entry.frame == frame)
+                return entry;
+        if (&uploads[nextUpload] == keep)
+            nextUpload = (nextUpload + 1) % uploads.size();
+        auto &entry = uploads[nextUpload];
+        nextUpload = (nextUpload + 1) % uploads.size();
+        stageUpload(entry, frame);
         return entry;
     }
+
+    void openHeld(int pixelFormat);
+    void disableHeld(const std::string &reason);
+    void writeHeldStats() const;
+    VSFrame *heldUpscale(int index, const VSFrame *sourceFrame, VSFrameContext *requests, VSCore *core);
 
     int windowEnd(int n) const { return n + std::min(temporalRadius, input.numFrames - n - 1); }
 
@@ -536,13 +583,13 @@ struct Filter {
     }
 
     void render(const VSFrame *a, const VSFrame *b, double time, int index, VSFrameContext *requests,
-                VSFrame *destination) {
+                VSFrame *destination, const Upload *inputUpload = nullptr) {
         CurrentContext current(cuda, context);
         const auto [matrix, range, siting, chroma] = frameColor(vs, a);
         auto outputChroma = chroma;
         const bool firstTemporal = temporalRadius && lastCenter < 0;
         try {
-            const auto &left = upload(a);
+            const auto &left = inputUpload ? *inputUpload : upload(a);
             CUdeviceptr download = left.image.device;
             auto work = left.image.describe(matrix, range, siting);
             if (b) {
@@ -640,6 +687,8 @@ struct Filter {
     }
 };
 
+#include "held_upscale.h"
+
 const VSFrame *VS_CC getFrame(int n, int reason, void *data, void **, VSFrameContext *frame,
                              VSCore *core, const VSAPI *vs) {
     auto &filter = *static_cast<Filter *>(data);
@@ -652,6 +701,10 @@ const VSFrame *VS_CC getFrame(int n, int reason, void *data, void **, VSFrameCon
     if (reason == arInitial) {
         for (int i = std::max(0, index - filter.temporalRadius); i <= filter.windowEnd(index); ++i)
             vs->requestFrameFilter(i, filter.source, frame);
+        if (filter.requestHeld && filter.input.numFrames - index > 2) {
+            vs->requestFrameFilter(index + 1, filter.source, frame);
+            vs->requestFrameFilter(index + 2, filter.source, frame);
+        }
         if (hasNext)
             vs->requestFrameFilter(index + 1, filter.source, frame);
         return nullptr;
@@ -662,36 +715,47 @@ const VSFrame *VS_CC getFrame(int n, int reason, void *data, void **, VSFrameCon
     std::unique_ptr<const VSFrame, decltype(free)> a(vs->getFrameFilter(index, filter.source, frame), free);
     try {
         filter.ensureOpen();
+        if (filter.held) {
+            if (auto *out = filter.heldUpscale(index, a.get(), frame, core)) return out;
+        }
         const bool spatialMotion = !filter.spatialModels.empty() && !filter.temporalRadius && filter.ratioNum != filter.ratioDen;
         const bool cut = (hasNext || spatialMotion) &&
             property(vs, vs->getFramePropertiesRO(a.get()), "_SceneChangeNext", 0) == 1;
-        const bool interpolate = hasNext && !cut;
-        const bool spatialHold = spatialMotion && (cut || index + 1 == filter.input.numFrames);
-        if (filter.heldSource && (!spatialHold || filter.heldSource != a.get()))
-            filter.clearHeld();
         std::unique_ptr<const VSFrame, decltype(free)> b(
-            hasNext && (interpolate || endPhase > filter.ratioNum)
+            hasNext && (!cut || endPhase > filter.ratioNum)
                 ? vs->getFrameFilter(index + 1, filter.source, frame) : nullptr, free);
-        const VSFrame *copy = filter.spatialModels.empty() && !interpolate ? a.get() : filter.heldOutput;
-        std::unique_ptr<VSFrame, decltype(free)> out(copy ? vs->copyFrame(copy, core) :
-            vs->newVideoFrame(&filter.output.format, filter.output.width, filter.output.height, a.get(), core), free);
-        if (!copy)
+        const bool anotherPhase = phase + filter.ratioDen < filter.ratioNum;
+        const bool duplicate = hasNext && !cut && filter.duplicatePair(a.get(), b.get(), anotherPhase);
+        const bool interpolate = hasNext && !cut && !duplicate;
+        const bool cutOrTail = spatialMotion && (cut || index + 1 == filter.input.numFrames);
+        const bool cacheSpatial = !filter.spatialModels.empty() && !filter.temporalRadius && !interpolate &&
+                                  (filter.reuseDuplicates || cutOrTail);
+        std::unique_ptr<VSFrame, decltype(free)> out(nullptr, free);
+        if (cacheSpatial) {
+            out.reset(filter.spatialCache.reuse(index, a.get(), filter.reuseDuplicates, core));
+            if (out && filter.reuseDuplicates && (duplicate || index != filter.spatialCache.index))
+                filter.noteReuse(filter.notedSpatialReuse, "\nExact duplicate: reused spatial output");
+        } else if (filter.spatialModels.empty() && !interpolate) {
+            out.reset(vs->copyFrame(a.get(), core));
+        }
+        if (!out) {
+            filter.spatialCache.frames.clear();
+            out.reset(vs->newVideoFrame(&filter.output.format, filter.output.width, filter.output.height, a.get(), core));
             filter.render(a.get(), interpolate ? b.get() : nullptr,
                           static_cast<double>(phase) / filter.ratioNum, index, frame, out.get());
+        }
         // Spatial-only processing inherits each source frame's timing.
         if (filter.ratioNum != filter.ratioDen)
             filter.setTiming(out.get(), a.get(), b.get(), phase, endPhase);
-        // Only retain a processed cut/tail frame while another output can use the same source.
-        if (spatialHold && n + 1 < filter.output.numFrames && phase + filter.ratioDen < filter.ratioNum) {
-            if (!filter.heldOutput) {
-                filter.heldSource = vs->addFrameRef(a.get());
-                filter.heldOutput = vs->addFrameRef(out.get());
-            }
-        } else if (filter.heldOutput) {
-            filter.clearHeld();
-        }
+        if (duplicate) filter.noteReuse(filter.notedMotionReuse, "\nExact duplicate: skipped interpolation");
+        if (cacheSpatial && n + 1 < filter.output.numFrames &&
+            (filter.reuseDuplicates || anotherPhase))
+            filter.spatialCache.remember(index, a.get(), out.get());
+        else
+            filter.spatialCache.frames.clear();
         return out.release();
     } catch (const std::exception &error) {
+        filter.heldSeen = 0; // Preserve the error log when this graph is destroyed.
         filter.writeStats(std::string("Native CUDA failed: ") + error.what());
         vs->setFilterError(error.what(), frame);
         return nullptr;
@@ -730,6 +794,7 @@ void VS_CC create(const VSMap *in, VSMap *out, void *, VSCore *core, const VSAPI
         if (mode < 0 || mode > 2)
             throw std::runtime_error("NVIDIA VFG mode must be Low (0), Medium (1) or High (2)");
         filter->vfgMode = static_cast<unsigned>(mode);
+        filter->reuseDuplicates = property(vs, in, "reuse_duplicates", 1) != 0;
         const auto ordinal = property(vs, in, "device", 0);
         if (ordinal < 0 || ordinal > std::numeric_limits<int>::max())
             throw std::runtime_error("Invalid CUDA device ordinal");
@@ -766,6 +831,7 @@ void VS_CC create(const VSMap *in, VSMap *out, void *, VSCore *core, const VSAPI
             throw std::runtime_error("Invalid spatial output scale");
         filter->output.width *= static_cast<int>(scale);
         filter->output.height *= static_cast<int>(scale);
+        filter->requestHeld = filter->reuseDuplicates && scale > 1 && !motion && !radius;
         filter->library = getText("library");
         filter->config = getText("config");
         filter->models = getText("models");
@@ -786,10 +852,10 @@ void VS_CC create(const VSMap *in, VSMap *out, void *, VSCore *core, const VSAPI
 
 VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin *plugin, const VSPLUGINAPI *api) {
     api->configPlugin("org.frelio.libaji", "frelio_aji", "Frelio AnimeJaNai",
-                      VS_MAKE_VERSION(1, 3), VAPOURSYNTH_API_VERSION, 0, plugin);
-    api->registerFunction("VideoSuperRes", "clip:vnode;fallback:vnode;runtime:data;quality:int:opt;device:int:opt;stats:data:opt;",
-                          "clip:vnode;", createVsr, nullptr, plugin);
+                      VS_MAKE_VERSION(1, 5), VAPOURSYNTH_API_VERSION, 0, plugin);
+    api->registerFunction("VideoSuperRes", "clip:vnode;fallback:vnode;runtime:data;quality:int:opt;device:int:opt;stats:data:opt;reuse_duplicates:int:opt;",
+                      "clip:vnode;", createVsr, nullptr, plugin);
     api->registerFunction("Native", "clip:vnode;library:data;config:data;models:data;rife:data;"
-                          "upscale:data[]:opt;spatial_scale:int:opt;temporal_radius:int:opt;rife_model:data:opt;vfg:data:opt;vfg_mode:int:opt;device:int:opt;probe:int:opt;stats:data:opt;ratio_num:int:opt;ratio_den:int:opt;",
+                          "upscale:data[]:opt;spatial_scale:int:opt;temporal_radius:int:opt;rife_model:data:opt;vfg:data:opt;vfg_mode:int:opt;device:int:opt;probe:int:opt;stats:data:opt;ratio_num:int:opt;ratio_den:int:opt;reuse_duplicates:int:opt;",
                           "clip:vnode;", create, nullptr, plugin);
 }

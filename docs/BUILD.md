@@ -1,13 +1,12 @@
 # 从源码构建
 
-构建目标为 Windows x64。使用带 Tk 的 64 位 Python 3.13，并确保 `python` 指向它。在仓库根目录运行以下命令。
+构建目标为 Windows x64。桌面端采用 Tauri 2（Rust + React / Tailwind CSS），需要安装 Rust 工具链与 Node.js（20+），并准备随包的便携版 Python / VapourSynth 运行时。在仓库根目录运行以下命令：
 
 ```powershell
-python -m pip install -r requirements-build.txt
 ./Build.ps1
 ```
 
-`Build.ps1` 将 `Frelio.exe` 和 `app-libs/` 放在仓库根目录。使用 `./Build.ps1 -StageOnly` 可将产物仅写到 `build/package/Frelio/`。
+`Build.ps1` 自动构建前端并编译单文件 `Frelio.exe` 放在仓库根目录。使用 `./Build.ps1 -StageOnly` 可将产物仅写到 `build/package/Frelio/`。
 
 ## PotPlayer 滤镜
 

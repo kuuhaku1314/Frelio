@@ -45,7 +45,6 @@ foreach ($name in @('__init__.py', '__main__.py', '_cli.py', '_shell.py', '_util
 foreach ($dll in @('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll')) {
     $cand = @(
         (Join-Path $dest $dll),
-        (Join-Path $project "app-libs/$dll"),
         (Join-Path $env:SystemRoot "System32/$dll")
     ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     if ($cand) {

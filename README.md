@@ -2,18 +2,24 @@
 
 Frelio 是 Windows x64 上的本地视频增强控制面板。它将 RIFE 插帧、AnimeJaNai 超分和其他视频处理节点编排为流程，使用 NVIDIA CUDA 原生推理。一次配置后，直接在 PotPlayer 或 mpv-AnimeJaNai 中打开视频。Frelio 界面用于修改规则、查看状态，可最小化到托盘，也可在播放时退出。
 
+![Frelio 主页实时状态](docs/images/home.png)
+
+| 处理流程工作台（拖拽编排 + 草稿保存） | 性能参考（RTX 5090 实测） |
+| :---: | :---: |
+| ![Frelio 处理流程](docs/images/pipelines.png) | ![Frelio 性能参考](docs/images/performance.png) |
+
 RIFE、AnimeJaNai 和 TemporalFix 的原生内核适用于 GeForce RTX 30、40、50 系。PotPlayer 的 NVIDIA VSR 标准超分支持 RTX 20、30、40、50 系，NVIDIA VFG 插帧支持 RTX 40、50 系。自动规则会检查本机后端。没有可用推理设备时仍可播放原画，PotPlayer 流程也可单独使用裁剪和尺寸缩放。 [AnimeJaNai 硬件支持](https://github.com/the-database/mpv-AnimeJaNai/releases/tag/3.12.0) · [NVIDIA VFX 要求](https://docs.nvidia.com/maxine/vfx/latest/WindowsVFXSDK/GetStartedonWindows.html) · [VFG 硬件要求](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoFrameGeneration.html#hardware-requirements)
 
 ## PotPlayer 快速开始
 
-1. 解压发行包到固定目录并运行 `Frelio.exe`。发行包已内置便携版 Python 3.13 与 VapourSynth R77 运行时，无需单独安装 Python 或 VapourSynth，电脑只需自备 64 位 PotPlayer。
-2. 在 Frelio 打开「设置 → Frelio 滤镜」，点击「注册」，同意 Windows 的管理员提示。Windows 会将同一个系统滤镜指向当前目录。即使旧目录已经删除，也可以在新目录直接点「注册」修复。
+1. 解压发行包到固定目录并运行 `Frelio.exe`。发行包已内置便携版 Python 3.13 与 VapourSynth R77 运行时，无需单独安装 Python 或 VapourSynth，电脑只需自备 64 位 PotPlayer（桌面界面复用 Windows 10/11 内置 WebView2）。
+2. 在 Frelio 打开「设置 → PotPlayer 外部滤镜」，点击「注册」，同意 Windows 的管理员提示。Windows 会将同一个系统滤镜指向当前目录。即使旧目录已经删除，也可以在新目录直接点「注册」修复。
 3. 在 PotPlayer 打开「F5 → 滤镜 → 全局滤镜优先权 → 添加系统滤镜」。添加 **Frelio VapourSynth Filter**，设为「强制使用」。如果列表已有其他 VapourSynth 滤镜，将其设为「不使用」。保存并重启 PotPlayer。
 4. 使用 PotPlayer 当前的视频渲染器打开视频即可，包括 PotPlayer 自带的渲染器。Frelio 滤镜先处理视频帧，再将结果交给渲染器显示。主页会显示选中的流程、滤镜输出和实际推理后端。
 
 使用「添加系统滤镜」创建的条目会随新的注册路径生效，重新打开 PotPlayer 即可。如果曾用「添加外部滤镜」指定旧 `.ax` 文件，请将那一项换成上述系统滤镜。移除滤镜时，先在 PotPlayer 停用或移除该条目，再在 Frelio 点击「注销」。
 
-发行包已内置 NVIDIA VFG。Windows 上的 RTX 40／50 系可在「处理流程」中添加「NVIDIA VFG 插帧」，或在流程菜单切换 PotPlayer 插帧后端。展开 VFG 节点，在「模型档位」选择 Low、Medium 或 High，再按需要设置插帧倍率或目标帧率。保存后重新打开视频，主页会显示本次播放使用的档位。「设置 → PotPlayer 增强支持」可查看本机显卡和运行库状态。
+发行包已内置 NVIDIA VFG。Windows 上的 RTX 40／50 系可在「处理流程」中添加「NVIDIA VFG 插帧」，或在流程菜单切换 PotPlayer 插帧后端。展开 VFG 节点，在「VFG 模型档位」选择 Low、Medium 或 High，再按需要设置插帧策略与倍率或目标帧率。点击「保存更改」后重新打开视频，主页会显示本次播放使用的档位。「设置 → PotPlayer 增强硬件支持」可查看本机显卡和运行库状态。
 
 **真人视频可使用 NVIDIA VSR。** 在 PotPlayer 流程里添加「NVIDIA VSR 超分 2×」。一般网络视频选「普通片源」，放大时也会减轻压缩痕迹。蓝光转存等画面干净的片源可选「高码率片源」，保留更多原有纹理。两种模式均有 Low、Medium、High、Ultra 四档画质。想先超分再插帧，就把这个节点放在 RIFE 或 VFG 前面。
 
@@ -23,7 +29,7 @@ RIFE、AnimeJaNai 和 TemporalFix 的原生内核适用于 GeForce RTX 30、40�
 
 ## 升级到新目录
 
-1. 在「设置 → 个人数据」点击「打开目录」，然后退出 Frelio 和播放器。在资源管理器中返回上一级即可选中整个 `userdata` 文件夹。
+1. 在「设置 → 个人数据目录」点击「打开目录」，然后退出 Frelio 和播放器。在资源管理器中返回上一级即可选中整个 `userdata` 文件夹。
 2. 将新版解压到新文件夹，把原来的整个 **`userdata` 文件夹**复制到新版 `Frelio.exe` 旁边，再运行新版。里面的 `rules.json` 是流程和自定义模型登记，`settings.json` 是个人设置，`models/` 放自己添加的 ONNX。
 3. 使用 PotPlayer 时，在新目录的 Frelio 中重新注册滤镜。使用 mpv 时，通过「设置 → mpv-AnimeJaNai → 复制配置」更新 `mpv.conf` 中的脚本路径。使用开机启动时，在新目录的设置中重新开启。
 
@@ -41,16 +47,18 @@ script="D:/Apps/Frelio/mpv/frelio.lua"
 
 ## 处理流程
 
-- **自动匹配只使用从上到下第一条命中的已启用流程。** 只执行这条流程里为当前播放器启用的节点，顺序由上到下。全部未命中时播放原画。在「主页 → 播放流程」也可以手动指定一条流程。
+- **自动匹配只使用从上到下第一条命中的已启用流程。** 只执行这条流程里为当前播放器启用的节点，顺序由上到下。全部未命中时播放原画。在「主页 → 当前执行方式」也可以手动指定一条流程。
 - 「性能参考」以 RTX 5090 实测常用的超分、修复和插帧组合，可对照先超分与先插帧的处理速度。「原生 4K」单列 3840×2160 片源直接插帧的结果。单个模型耗时和 PotPlayer 实播负载也可分别查看。
 - 主页区分目标规格和已确认的滤镜规格。实际播放掉帧与显示节奏可在播放器中查看。
-- 在「处理流程」按源视频宽度、高度和帧率设置规则。例如「1080p 双增强」和「所有视频只插帧」都能命中时，把「1080p 双增强」排在前面即可优先使用。新增节点放在流程末尾，拖动手柄可调整顺序。
+- 在「处理流程」按源视频宽度、高度和帧率设置规则。例如「1080p 双增强」和「所有视频只插帧」都能命中时，把「1080p 双增强」排在前面即可优先使用。左侧匹配顺位与右侧处理节点均支持拖动排序；所有编辑先暂存于草稿，点击底部「保存更改」（或按 `Ctrl+S`）后写入 `userdata/rules.json` 生效，也可随时「放弃修改」。
 - 同一份流程可以在不同电脑上使用。要优先使用 VFG，可给第一条流程的规则选择「所需后端 → NVIDIA VFG（PotPlayer）」，下一条配置 RIFE 并选择「AnimeJaNai CUDA」。打开视频时按当前播放器、可见显卡和运行库匹配。硬件满足要求后，实际能跑到的帧率还取决于片源、节点顺序和所选模型。
-- 出厂的「双增强」先用 AnimeJaNai 超分，再用 RIFE 插到目标 60 fps。升级时复制的个人流程沿用原有顺序，可以在「处理流程」拖动节点调整。高分辨率视频可在 PotPlayer 手动选择「降至 1080p 后插帧」。
-- 低码率 H.264 片源出现方块或轮廓周围的碎点时，新配置可在主页手动选择「修复压缩痕迹」。已有自定义配置可在处理流程中添加「画面修复 (1×)」。DeH264 单独使用时保留源分辨率和帧率。
-- 超分后的线条或纹理在相邻帧间闪动时，可手动添加「时序稳定 (TemporalFix)」并拖到超分后。模型取连续七帧，保留当前尺寸和帧率，需要等待后续三帧。
-- **同一流程里，每个播放器只能启用一个插帧节点。** PotPlayer 的 RIFE 与 VFG 互斥。若希望 mpv 用 RIFE、PotPlayer 用 VFG，在 RIFE 节点的「适用播放器」里选择「mpv」，然后添加 VFG。
-- 插帧可选择固定倍率、固定帧率或按屏幕刷新率分频。选「固定 2.5×」时，23.976 fps 片源输出约 59.94 fps，24.000 fps 片源输出 60 fps。需要两种片源都输出 60 fps 时选「固定帧率」。
+- 出厂「双增强」优先在支持 VFG 的 PotPlayer 上先用 AnimeJaNai 超分，再用 NVIDIA VFG High 插到 60 fps。1080p 片源输出 4K。mpv 和没有 VFG 的 PotPlayer 自动匹配「双增强 · RIFE」，使用 RIFE 4.25。高分辨率片源可在 PotPlayer 手动选择「降至 1080p 后插帧」。
+- 「设置 → 新建插帧节点的默认模型」可选已安装的 RIFE 模型或 NVIDIA VFG Low、Medium、High。打开「处理流程 → 添加节点」，首个插帧选项会带入所选模型。已有流程可通过流程菜单切换 PotPlayer 插帧后端，再展开节点调整档位。
+- 低码率 H.264 片源出现方块或轮廓周围的碎点时，新配置可在主页手动选择「修复压缩痕迹」。已有自定义配置可在处理流程中添加「压缩修复 (DeH264 1×)」。DeH264 单独使用时保留源分辨率和帧率。
+- 超分后的线条或纹理在相邻帧间闪动时，可手动添加「时序稳定 (TemporalFix 1×)」并拖到超分后。模型取连续七帧，保留当前尺寸和帧率，需要等待后续三帧。
+- **同一流程里，每个播放器只能启用一个插帧节点。** PotPlayer 的 RIFE 与 VFG 互斥。若希望 mpv 用 RIFE、PotPlayer 用 VFG，在 RIFE 节点的「适用播放器」里选择「仅 mpv」，然后添加 VFG。
+- 插帧可选择固定倍率、固定目标帧率或按显示器刷新率上限分频。选「固定 2.5×」时，23.976 fps 片源输出约 59.94 fps，24.000 fps 片源输出 60 fps。需要两种片源都输出 60 fps 时选「固定目标帧率」。
+- 「设置 → 默认模型与行为 → 重复帧复用」默认开启。PotPlayer 和 mpv 的独立 AnimeJaNai 超分可沿用近似静帧的超分结果。PotPlayer 的 RIFE、VFG、NVIDIA VSR 和单独的逐帧修复只复用完全相同的画面。每个输出时刻照常送帧。改变开关后重新打开视频即可生效。
 - 超分节点可以按源尺寸选模型，也可以手动指定。PotPlayer 的「插帧 → 超分」相邻时在同一个原生节点内执行，中间帧保留在显存。
 - 最小化可收起到系统托盘。可在设置中开启登录 Windows 时启动。
 

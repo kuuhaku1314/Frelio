@@ -26,9 +26,9 @@ def native_groups(stages):
     if start < len(stages):
         yield stages[start:]
 
-def render_slots(plans):
+def render_slots(plans, *, reuse_held_frames=True):
     lines = ["[global]", "config_version=3", "backend=TensorRT", "logging=yes",
-             "native=on", "reuse_held_frames=yes"]
+             "native=on", f"reuse_held_frames={'yes' if reuse_held_frames else 'no'}"]
     for slot, (token, plan) in plans.items():
         lines += ["", f"[slot_{slot}]", f"profile_name={token}"]
         spatial = [stage for stage in plan.stages if stage.kind in MODEL_NODES]

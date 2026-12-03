@@ -14,6 +14,7 @@ Frelio 自有源码采用 MIT 许可证。项目使用下列独立的第三方�
 | NVIDIA CUDA / TensorRT | AnimeJaNai 运行库的依赖。 [CUDA 许可](https://docs.nvidia.com/cuda/eula/index.html) · [TensorRT 许可](https://docs.nvidia.com/deeplearning/tensorrt/latest/reference/sla.html) |
 | NVIDIA Video Effects SDK | Video Frame Generation 和 Video Super Resolution 运行库来自 NVIDIA `nvidia-vfx` 0.2.0.0 Windows x64 包。NVIDIA 软件与模型许可和第三方声明随发行包存放于 `runtime/nvidia-vfg/licenses/`。 [官方运行库](https://pypi.nvidia.com/nvidia-vfx/) · [VFG](https://catalog.ngc.nvidia.com/orgs/nvidia/maxine/collections/nvvfxvideoframegeneration/-) · [VSR](https://catalog.ngc.nvidia.com/orgs/nvidia/maxine/collections/nvvfxvideosuperres/-) · [模型声明](LICENSES/NVIDIA-NOTICE.txt) |
 | vs-placebo | 可选的 VapourSynth GLSL 节点插件。 [项目与许可证](https://github.com/Lypheo/vs-placebo) |
-| Python / PyInstaller | 桌面程序运行时及打包工具。 [Python 许可](https://docs.python.org/3.13/license.html) · [PyInstaller 许可](https://pyinstaller.org/en/stable/license.html) |
+| Tauri 2 / React / Tailwind CSS | 桌面端原生壳与前端界面（MIT / Apache-2.0）。 [Tauri](https://github.com/tauri-apps/tauri) · [React](https://github.com/facebook/react) |
+| Python 3.13 Embeddable | 随包便携运行库，供 DirectShow 滤镜脚本与策略桥接调用。 [Python 许可](https://docs.python.org/3.13/license.html) |
 
 本地播放器、运行库和模型保存在工作区的运行时目录。本地测试包从该目录复制所需资产，并附带运行库随附的许可文件。

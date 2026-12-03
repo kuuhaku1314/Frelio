@@ -1,7 +1,7 @@
 {
   "conditions": "RTX 5090  ·  驱动 621.24  ·  PotPlayer 原生 CUDA 滤镜  ·  8-bit SDR",
   "chains": {
-    "note": "《Sintel》1080p24 → 4K。吞吐是滤镜每秒能处理的输出帧数。2026-12-02，预解码并预热后测三轮。",
+    "note": "《Sintel》1080p24 → 4K。吞吐是滤镜每秒能处理的输出帧数。预解码并预热后测三轮。",
     "groups": [
       {
         "title": "AnimeJaNai 超分与插帧",
@@ -29,7 +29,7 @@
     ]
   },
   "native4k": {
-    "note": "UVG Jockey 原生 3840×2160 实拍。每 5 个 120 fps 源帧取 1 个，保留 4K 尺寸，仅插帧。2026-12-02，预解码、预热后按输出帧计时，取三轮均值。",
+    "note": "UVG Jockey 原生 3840×2160 实拍。每 5 个 120 fps 源帧取 1 个，保留 4K 尺寸，仅插帧。预解码、预热后按输出帧计时，取三轮均值。",
     "groups": [
       {
         "title": "4K 输入 24.000 fps → 4K 输出",
@@ -60,7 +60,7 @@
     "note": "《Sintel》1080p24 输入。预热后三轮测量包含模型推理、格式转换与帧传输。解码和显示在计时范围外。",
     "groups": [
       {
-        "title": "插帧 · 1080p 输出 · 2026-12-01",
+        "title": "插帧 · 1080p 输出",
         "throughput": true,
         "columns": ["模型", "目标 fps", "ms/输出帧", "吞吐 fps"],
         "rows": [
@@ -72,7 +72,7 @@
         ]
       },
       {
-        "title": "AnimeJaNai 超分 · 4K 输出 · 2026-12-01",
+        "title": "AnimeJaNai 超分 · 4K 输出",
         "throughput": true,
         "columns": ["模型", "目标 fps", "ms/输出帧", "吞吐 fps"],
         "rows": [
@@ -84,7 +84,7 @@
         ]
       },
       {
-        "title": "NVIDIA VSR 超分 · 4K 输出 · 2026-12-02",
+        "title": "NVIDIA VSR 超分 · 4K 输出",
         "throughput": true,
         "columns": ["模型", "目标 fps", "ms/输出帧", "吞吐 fps"],
         "rows": [
@@ -95,7 +95,7 @@
         ]
       },
       {
-        "title": "NVIDIA VSR 修复 · 1080p 输出 · 2026-12-02",
+        "title": "NVIDIA VSR 修复 · 1080p 输出",
         "throughput": true,
         "columns": ["模型", "目标 fps", "ms/输出帧", "吞吐 fps"],
         "rows": [
@@ -104,7 +104,7 @@
         ]
       },
       {
-        "title": "压缩修复与时序稳定 · 1080p 输出 · 2026-12-01",
+        "title": "压缩修复与时序稳定 · 1080p 输出",
         "throughput": true,
         "columns": ["模型", "目标 fps", "ms/输出帧", "吞吐 fps"],
         "rows": [
@@ -115,7 +115,7 @@
     ]
   },
   "playback": {
-    "note": "《Sintel》1080p24 → 4K，2026-12-02。每条流程预热后播放约 12 秒，每半秒取一次整卡 GPU 占用和功耗。送帧 fps 是滤镜实际交给渲染器的速率。",
+    "note": "《Sintel》1080p24 → 4K。每条流程预热后播放约 12 秒，每半秒取一次整卡 GPU 占用和功耗。送帧 fps 是滤镜实际交给渲染器的速率。",
     "groups": [
       {
         "title": "PotPlayer 内置解码与 EVR · 60 Hz 副屏",

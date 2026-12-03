@@ -81,7 +81,8 @@ def write_plan(token, width, height, fps, refresh):
         if width <= 0 or height <= 0 or not all(map(math.isfinite, (fps, refresh))) or fps < 0 or refresh <= 0:
             raise ValueError("无法读取 mpv 的画面参数")
         source = Source(width, height, fps, refresh)
-        plan = Policy(config_path()).resolve(source, "auto", read_settings())
+        settings = read_settings()
+        plan = Policy(config_path()).resolve(source, "auto", settings)
         result = {"profile": plan.profile, "reason": plan.reason or "原画直通", "stats_files": [],
                   "stages": [asdict(stage) for stage in plan.stages]}
         if plan.stages and (issue := backend_issue("animejanai")):
@@ -92,7 +93,8 @@ def write_plan(token, width, height, fps, refresh):
             for number, group in enumerate(native_groups(plan.stages), 1):
                 config, stats = _native_files(session, number)
                 label = "frelio_aji" if number == 1 else f"frelio_aji_{number}"
-                atomic_text(config, render_slots({1: ("Frelio mpv", replace(plan, stages=group))}))
+                slot = {1: ("Frelio mpv", replace(plan, stages=group))}
+                atomic_text(config, render_slots(slot, reuse_held_frames=settings["reuse_duplicates"]))
                 filters.append(filter_option(config, stats, models=models, rife=rife, label=label))
                 labels.append(label)
                 logs.append(str(stats))

@@ -38,8 +38,8 @@ mpv 的单个原生槽位容纳最多四个画面处理模型，RIFE 可位于�
 
 ## 添加自定义模型
 
-1. 在「设置 → 个人数据」打开 `userdata/`。将 1× 修复、2× 超分和 TemporalFix 模型放进 `models/onnx/`，RIFE 模型放进 `models/rife/`。RIFE 文件名与上游版本码对应，例如 `4262` 对应 `rife_v4.26_heavy.onnx`。
-2. 在「设置 → 统一流程配置」打开 `userdata/rules.json`。按模型种类在 `models` 中添加独立的 ID、文件名或版本码，保留原有登记。保存后在「处理流程」重新读取配置，便可选择该模型。例如下列两条登记。
+1. 在「设置 → 个人数据目录」打开 `userdata/`。将 1× 修复、2× 超分和 TemporalFix 模型放进 `models/onnx/`，RIFE 模型放进 `models/rife/`。RIFE 文件名与上游版本码对应，例如 `4262` 对应 `rife_v4.26_heavy.onnx`。
+2. 在「设置 → 统一流程配置」打开 `userdata/rules.json`。按模型种类在 `models` 中添加独立的 ID、文件名或版本码，保留原有登记。保存后点击「处理流程」右上角「••• → 从磁盘重新读取配置」，便可选择该模型。例如下列两条登记。
 
 ```json
 "models": {
@@ -75,5 +75,11 @@ VFG 运行库位于发行包的 `runtime/nvidia-vfg/`，适用于 Windows 上的
 空间处理保留源帧时长。PotPlayer 的 RIFE 和 VFG 按插帧相位细分输入帧的实际时间间隔。解码端跳过源帧或片源帧率变化时，输出保留经过的播放时间。
 
 插帧和随后的单帧超分或修复在同一原生节点内运行时，切镜和片尾有时需要多次显示同一张源帧。连续输出时，滤镜会复用这张图像的空间处理结果，并为每次输出分别设置时间戳。TemporalFix 按相邻帧的时序窗口取样。
+
+`userdata/settings.json` 中的 `reuse_duplicates` 默认为 `true`。PotPlayer 的独立 AnimeJaNai 空间处理链包含超分时，使用 libaji 的静帧判定，预读后续两个输入帧。检测器比较当前画面与最近一次实际超分的输入，检查局部变化和渐变。完全相同的画面可直接沿用结果。跳转、切镜标记或色彩标记变化会清除参考帧。检测器不可用时自动回到精确判重。诊断日志记录复用数和处理总数。
+
+PotPlayer 的插帧、插帧后融合超分、独立 1× 修复和 NVIDIA VSR 采用精确判定，比较 Y、U、V 的有效像素、色彩和场序。各节点从当前帧继承时间戳、时长和其他逐帧属性。含 TemporalFix 的时序节点始终按完整窗口工作。
+
+mpv-AnimeJaNai 3.12.6 将此开关传给原生 `reuse_held_frames`。上游对纯空间处理链按静帧阈值决定是否复用，在含 RIFE 或时序模型的槽位内会关闭这项复用。[上游滤镜实现](https://github.com/the-database/mpv/blob/41868e1757bea768b07b0e020aa11b9654772c22/video/filter/vf_animejanai.c#L964-L986)
 
 外部滤镜位于 `data/potplayer/external-filter/frelio_vapoursynth_filter_64.ax`，使用 Frelio 独立的 DirectShow 类标识。跳转和停止播放时，滤镜暂停接收新请求，等已发出的异步取帧回调结束，再释放脚本。 [重建滤镜](BUILD.md#potplayer-滤镜)
