@@ -1,5 +1,6 @@
 """Translate the playback plan and the upstream statistics format."""
 
+from collections import Counter
 from pathlib import Path
 
 from policy import MAX_SLOT_MODELS, MODEL_NODES
@@ -49,19 +50,43 @@ def render_slots(plans, *, reuse_held_frames=True):
     return "\n".join(lines) + "\n"
 
 
+def native_kernels(stats):
+    """Count complete kernel records. Model names may themselves contain parentheses."""
+    counts = Counter()
+    for line in stats.splitlines():
+        _, marker, record = line.partition("Native kernels: ")
+        if not marker or not record.endswith(")"):
+            continue
+        depth = 0
+        for index in range(len(record) - 1, 0, -1):
+            if record[index] == ")":
+                depth += 1
+            elif record[index] == "(":
+                depth -= 1
+                if depth == 0:
+                    if record[index - 1] == " ":
+                        counts[record[:index - 1]] += 1
+                    break
+    return counts
+
+
 def stage_backends(stages, stats):
     backends = []
+    kernels = native_kernels(stats)
+    occurrences = Counter()
     for stage in stages:
         model = Path(stage.model).stem
+        # Each use of a model writes its own kernel and application records.
+        occurrences[model] += 1
         if stage.kind == "rife":
-            applied = f"RIFE v{stage.code} Interpolation" in stats
+            applied = f"RIFE v{stage.code} Interpolation"
         elif stage.kind == "temporalfix":
-            applied = f"Applied Temporal Model: {model} (" in stats
+            applied = f"Applied Temporal Model: {model} ("
         else:
-            applied = f"Applied Model: {model};" in stats
-        if f"Native kernels: {model} (" in stats:
+            applied = f"Applied Model: {model};"
+        if kernels[model] >= occurrences[model]:
             backend = "cuda-native"
-        elif applied:
+        elif stats.count(applied) >= occurrences[model]:
             backend = "unavailable"
         elif "Engine build FAILED" in stats or "No Chains Activated" in stats:
             backend = "inactive"

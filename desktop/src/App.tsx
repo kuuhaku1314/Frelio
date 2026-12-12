@@ -9,6 +9,7 @@ import {
   copyToClipboard,
   fetchBootstrap,
   fetchDiagnostics,
+  getLivePlayback,
   getStartupEnabled,
   openLocalPath,
   pollTelemetry,
@@ -29,6 +30,14 @@ import { SettingsPage } from "./pages/SettingsPage";
 import { DiagnosticsPage } from "./pages/DiagnosticsPage";
 
 type PendingLeave = { type: "page"; target: PageKey } | { type: "exit" } | null;
+
+// Tauri may reorder JSON object keys. Array order still determines pipeline priority and execution.
+function pipelineSignature(doc: FrelioDocument) {
+  return JSON.stringify(doc.pipelines, (_, value) => {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]]));
+  });
+}
 
 function finishFieldEdit() {
   const field = document.activeElement;
@@ -70,7 +79,7 @@ export function App() {
   const isDirty = useMemo(() => {
     if (!boot || !draftDoc) return false;
     return (
-      JSON.stringify(draftDoc.pipelines) !== JSON.stringify(boot.doc.pipelines) ||
+      pipelineSignature(draftDoc) !== pipelineSignature(boot.doc) ||
       draftDoc.active_pipeline !== boot.doc.active_pipeline
     );
   }, [boot, draftDoc]);
@@ -109,22 +118,25 @@ export function App() {
     };
   }, []);
 
-  // Poll telemetry cleanly every 1s
+  // Allow only one outstanding poll while the bridge is busy (e.g. during registration).
   useEffect(() => {
     if (!boot) return;
     let active = true;
+    let timer: number;
     const tick = async () => {
       try {
         const next = await pollTelemetry();
         if (active) setTelemetry(next);
       } catch {
         // silent retry next tick
+      } finally {
+        if (active) timer = window.setTimeout(tick, 1000);
       }
     };
-    const timer = window.setInterval(tick, 1000);
+    timer = window.setTimeout(tick, 1000);
     return () => {
       active = false;
-      window.clearInterval(timer);
+      window.clearTimeout(timer);
     };
   }, [boot]);
 
@@ -342,12 +354,7 @@ export function App() {
     }
   };
 
-  const livePlayer =
-    telemetry.mpv?.running
-      ? "mpv"
-      : telemetry.potplayer?.available && telemetry.potplayer?.running
-      ? "PotPlayer"
-      : null;
+  const { activePlayer: livePlayer } = getLivePlayback(telemetry);
 
   return (
     <div className="flex h-screen w-screen flex-col bg-[#111111] text-[#ECECEC] overflow-hidden">

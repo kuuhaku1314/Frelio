@@ -25,6 +25,15 @@ export async function pollTelemetry(): Promise<TelemetryPayload> {
   return bridgeCall<TelemetryPayload>("poll_telemetry");
 }
 
+export function getLivePlayback({ mpv, potplayer }: TelemetryPayload) {
+  const potActive = potplayer?.available && potplayer.running;
+  if (mpv?.running && (!potActive || (mpv.updated_at || 0) > (potplayer.updated_at || 0))) {
+    return { activePlayer: "mpv", snap: mpv };
+  }
+  if (potActive) return { activePlayer: "PotPlayer", snap: potplayer };
+  return { activePlayer: null, snap: null };
+}
+
 export async function saveRules(doc: FrelioDocument) {
   return bridgeCall<{ ok: boolean; doc?: FrelioDocument; error?: string }>("save_rules", { doc });
 }

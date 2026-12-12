@@ -66,7 +66,8 @@ local function native_order_issue()
     for _, path in ipairs(pending_order.stats_files) do
         local log = read_file(path)
         if not log then return end
-        for name in log:gmatch("Native kernels: ([^\r\n]-) %(") do
+        -- A custom ONNX filename can itself contain spaces and parentheses.
+        for name in (log .. "\n"):gmatch("Native kernels: ([^\r\n]+) %b()[\r\n]") do
             actual[#actual + 1] = name
         end
     end

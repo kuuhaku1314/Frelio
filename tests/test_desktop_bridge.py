@@ -98,6 +98,21 @@ class DesktopBridgeTest(unittest.TestCase):
             )
             self.assertFalse(res_unknown["ok"])
 
+    def test_invalid_edits_and_external_deletion_do_not_replace_personal_files(self):
+        with TemporaryDirectory() as tmp:
+            state, rules, settings = self._make_state(Path(tmp))
+            original = rules.read_bytes()
+            self.assertFalse(state.set_active_pipeline("removed")["ok"])
+            self.assertFalse(state.set_enabled("false")["ok"])
+            self.assertFalse(state.save_rules({"pipelines": [{"id": "invalid", "name": {}}]})["ok"])
+            self.assertFalse(state.update_setting("reuse_duplicates", "false")["ok"])
+            self.assertFalse(state.update_setting("upscale", "missing")["ok"])
+            self.assertFalse(settings.exists())
+            self.assertEqual(rules.read_bytes(), original)
+            rules.unlink()
+            self.assertFalse(state.set_enabled(False)["ok"])
+            self.assertFalse(rules.exists())
+
     def test_interpolation_default_roundtrip_keeps_rife_model_separate(self):
         with TemporaryDirectory() as tmp:
             state, rules, settings = self._make_state(Path(tmp))

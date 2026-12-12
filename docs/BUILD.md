@@ -17,6 +17,8 @@ Frelio 对固定版本上游滤镜的改动集中在 `potplayer/frelio-filter.pa
 
 运行 Frelio，在设置中注册滤镜，然后在自备的 PotPlayer 里添加。开发时也可将一个便携版 PotPlayer 放在 `data/potplayer/player/`，准备好 `PotPlayerMini64.exe` 及同名 INI 后执行 `./tools/Start-PotPlayerLibAji.ps1 -Video "D:/videos/example.mp4"`。
 
+在仓库根目录运行 `python -m unittest discover -s tests`。DirectShow 测试使用临时副本加载编译好的 AX，检查片尾帧数、时间戳和格式变化，不修改系统注册。需要 64 位 LAV Filters、MinGW-w64、含 libx264 的 FFmpeg 和便携版 VapourSynth。缺少运行条件的测试会跳过。
+
 ## 本地运行资源
 
 | 路径 | 内容 |

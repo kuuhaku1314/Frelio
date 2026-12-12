@@ -200,6 +200,10 @@ def _match_rule(conditions, width, height, fps, bit_depth, player, nodes):
             continue
         field, boundary = key.rsplit("_", 1)
         actual = fields[field]
+        # DirectShow expresses a frame period in 100 ns ticks. Adjacent rounded
+        # periods can put the same nominal rate on either side of an inclusive limit.
+        if field == "fps" and actual > 0 and value > 0 and abs(1 / actual - 1 / value) <= 1e-7:
+            continue
         if (boundary == "min" and actual < value) or (boundary == "max" and actual > value):
             return False, ""
     if required := conditions.get("requires_backend"):
@@ -346,6 +350,8 @@ class Policy:
                 raise ValueError(f"无效或重复的流程标识：{pid!r}")
             seen.add(pid)
             pipe.setdefault("name", MODES.get(pid, pid))
+            if not isinstance(pipe["name"], str):
+                raise ValueError(f"流程 {pid} 的名称必须是文本")
             pipe.setdefault("enabled", True)
             pipe.setdefault("rules_enabled", True)
             pipe.setdefault("rules", [])
@@ -385,6 +391,8 @@ class Policy:
                     if factor is not None and (type(factor) not in (int, float) or factor not in INTERPOLATION_FACTORS):
                         raise ValueError(f"流程 {pid} 的固定插帧倍率仅支持 2×、2.5× 或 4×")
                     if "max_fps" in node and node["max_fps"] is not None:
+                        if factor is not None:
+                            raise ValueError(f"流程 {pid} 的固定倍率和帧率上限不能同时使用")
                         if type(node["max_fps"]) not in (int, float) or not (MIN_TARGET_FPS <= node["max_fps"] <= MAX_TARGET_FPS):
                             raise ValueError(f"流程 {pid} 的帧率上限需在 15–240 之间")
                     target = node.get("target_fps")
@@ -394,7 +402,7 @@ class Policy:
                         if node.get("factor") is not None or node.get("max_fps") is not None:
                             raise ValueError(f"流程 {pid} 的固定帧率只能单独使用")
                     scene = node.get("scene", 0.15)
-                    if scene is not None and not (0 < scene <= 1):
+                    if scene is not None and (type(scene) not in (float, int) or not 0 < scene <= 1):
                         raise ValueError(f"流程 {pid} 的切镜阈值需在 (0, 1] 之间")
                 elif kind == "upscale":
                     model_key = node.get("model", "source")
@@ -416,16 +424,18 @@ class Policy:
                     if not isinstance(key, str) or not key.strip():
                         raise ValueError(f"流程 {pid} 的修复模型标识无效")
                 elif kind == "resize":
-                    if node.get("width", 0) <= 0 or node.get("height", 0) <= 0:
-                        raise ValueError(f"流程 {pid} 的缩放宽高必须大于零")
+                    if any(type(node.get(key)) is not int or node[key] <= 0 for key in ("width", "height")):
+                        raise ValueError(f"流程 {pid} 的缩放宽高必须为正整数")
+                    if node.get("method", "spline36") not in ("spline36", "bicubic", "lanczos"):
+                        raise ValueError(f"流程 {pid} 的缩放算法无效")
                 elif kind == "crop":
                     for edge in ("left", "top", "right", "bottom"):
                         val = node.get(edge, 0)
                         if type(val) is not int or val < 0:
                             raise ValueError(f"流程 {pid} 的裁剪值不能为负数")
                 elif kind == "shader":
-                    path = node.get("file")
-                    if not isinstance(path, str) or not path.strip():
+                    path = node.get("file", "")
+                    if not isinstance(path, str) or (node["enabled"] and not path.strip()):
                         raise ValueError(f"流程 {pid} 的着色器节点缺少文件路径")
                 elif kind == "vs":
                     name = node.get("filter", "")

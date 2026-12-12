@@ -239,8 +239,13 @@ fn set_startup_enabled(enabled: bool) -> Result<bool, String> {
             .map_err(|e| format!("无法写入开机自启：{}", e))?;
         Ok(true)
     } else {
-        if let Ok(key) = hkcu.open_subkey_with_flags(RUN_SUBKEY, KEY_WRITE) {
-            let _ = key.delete_value(STARTUP_VALUE_NAME);
+        let result = hkcu
+            .open_subkey_with_flags(RUN_SUBKEY, KEY_WRITE)
+            .and_then(|key| key.delete_value(STARTUP_VALUE_NAME));
+        if let Err(error) = result {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("无法移除开机自启：{}", error));
+            }
         }
         Ok(false)
     }

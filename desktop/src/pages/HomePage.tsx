@@ -1,6 +1,6 @@
 import { AlertTriangle, ArrowRight, CheckCircle2, Play, Sparkles } from "lucide-react";
-import type { BootstrapPayload, PlayerSnapshot, TelemetryPayload } from "../types/frelio";
-import { formatHz, formatScale, type BadgeTone } from "../lib/bridge";
+import type { BootstrapPayload, TelemetryPayload } from "../types/frelio";
+import { formatHz, formatScale, getLivePlayback, type BadgeTone } from "../lib/bridge";
 import { Badge, Select, Switch } from "../components/ui/Primitives";
 
 interface HomePageProps {
@@ -89,20 +89,9 @@ export function HomePage({
   onRegisterFilter,
 }: HomePageProps) {
   const { doc, config_error } = boot;
-  const pot = telemetry.potplayer;
-  const mpv = telemetry.mpv;
   const filterReady = telemetry.filter_ready;
   const filterNote = telemetry.filter_note;
-
-  let activePlayer: "mpv" | "PotPlayer" | null = null;
-  let snap: PlayerSnapshot | null = null;
-  if (mpv?.running && (!pot?.running || (mpv.updated_at || 0) > (pot.updated_at || 0))) {
-    activePlayer = "mpv";
-    snap = mpv;
-  } else if (pot?.available && pot?.running) {
-    activePlayer = "PotPlayer";
-    snap = pot;
-  }
+  const { activePlayer, snap } = getLivePlayback(telemetry);
 
   const pipelineOptions = [
     { value: "auto", label: "自动匹配", description: "按处理流程顺位与规则自动触发" },

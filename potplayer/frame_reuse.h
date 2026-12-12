@@ -8,7 +8,7 @@ bool samePictureProperties(const VSAPI *vs, const VSFrame *a, const VSFrame *b) 
     return true;
 }
 
-bool samePicture(const VSAPI *vs, const VSFrame *a, const VSFrame *b) {
+bool samePixels(const VSAPI *vs, const VSFrame *a, const VSFrame *b) {
     if (a == b) return true;
     const auto &format = *vs->getVideoFrameFormat(a);
     for (int p = 0; p < format.numPlanes; ++p) {
@@ -27,7 +27,11 @@ bool samePicture(const VSAPI *vs, const VSFrame *a, const VSFrame *b) {
             }
         }
     }
-    return samePictureProperties(vs, a, b);
+    return true;
+}
+
+bool samePicture(const VSAPI *vs, const VSFrame *a, const VSFrame *b) {
+    return a == b || (samePixels(vs, a, b) && samePictureProperties(vs, a, b));
 }
 
 struct RetainedFrames {

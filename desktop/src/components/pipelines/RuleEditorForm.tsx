@@ -6,13 +6,13 @@ const SIZE_PRESETS: Record<string, Partial<RuleCondition>> = {
   "不限分辨率": {},
   "≤ 1280×720": { width_max: 1280, height_max: 720 },
   "≤ 1920×1080": { width_max: 1920, height_max: 1080 },
-  "超过 1080p": { width_min: 1921 },
+  "宽 ≥ 1921 px": { width_min: 1921 },
 };
 
 const FPS_PRESETS: Record<string, Partial<RuleCondition>> = {
   "不限帧率": {},
   "低于 58 fps": { fps_max: 57.999 },
-  "低于 31 fps": { fps_max: 31 },
+  "≤ 31 fps": { fps_max: 31 },
   "31 至低于 58 fps": { fps_min: 31, fps_max: 57.999 },
 };
 
@@ -94,7 +94,7 @@ export function RuleEditorForm({
   const parseBound = (raw: string, isInt: boolean, title: string): number | undefined => {
     const trimmed = raw.trim();
     if (!trimmed) return undefined;
-    const num = isInt ? Number(trimmed) : Number(trimmed);
+    const num = Number(trimmed);
     if (!Number.isFinite(num) || num < 0 || (isInt && !Number.isInteger(num))) {
       throw new Error(`${title}请输入${isInt ? "非负整数" : "非负数字"}，或留空表示不限。`);
     }

@@ -255,7 +255,7 @@ index 48535b3..4b6ce28 100644
      bool _isRemoteControlEnabled = false;
      int _initialSrcBuffer;
 diff --git a/filter_common/src/filter.cpp b/filter_common/src/filter.cpp
-index 50f2784..6bcf58e 100644
+index 50f2784..8018a00 100644
 --- a/filter_common/src/filter.cpp
 +++ b/filter_common/src/filter.cpp
 @@ -325,7 +325,15 @@ auto CSynthFilter::Receive(IMediaSample *pSample) -> HRESULT {
@@ -281,7 +281,7 @@ index 50f2784..6bcf58e 100644
  
 +#ifdef AVSF_VAPOURSYNTH
 +auto CSynthFilter::EndOfStream() -> HRESULT {
-+    return frameHandler->FinishTemporalStream() ? S_OK : __super::EndOfStream();
++    return frameHandler->FinishStream() ? S_OK : __super::EndOfStream();
 +}
 +#endif
 +
@@ -402,6 +402,80 @@ index 7bbac57..94562d3 100644
      }
  }
  
+diff --git a/filter_common/src/frame_handler_common.cpp b/filter_common/src/frame_handler_common.cpp
+index 0de0403..1ccbc08 100644
+--- a/filter_common/src/frame_handler_common.cpp
++++ b/filter_common/src/frame_handler_common.cpp
+@@ -36,7 +36,7 @@ auto FrameHandler::WaitForWorkerLatch() -> void {
+ 
+ auto FrameHandler::UpdateExtraSrcBuffer() -> void {
+     if (const int sourceAvgFps = MainFrameServer::GetInstance().GetSourceAvgFrameRate();
+-        _nextSourceFrameNb % (sourceAvgFps / FRAME_RATE_SCALE_FACTOR) == 0) {
++        sourceAvgFps > 0 && _nextSourceFrameNb % std::max(1, sourceAvgFps / FRAME_RATE_SCALE_FACTOR) == 0) {
+         const double ratio = static_cast<double>(_currentInputFrameRate) / sourceAvgFps;
+         Environment::GetInstance().Log(L"Source rate ratio %5f", ratio);
+         if (ratio < 1 - EXTRA_SRC_BUFFER_CHANGE_THRESHOLD) {
+@@ -99,36 +99,48 @@ auto FrameHandler::ChangeOutputFormat() -> bool {
+     _filter._isInputMediaTypeChanged = false;
+     _filter._needReloadScript = false;
+ 
+-    AuxFrameServer::GetInstance().ReloadScript(_filter.m_pInput->CurrentMediaType(), true);
+     auto potentialOutputMediaTypes = _filter.InputToOutputMediaType(&_filter.m_pInput->CurrentMediaType());
+ 
+     if (const auto newOutputMediaTypeIter = std::ranges::find_if(potentialOutputMediaTypes,
+         [this](const CMediaType &outputMediaType) -> bool {
+-            /*
+-             * "QueryAccept (Downstream)" forces the downstream to use the new output media type as-is, which may lead to wrong rendering result
+-             * "ReceiveConnection" allows downstream to counter-propose suitable media type for the connection
+-             * after ReceiveConnection(), the next output sample should carry the new output media type, which is handled in PrepareOutputSample()
+-             */
+-
+-            const bool result = SUCCEEDED(_filter.m_pOutput->GetConnected()->ReceiveConnection(_filter.m_pOutput, &outputMediaType));
+-            Environment::GetInstance().Log(L"Attempt to reconnect output pin with media type: output %ls result %d",
+-                                           Format::LookupMediaSubtype(outputMediaType.subtype)->name,
+-                                           result);
++            const auto &current = _filter.m_pOutput->CurrentMediaType();
++            if (current == outputMediaType) return true;
++            auto *downstream = _filter.m_pOutput->GetConnected();
++            const auto hr = downstream->ReceiveConnection(_filter.m_pOutput, &outputMediaType);
++            bool result = hr == S_OK;
++            // Some sinks only accept metadata updates on the next sample. Never
++            // use this path for a new surface size, pixel layout or stride.
++            if (hr == VFW_E_ALREADY_CONNECTED && current.subtype == outputMediaType.subtype &&
++                current.formattype == outputMediaType.formattype && current.lSampleSize == outputMediaType.lSampleSize) {
++                const auto *before = Format::GetBitmapInfo(current);
++                const auto *after = Format::GetBitmapInfo(outputMediaType);
++                if (before && after && !std::memcmp(before, after, sizeof(BITMAPINFOHEADER)) &&
++                    !std::memcmp(current.pbFormat, outputMediaType.pbFormat, sizeof(RECT) * 2))
++                    result = downstream->QueryAccept(&outputMediaType) == S_OK;
++            }
++            Environment::GetInstance().Log(L"Attempt to reconnect output pin: output %ls hr %08lx accepted %d",
++                                           Format::LookupMediaSubtype(outputMediaType.subtype)->name, hr, result);
+             if (result) {
+                 _filter.m_pOutput->SetMediaType(&outputMediaType);
+                 _filter._outputVideoFormat = Format::GetVideoFormat(outputMediaType, &AuxFrameServer::GetInstance());
+-                _notifyChangedOutputMediaType = true;
+             }
+ 
+             return result;
+         });
+         newOutputMediaTypeIter == potentialOutputMediaTypes.end()) {
+         Environment::GetInstance().Log(L"Downstream does not accept any of the new output media types");
++        // Balance StopStreaming even after a rejected format change. Otherwise
++        // the graph's subsequent Stop waits forever for this flush to finish.
++        EndFlush();
++#ifdef AVSF_VAPOURSYNTH
++        _outputFailed = true;
++#endif
+         _filter.AbortPlayback(VFW_E_TYPE_NOT_ACCEPTED);
+         return false;
+     }
+ 
+     _filter.StartStreaming();
++    _notifyChangedOutputMediaType = true;
+ 
+     return true;
+ }
 diff --git a/filter_common/src/main.cpp b/filter_common/src/main.cpp
 index 3072fa1..b36786f 100644
 --- a/filter_common/src/main.cpp
@@ -464,10 +538,22 @@ index 1d2436d..41e636a 100644
  
  #define FILTER_NAME_WIDE          WIDEN(FILTER_NAME_BASE)
 diff --git a/vapoursynth_filter/src/frame_handler.cpp b/vapoursynth_filter/src/frame_handler.cpp
-index 1052e29..28d1b99 100644
+index 1052e29..fb79d0e 100644
 --- a/vapoursynth_filter/src/frame_handler.cpp
 +++ b/vapoursynth_filter/src/frame_handler.cpp
-@@ -12,7 +12,7 @@ auto FrameHandler::AddInputSample(IMediaSample *inputSample) -> HRESULT {
+@@ -8,11 +8,19 @@
+ 
+ namespace SynthFilter {
+ 
++static void SetDuration(VSFrame *frame, REFERENCE_TIME ticks) {
++    REFERENCE_TIME den = UNITS;
++    CoprimeIntegers(ticks, den);
++    auto *props = AVSF_VPS_API->getFramePropertiesRW(frame);
++    AVSF_VPS_API->mapSetInt(props, FRAME_PROP_NAME_DURATION_NUM, ticks, maReplace);
++    AVSF_VPS_API->mapSetInt(props, FRAME_PROP_NAME_DURATION_DEN, den, maReplace);
++}
++
+ auto FrameHandler::AddInputSample(IMediaSample *inputSample) -> HRESULT {
      HRESULT hr;
  
      _addInputSampleCv.wait(_filter.m_csReceive, [this]() -> bool {
@@ -476,7 +562,12 @@ index 1052e29..28d1b99 100644
              return true;
          }
  
-@@ -27,9 +27,11 @@ auto FrameHandler::AddInputSample(IMediaSample *inputSample) -> HRESULT {
+@@ -23,13 +31,15 @@ auto FrameHandler::AddInputSample(IMediaSample *inputSample) -> HRESULT {
+         UpdateExtraSrcBuffer();
+ 
+         // at least NUM_SRC_FRAMES_PER_PROCESSING source frames are needed in queue for stop time calculation
+-        if (static_cast<int>(_sourceFrames.size()) < NUM_SRC_FRAMES_PER_PROCESSING + _extraSrcBuffer) {
++        if (GetInputBufferSize() < NUM_SRC_FRAMES_PER_PROCESSING + _extraSrcBuffer) {
              return true;
          }
  
@@ -489,20 +580,95 @@ index 1052e29..28d1b99 100644
      if (_isFlushing || _isStopping) {
          Environment::GetInstance().Log(L"Reject input sample due to flush or stop");
          return S_FALSE;
-@@ -124,6 +126,7 @@ auto FrameHandler::AddInputSample(IMediaSample *inputSample) -> HRESULT {
+@@ -41,9 +51,11 @@ auto FrameHandler::AddInputSample(IMediaSample *inputSample) -> HRESULT {
+ 
+     REFERENCE_TIME inputSampleStartTime;
+     REFERENCE_TIME inputSampleStopTime = 0;
+-    if (inputSample->GetTime(&inputSampleStartTime, &inputSampleStopTime) == VFW_E_SAMPLE_TIME_NOT_SET) {
+-        // for samples without start time, always treat as fixed frame rate
+-        inputSampleStartTime = _nextSourceFrameNb * MainFrameServer::GetInstance().GetSourceAvgFrameDuration();
++    const HRESULT timeStatus = inputSample->GetTime(&inputSampleStartTime, &inputSampleStopTime);
++    if (FAILED(timeStatus)) {
++        // The main script has not loaded yet during prebuffering.
++        const auto &info = _filter._inputVideoFormat.videoInfo;
++        inputSampleStartTime = llMulDiv(_nextSourceFrameNb, info.fpsDen * UNITS, info.fpsNum, 0);
+     }
+ 
+     {
+@@ -113,6 +125,12 @@ auto FrameHandler::AddInputSample(IMediaSample *inputSample) -> HRESULT {
+     {
+         const std::unique_lock uniqueSourceLock(_sourceMutex);
+ 
++        // The next start time is more reliable than the decoder's estimated stop.
++        // Publish both duration properties before readers can see this pair.
++        if (!_sourceFrames.empty()) {
++            auto &previous = _sourceFrames.rbegin()->second;
++            SetDuration(previous.autoFrame.frame, inputSampleStartTime - previous.startTime);
++        }
+         _sourceFrames.emplace(std::piecewise_construct,
+                               std::forward_as_tuple(_nextSourceFrameNb),
+                               std::forward_as_tuple(frame, inputSampleStartTime, std::move(hdrSideData)));
+@@ -124,39 +142,9 @@ auto FrameHandler::AddInputSample(IMediaSample *inputSample) -> HRESULT {
                                         _lastUsedSourceFrameNb.load(),
                                         _extraSrcBuffer);
  
-+        _lastSampleDuration = inputSampleStopTime - inputSampleStartTime;
++        _lastSampleDuration = timeStatus == S_OK ? inputSampleStopTime - inputSampleStartTime : 0;
          _nextSourceFrameNb += 1;
      }
+-
+-    /*
+-     * Some video decoders set the correct start time but the wrong stop time (stop time always being start time + average frame time).
+-     * Therefore instead of directly using the stop time from the current sample, we use the start time of the next sample.
+-     */
+-
+-    // use map.lower_bound() in case the exact frame is removed by the script
+-    std::array<decltype(_sourceFrames)::const_iterator, NUM_SRC_FRAMES_PER_PROCESSING> processSourceFrameIters { _sourceFrames.lower_bound(_nextProcessSourceFrameNb) };
+-
+-    {
+-        const std::shared_lock sharedSourceLock(_sourceMutex);
+-
+-        for (int i = 0; i < NUM_SRC_FRAMES_PER_PROCESSING; ++i) {
+-            if (processSourceFrameIters[i] == _sourceFrames.end()) {
+-                return S_OK;
+-            }
+-
+-            if (i < NUM_SRC_FRAMES_PER_PROCESSING - 1) {
+-                processSourceFrameIters[i + 1] = processSourceFrameIters[i];
+-                ++processSourceFrameIters[i + 1];
+-            }
+-        }
+-    }
+-    _nextProcessSourceFrameNb = processSourceFrameIters[1]->first;
+-
+-    frameProps = AVSF_VPS_API->getFramePropertiesRW(processSourceFrameIters[0]->second.autoFrame.frame);
+-    REFERENCE_TIME frameDurationNum = processSourceFrameIters[1]->second.startTime - processSourceFrameIters[0]->second.startTime;
+-    REFERENCE_TIME frameDurationDen = UNITS;
+-    CoprimeIntegers(frameDurationNum, frameDurationDen);
+-    AVSF_VPS_API->mapSetInt(frameProps, FRAME_PROP_NAME_DURATION_NUM, frameDurationNum, maReplace);
+-    AVSF_VPS_API->mapSetInt(frameProps, FRAME_PROP_NAME_DURATION_DEN, frameDurationDen, maReplace);
+     _newSourceFrameCv.notify_all();
  
-@@ -170,27 +173,34 @@ auto FrameHandler::AddInputSample(IMediaSample *inputSample) -> HRESULT {
-                                                                   MainFrameServer::GetInstance().GetSourceAvgFrameDuration(),
-                                                                   MainFrameServer::GetInstance().GetScriptAvgFrameDuration(),
-                                                                   0));
+     // delay activating the main frameserver until we have enough pre-buffered frames in store
+@@ -166,31 +154,44 @@ auto FrameHandler::AddInputSample(IMediaSample *inputSample) -> HRESULT {
+         MainFrameServer::GetInstance().ReloadScript(_filter.m_pInput->CurrentMediaType(), true);
+     }
+ 
+-    const int maxRequestOutputFrameNb = static_cast<int>(llMulDiv(processSourceFrameIters[0]->first,
+-                                                                  MainFrameServer::GetInstance().GetSourceAvgFrameDuration(),
+-                                                                  MainFrameServer::GetInstance().GetScriptAvgFrameDuration(),
+-                                                                  0));
 -    while (_nextOutputFrameNb <= maxRequestOutputFrameNb) {
-+    return QueueOutputThrough(maxRequestOutputFrameNb);
++    return QueueOutputThrough(OutputPosition(_nextSourceFrameNb - 2, false));
++}
++
++// Use the exact script rate. Rounding its period to 100 ns before multiplying
++// can enqueue extra frames near the end of long, high-rate videos.
++auto FrameHandler::OutputPosition(int sourceCount, bool roundNearest) const -> int {
++    auto &server = MainFrameServer::GetInstance();
++    const auto *out = AVSF_VPS_API->getVideoInfo(server.GetScriptClip());
++    const auto ticks = sourceCount * server.GetSourceAvgFrameDuration();
++    const auto den = out->fpsDen * UNITS;
++    return static_cast<int>(llMulDiv(ticks, out->fpsNum, den, roundNearest ? den / 2 : 0));
 +}
 +
 +auto FrameHandler::QueueOutputThrough(int last) -> HRESULT {
@@ -539,7 +705,7 @@ index 1052e29..28d1b99 100644
  
      decltype(_sourceFrames)::const_iterator iter;
      _newSourceFrameCv.wait(sharedSourceLock, [this, &iter, frameNb]() -> bool {
-@@ -201,7 +211,8 @@ auto FrameHandler::GetSourceFrame(int frameNb) -> const VSFrame * {
+@@ -201,7 +202,8 @@ auto FrameHandler::GetSourceFrame(int frameNb) -> const VSFrame * {
          // use map.lower_bound() in case the exact frame is removed by the script
          iter = _sourceFrames.lower_bound(frameNb);
          if (iter == _sourceFrames.end()) {
@@ -549,7 +715,7 @@ index 1052e29..28d1b99 100644
          }
  
          const VSMap *frameProps = AVSF_VPS_API->getFramePropertiesRO(iter->second.autoFrame.frame);
-@@ -224,7 +235,10 @@ auto FrameHandler::BeginFlush() -> void {
+@@ -224,7 +226,10 @@ auto FrameHandler::BeginFlush() -> void {
      // or else assumptions such as "_isFlushing stays true until end of EndFlush()" will no longer hold
  
      _isFlushing.wait(true);
@@ -561,7 +727,7 @@ index 1052e29..28d1b99 100644
  
      _addInputSampleCv.notify_all();
      _newSourceFrameCv.notify_all();
-@@ -233,19 +247,20 @@ auto FrameHandler::BeginFlush() -> void {
+@@ -233,19 +238,20 @@ auto FrameHandler::BeginFlush() -> void {
      Environment::GetInstance().Log(L"FrameHandler finish BeginFlush()");
  }
  
@@ -591,7 +757,7 @@ index 1052e29..28d1b99 100644
  
      ResetInput();
  
-@@ -261,40 +276,83 @@ auto VS_CC FrameHandler::VpsGetFrameCallback(void *userData, const VSFrame *f, i
+@@ -261,42 +267,89 @@ auto VS_CC FrameHandler::VpsGetFrameCallback(void *userData, const VSFrame *f, i
      }
  
      FrameHandler *frameHandler = static_cast<FrameHandler *>(userData);
@@ -650,28 +816,31 @@ index 1052e29..28d1b99 100644
      frameHandler->_flushOutputSampleCv.notify_all();
  }
  
-+auto FrameHandler::FinishTemporalStream() -> bool {
++auto FrameHandler::FinishStream() -> bool {
 +    auto &server = MainFrameServer::GetInstance();
 +    if (!_nextSourceFrameNb || _outputFailed) return false;
-+    if (!server.GetScriptClip() && AuxFrameServer::GetInstance().GetSourceRadius())
-+        server.ReloadScript(_filter.m_pInput->CurrentMediaType(), true);
-+    if (!server.GetScriptClip() || !server.GetSourceRadius()) return false;
++    // A short clip may reach EOS before the normal prebuffer threshold.
++    if (!server.GetScriptClip() && !server.ReloadScript(_filter.m_pInput->CurrentMediaType(), true))
++        return false;
 +
++    REFERENCE_TIME stop;
 +    {
 +        const std::unique_lock lock(_sourceMutex);
-+        if (_isFlushing || _sourceFrames.empty()) return true;
-+        auto *props = AVSF_VPS_API->getFramePropertiesRW(_sourceFrames.rbegin()->second.autoFrame.frame);
-+        REFERENCE_TIME num = _lastSampleDuration > 0 ? _lastSampleDuration : server.GetSourceAvgFrameDuration();
-+        REFERENCE_TIME den = UNITS;
-+        CoprimeIntegers(num, den);
-+        AVSF_VPS_API->mapSetInt(props, FRAME_PROP_NAME_DURATION_NUM, num, maReplace);
-+        AVSF_VPS_API->mapSetInt(props, FRAME_PROP_NAME_DURATION_DEN, den, maReplace);
++        if (_isFlushing || _sourceEnded || _sourceFrames.empty()) return true;
++        auto &last = _sourceFrames.rbegin()->second;
++        const auto duration = _lastSampleDuration > 0 ? _lastSampleDuration : server.GetSourceAvgFrameDuration();
++        SetDuration(last.autoFrame.frame, duration);
++        stop = last.startTime + duration;
 +        _sourceEnded = true;
 +    }
 +    _newSourceFrameCv.notify_all();
-+    const auto duration = server.GetScriptAvgFrameDuration();
-+    const auto count = llMulDiv(_nextSourceFrameNb, server.GetSourceAvgFrameDuration(), duration, duration / 2);
-+    if (QueueOutputThrough(static_cast<int>(count - 1)) != S_OK) return true;
++    const int lastOutput = std::max(1, OutputPosition(_nextSourceFrameNb, true)) - 1;
++    {
++        const std::unique_lock lock(_outputMutex);
++        _lastOutputFrameNb = lastOutput;
++        _streamStopTime = stop;
++    }
++    if (QueueOutputThrough(lastOutput) != S_OK) return true;
 +    {
 +        const std::unique_lock lock(_outputMutex);
 +        if (_isFlushing) return true;
@@ -692,10 +861,111 @@ index 1052e29..28d1b99 100644
 +    _sourceEnded = false;
 +    _sendEosWhenEmpty = false;
      _nextSourceFrameNb = 0;
-     _nextProcessSourceFrameNb = 0;
+-    _nextProcessSourceFrameNb = 0;
++    _lastOutputFrameNb = -1;
++    _streamStopTime = 0;
      _nextOutputFrameNb = 0;
-@@ -477,14 +535,19 @@ auto FrameHandler::WorkerProc() -> void {
-             Environment::GetInstance().Log(L"Deliver output sample %6d from source frame %6d", iter->first, sourceFrameNb);
+     _lastUsedSourceFrameNb = 0;
+     _notifyChangedOutputMediaType = false;
+@@ -305,7 +358,7 @@ auto FrameHandler::ResetInput() -> void {
+     _currentInputFrameRate = 0;
+ }
+ 
+-auto FrameHandler::PrepareOutputSample(ATL::CComPtr<IMediaSample> &outSample, int outputFrameNb, const VSFrame *outputFrame, int sourceFrameNb) -> bool {
++auto FrameHandler::PrepareOutputSample(ATL::CComPtr<IMediaSample> &outSample, int outputFrameNb, const VSFrame *outputFrame, int sourceFrameNb, REFERENCE_TIME finalStop) -> bool {
+     const VSMap *frameProps = AVSF_VPS_API->getFramePropertiesRO(outputFrame);
+     int propGetError = peSuccess;
+     const int64_t frameDurationNum = AVSF_VPS_API->mapGetInt(frameProps, FRAME_PROP_NAME_DURATION_NUM, 0, &propGetError);
+@@ -324,9 +377,11 @@ auto FrameHandler::PrepareOutputSample(ATL::CComPtr<IMediaSample> &outSample, in
+ 
+     REFERENCE_TIME frameStartTime = _nextOutputFrameStartTime;
+     REFERENCE_TIME frameStopTime = frameStartTime + frameDuration;
++    // For fractional ratios the final output slot may be shorter or longer.
++    if (finalStop > frameStartTime) frameStopTime = finalStop;
+     _nextOutputFrameStartTime = frameStopTime;
+ 
+-    Environment::GetInstance().Log(L"Output frame: frameNb %6d startTime %10lld stopTime %10lld duration %10lld", outputFrameNb, frameStartTime, frameStopTime, frameDuration);
++    Environment::GetInstance().Log(L"Output frame: frameNb %6d startTime %10lld stopTime %10lld duration %10lld", outputFrameNb, frameStartTime, frameStopTime, frameStopTime - frameStartTime);
+ 
+     if (FAILED(_filter.m_pOutput->GetDeliveryBuffer(&outSample, &frameStartTime, &frameStopTime, 0))) {
+         // avoid releasing the invalid pointer in case the function change it to some random invalid address
+@@ -344,6 +399,27 @@ auto FrameHandler::PrepareOutputSample(ATL::CComPtr<IMediaSample> &outSample, in
+         _notifyChangedOutputMediaType = true;
+     }
+ 
++    // The script can change between negotiation and playback (e.g. a model
++    // was removed). Do not copy a different layout into the negotiated buffer.
++    if (_outputFailed) return false;
++    if (outputFrameNb == 0 || _notifyChangedOutputMediaType) {
++        const auto &expected = _filter._outputVideoFormat;
++        const auto width = AVSF_VPS_API->getFrameWidth(outputFrame, 0);
++        const auto height = AVSF_VPS_API->getFrameHeight(outputFrame, 0);
++        if (!vsh::isSameVideoFormat(&expected.videoInfo.format, AVSF_VPS_API->getVideoFrameFormat(outputFrame)) ||
++            width > expected.bmi.biWidth || height > std::abs(expected.bmi.biHeight) ||
++            (expected.videoInfo.width && width != expected.videoInfo.width) ||
++            (expected.videoInfo.height && height != expected.videoInfo.height) ||
++            outSample->GetSize() < static_cast<LONGLONG>(expected.bmi.biSizeImage)) {
++            Environment::GetInstance().Log(L"Script output does not match the negotiated video format");
++            if (!_outputFailed.exchange(true)) {
++                _addInputSampleCv.notify_all();
++                _filter.NotifyEvent(EC_ERRORABORT, VFW_E_TYPE_NOT_ACCEPTED, 0);
++            }
++            return false;
++        }
++    }
++
+     if (_notifyChangedOutputMediaType) {
+         outSample->SetMediaType(&_filter.m_pOutput->CurrentMediaType());
+         _notifyChangedOutputMediaType = false;
+@@ -395,11 +471,10 @@ auto FrameHandler::PrepareOutputSample(ATL::CComPtr<IMediaSample> &outSample, in
+ 
+     Format::WriteSample(_filter._outputVideoFormat, outputFrame, outputBuffer);
+ 
+-    const auto iter = _sourceFrames.find(sourceFrameNb);
+-    ASSERT(iter != _sourceFrames.end());
+-
+     if (const ATL::CComQIPtr<IMediaSideData> sideData(outSample); sideData != nullptr) {
+-        iter->second.hdrSideData->WriteTo(sideData);
++        const std::shared_lock lock(_sourceMutex);
++        if (const auto source = _sourceFrames.find(sourceFrameNb); source != _sourceFrames.end())
++            source->second.hdrSideData->WriteTo(sideData);
+     }
+ 
+     RefreshOutputFrameRates(outputFrameNb);
+@@ -442,6 +517,7 @@ auto FrameHandler::WorkerProc() -> void {
+         }
+ 
+         decltype(_outputFrames)::iterator iter;
++        REFERENCE_TIME finalStop = 0;
+         {
+             std::shared_lock sharedOutputLock(_outputMutex);
+ 
+@@ -457,6 +533,8 @@ auto FrameHandler::WorkerProc() -> void {
+ 
+                 return iter->second.frame != nullptr;
+             });
++            if (!_isFlushing && _nextDeliveryFrameNb == _lastOutputFrameNb)
++                finalStop = _streamStopTime;
+         }
+ 
+         if (_isFlushing) {
+@@ -470,21 +548,29 @@ auto FrameHandler::WorkerProc() -> void {
+         _lastUsedSourceFrameNb = sourceFrameNb;
+         _addInputSampleCv.notify_all();
+ 
+-        if (ATL::CComPtr<IMediaSample> outSample; PrepareOutputSample(outSample, iter->first, iter->second.frame, sourceFrameNb)) {
+-            _filter.m_pOutput->Deliver(outSample);
+-            RefreshDeliveryFrameRates(iter->first);
+-
+-            Environment::GetInstance().Log(L"Deliver output sample %6d from source frame %6d", iter->first, sourceFrameNb);
++        if (ATL::CComPtr<IMediaSample> outSample; PrepareOutputSample(outSample, iter->first, iter->second.frame, sourceFrameNb, finalStop)) {
++            const HRESULT hr = _filter.m_pOutput->Deliver(outSample);
++            if (hr == S_OK) {
++                RefreshDeliveryFrameRates(iter->first);
++                Environment::GetInstance().Log(L"Deliver output sample %6d from source frame %6d", iter->first, sourceFrameNb);
++            } else {
++                Environment::GetInstance().Log(L"Output sample %6d rejected: %08lx", iter->first, hr);
++            }
          }
  
 +        bool sendEos = false;
@@ -717,14 +987,14 @@ index 1052e29..28d1b99 100644
  
      Environment::GetInstance().Log(L"Stop worker thread");
 diff --git a/vapoursynth_filter/src/frame_handler.h b/vapoursynth_filter/src/frame_handler.h
-index 56428ad..ac75050 100644
+index 56428ad..a2b1020 100644
 --- a/vapoursynth_filter/src/frame_handler.h
 +++ b/vapoursynth_filter/src/frame_handler.h
 @@ -18,11 +18,13 @@ public:
      DISABLE_COPYING(FrameHandler)
  
      auto AddInputSample(IMediaSample *inputSample) -> HRESULT;
-+    auto FinishTemporalStream() -> bool;
++    auto FinishStream() -> bool;
      auto GetSourceFrame(int frameNb) -> const VSFrame *;
      auto BeginFlush() -> void;
      auto EndFlush() -> void;
@@ -734,15 +1004,18 @@ index 56428ad..ac75050 100644
      auto GetInputBufferSize() const -> int;
      constexpr auto GetSourceFrameNb() const -> int { return _nextSourceFrameNb; }
      constexpr auto GetOutputFrameNb() const -> int { return _nextOutputFrameNb; }
-@@ -42,6 +44,7 @@ private:
+@@ -42,7 +44,9 @@ private:
      static auto RefreshFrameRatesTemplate(int sampleNb, int &checkpointSampleNb, std::chrono::steady_clock::time_point &checkpointTime, int &currentFrameRate) -> void;
  
      auto ResetInput() -> void;
+-    auto PrepareOutputSample(ATL::CComPtr<IMediaSample> &outSample, int outputFrameNb, const VSFrame *outputFrame, int sourceFrameNb) -> bool;
++    auto OutputPosition(int sourceCount, bool roundNearest) const -> int;
 +    auto QueueOutputThrough(int last) -> HRESULT;
-     auto PrepareOutputSample(ATL::CComPtr<IMediaSample> &outSample, int outputFrameNb, const VSFrame *outputFrame, int sourceFrameNb) -> bool;
++    auto PrepareOutputSample(ATL::CComPtr<IMediaSample> &outSample, int outputFrameNb, const VSFrame *outputFrame, int sourceFrameNb, REFERENCE_TIME finalStop) -> bool;
      auto WorkerProc() -> void;
      auto GarbageCollect(int srcFrameNb) -> void;
-@@ -60,12 +63,17 @@ private:
+     auto ChangeOutputFormat() -> bool;
+@@ -60,20 +64,26 @@ private:
  
      mutable std::shared_mutex _sourceMutex;
      std::shared_mutex _outputMutex;
@@ -758,8 +1031,19 @@ index 56428ad..ac75050 100644
 +    bool _sourceEnded = false;        // protected by _sourceMutex
 +    bool _sendEosWhenEmpty = false;   // protected by _outputMutex
      int _nextSourceFrameNb;
-     int _nextProcessSourceFrameNb;
+-    int _nextProcessSourceFrameNb;
++    int _lastOutputFrameNb = -1;
++    REFERENCE_TIME _streamStopTime = 0;
      int _nextOutputFrameNb;
+     REFERENCE_TIME _nextOutputFrameStartTime;
+     std::atomic<int> _lastUsedSourceFrameNb;
+     bool _notifyChangedOutputMediaType;
+     int _nextDeliveryFrameNb;
+-    int _extraSrcBuffer;
++    int _extraSrcBuffer = 0;
+ 
+     std::thread _workerThread;
+ 
 diff --git a/vapoursynth_filter/src/frameserver.cpp b/vapoursynth_filter/src/frameserver.cpp
 index 5d1313f..4bb3206 100644
 --- a/vapoursynth_filter/src/frameserver.cpp

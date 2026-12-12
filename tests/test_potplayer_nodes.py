@@ -17,6 +17,50 @@ except ImportError:
 
 @unittest.skipUnless(vs is not None and sys.platform == "win32", "Requires VapourSynth on Windows")
 class PotPlayerNodeTest(unittest.TestCase):
+    def test_broken_personal_rules_pass_through_and_recover_on_next_open(self):
+        from potplayer import pipeline, telemetry
+
+        clip = vs.core.std.BlankClip(width=96, height=64, format=vs.YUV420P8)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rules.json"
+            path.write_bytes(b'{"pipelines":')
+            out, status = pipeline.run(clip, config=path)
+            self.assertIs(out, clip)
+            self.assertTrue(status["disconnect"])
+            self.assertTrue(telemetry._playback_status(status, 0)["error"])
+            self.assertEqual(path.read_bytes(), b'{"pipelines":')
+            path.write_text(json.dumps({"schema_version": 4, "pipelines": [
+                {"id": "watch", "nodes": [{"node": "crop", "left": 2}]}]}), encoding="utf-8")
+            fixed, status = pipeline.run(clip, config=path)
+            self.assertEqual(fixed.width, 94)
+            self.assertFalse(status["disconnect"])
+
+    def test_native_preparation_failures_preserve_following_nodes(self):
+        from engine import FACTORY_RULES, CudaDevice
+        from policy import Policy
+        from potplayer import pipeline
+
+        doc = Policy(FACTORY_RULES).document
+        doc["pipelines"] = [{"id": "watch", "nodes": [{"node": "rife"}, {"node": "crop", "left": 2}]}]
+        src = vs.core.std.BlankClip(width=96, height=64, format=vs.YUV420P8, fpsnum=24, fpsden=1)
+        runner = pipeline.Runner(doc, Path("."), DEFAULTS)
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(pipeline, "STATE", Path(tmp)),
+              patch.object(pipeline, "cuda_device", return_value=CudaDevice("test", (8, 9))),
+              patch.object(pipeline, "backend_issue", return_value=""),
+              patch.object(pipeline, "model_path", return_value=Path(__file__)),
+              patch.object(runner, "native_plugin", side_effect=vs.Error("missing bridge"))):
+            for target, message in (("atomic_text", "read-only directory"), ("graph_model_dirs", "model copy failed"),
+                                    (None, "missing bridge")):
+                with self.subTest(target=target):
+                    if target:
+                        with patch.object(pipeline, target, side_effect=OSError(message)):
+                            out, status = runner.build(src, 60)
+                    else:
+                        out, status = runner.build(src, 60)
+                    self.assertEqual((out.width, out.fps), (94, src.fps))
+                    self.assertIn(message, status["stages"][0]["error"])
+                    self.assertEqual(status["stages"][1]["node"], "crop")
+
     def test_depth8_converts_only_ten_bit_and_preserves_timing_and_color(self):
         from potplayer import pipeline
 

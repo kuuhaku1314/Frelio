@@ -161,6 +161,16 @@ def write_plan(token, width, height, fps, refresh, pixel_format="", hardware="")
     atomic_text(session / "plan.json", json.dumps(result, ensure_ascii=False))
 
 
+def _video_info(info):
+    if not isinstance(info, dict):
+        raise ValueError("缺少 mpv 视频参数")
+    for field in ("width", "height", "fps", "bit_depth"):
+        value = info.get(field, 0)
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"无效的 mpv 视频参数 {field}")
+    return dict(info)
+
+
 def read_snapshot():
     """Read playback metadata and confirm native kernels from the filter's own log."""
     latest = {}
@@ -174,6 +184,10 @@ def read_snapshot():
             token = raw.get("token") or ""
             if not SESSION_ID.fullmatch(token) or token.split("-", 1)[0] != path.stem:
                 continue
+            source = _video_info(raw.get("input", {}))
+            refresh = raw.get("refresh", 0)
+            if type(refresh) not in (int, float) or not math.isfinite(refresh):
+                continue
             session = MPV_DATA / token
             try:
                 plan = json.loads((session / "plan.json").read_text(encoding="utf-8"))
@@ -182,7 +196,10 @@ def read_snapshot():
                     continue
                 plan = {}
             stages = [Stage(**stage) for stage in plan.get("stages", [])]
-        except (OSError, ValueError, TypeError, AttributeError):
+            if not all(isinstance(value, str) for stage in stages for value in (stage.kind, stage.model, stage.label)):
+                continue
+            target = _video_info(plan.get("target", {}))
+        except (OSError, ValueError, TypeError, AttributeError, OverflowError):
             continue
 
         logs, states = [], []
@@ -203,7 +220,7 @@ def read_snapshot():
         converter = plan.get("depth_backend")
         output_depth = pixel_bit_depth(raw.get("output_format"))
         confirmed = bool(states or converter) and all(state == "cuda-native" for state in states)
-        if converter and plan["target"].get("bit_depth") == 8:
+        if converter and target.get("bit_depth") == 8:
             confirmed = confirmed and output_depth == 8
         failed = bool(error or {"unavailable", "inactive"}.intersection(states))
         if bypassed:
@@ -216,22 +233,21 @@ def read_snapshot():
             backend, tone, output_state = "正在确认处理方式", "amber", "target"
         else:
             backend, tone, output_state = "原画直通", "muted", "ready"
-        source = dict(raw.get("input") or {})
         if depth := pixel_bit_depth(source.get("format")):
             source["bit_depth"] = depth
         output = {}
         if bypassed or not stages:
             output = source
-        elif not failed and not confirmed and "target" in plan:
-            output = plan["target"]
+        elif not failed and not confirmed:
+            output = target
         elif not failed:
             # mpv's sampled FPS and renderer dimensions can still refer to the
             # previous filter after a switch. Use the active chain's output.
             output = dict(source)
             if output_depth:
                 output.update(bit_depth=output_depth, format=raw["output_format"])
-            sizes = re.findall(r"New Video Resolution:\s*(\d+)x(\d+)", stats)
-            rates = re.findall(r"New Video FPS:\s*([0-9.]+)", stats)
+            sizes = re.findall(r"New Video Resolution:\s*(\d{1,8})x(\d{1,8})\b", stats)
+            rates = re.findall(r"New Video FPS:\s*(\d{1,6}(?:\.\d+)?)(?![\d.])", stats)
             if sizes:
                 output["width"], output["height"] = map(int, sizes[-1])
             elif any(stage.kind == "upscale" for stage in stages):
@@ -246,7 +262,7 @@ def read_snapshot():
             "profile": plan.get("profile", "original"), "rule": plan.get("reason", "原画直通"),
             "input": source, "output": output,
             "output_state": output_state,
-            "refresh": raw.get("refresh", 0), "stages": [] if bypassed else [{"display_title": stage.label} for stage in stages],
+            "refresh": refresh, "stages": [] if bypassed else [{"display_title": stage.label} for stage in stages],
             "pass_through": bypassed or not stages, "backend_summary": backend, "backend_tone": tone,
             "gpu": device.group(1).strip() if device and confirmed and not bypassed else "",
             "error": error, "native_stats": stats, "raw_status": raw,

@@ -380,7 +380,8 @@ struct Filter {
     Surface midpoint, result;
     bool reuseDuplicates = true;
     RetainedFrames comparedPair;
-    bool pairEqual = false;
+    enum class PairAction { interpolate, hold, duplicate };
+    PairAction pairAction = PairAction::interpolate;
     SpatialFrameCache spatialCache;
     bool notedMotionReuse = false, notedSpatialReuse = false;
     bool requestHeld = false;
@@ -395,14 +396,20 @@ struct Filter {
 
     explicit Filter(const VSAPI *api) : vs(api), comparedPair(api), spatialCache(api) {}
 
-    bool duplicatePair(const VSFrame *a, const VSFrame *b, bool anotherPhase) {
-        if (!reuseDuplicates) return false;
+    PairAction classifyPair(const VSFrame *a, const VSFrame *b, bool anotherPhase) {
         if (a != comparedPair.first || b != comparedPair.second) {
-            pairEqual = samePicture(vs, a, b);
+            // Both backends use one color description for the entire pair. A
+            // change (e.g. VSR leaving its fallback) must start a fresh pair.
+            if (!samePictureProperties(vs, a, b))
+                pairAction = PairAction::hold;
+            else if (reuseDuplicates && samePixels(vs, a, b))
+                pairAction = PairAction::duplicate;
+            else
+                pairAction = PairAction::interpolate;
             if (anotherPhase) comparedPair.store(a, b);
         }
         if (!anotherPhase) comparedPair.clear();
-        return pairEqual;
+        return pairAction;
     }
 
     void noteReuse(bool &noted, const char *message) {
@@ -725,8 +732,10 @@ const VSFrame *VS_CC getFrame(int n, int reason, void *data, void **, VSFrameCon
             hasNext && (!cut || endPhase > filter.ratioNum)
                 ? vs->getFrameFilter(index + 1, filter.source, frame) : nullptr, free);
         const bool anotherPhase = phase + filter.ratioDen < filter.ratioNum;
-        const bool duplicate = hasNext && !cut && filter.duplicatePair(a.get(), b.get(), anotherPhase);
-        const bool interpolate = hasNext && !cut && !duplicate;
+        const auto action = hasNext && !cut ? filter.classifyPair(a.get(), b.get(), anotherPhase)
+                                            : Filter::PairAction::hold;
+        const bool duplicate = action == Filter::PairAction::duplicate;
+        const bool interpolate = action == Filter::PairAction::interpolate;
         const bool cutOrTail = spatialMotion && (cut || index + 1 == filter.input.numFrames);
         const bool cacheSpatial = !filter.spatialModels.empty() && !filter.temporalRadius && !interpolate &&
                                   (filter.reuseDuplicates || cutOrTail);

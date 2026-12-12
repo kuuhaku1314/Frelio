@@ -47,3 +47,40 @@ class MpvSessionTest(unittest.TestCase):
         self.assertTrue(snapshot["pass_through"])
         self.assertEqual(snapshot["error"], raw["error"])
         self.assertEqual(snapshot["output"], raw["input"])
+
+    def test_invalid_session_does_not_hide_another_player(self):
+        valid = self.session("10-100-1")
+        (valid / "plan.json").write_text("{}", encoding="utf-8")
+        (self.base / "10.json").write_text(json.dumps({"token": valid.name}), encoding="utf-8")
+        bad = self.session("20-200-1")
+        with patch.object(mpv_direct, "MPV_DATA", self.base):
+            for source, plan in [(42, {}), ({"fps": "24"}, {}), ({}, {"target": {"fps": "48"}}),
+                                 ({}, {"stages": [{"kind": "rife", "model": None, "label": "RIFE"}]})]:
+                with self.subTest(source=source, plan=plan):
+                    (bad / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+                    raw = {"token": bad.name, "input": source}
+                    (self.base / "20.json").write_text(json.dumps(raw), encoding="utf-8")
+                    self.assertEqual(mpv_direct.read_snapshot()["raw_status"]["token"], valid.name)
+
+    def test_conversion_and_repeated_models_need_separate_evidence(self):
+        session = self.session("10-100-1")
+        raw = {"token": session.name, "input": {"format": "p010", "fps": 24}, "output_format": "p010"}
+        convert = {"kind": "depth8", "model": "", "label": "转 8-bit"}
+        repair = {"kind": "restore", "model": "fix.onnx", "label": "修复"}
+        plan = {"stages": [convert, repair, repair], "depth_backend": "FFmpeg / CUDA",
+                "target": {"bit_depth": 8, "fps": 24}}
+        (session / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        log = session / "native-stats-2.txt"
+        entry = "Native kernels: fix (22 kernels)\nApplied Model: fix; New Video Resolution: 1920x1080\n"
+        with patch.object(mpv_direct, "MPV_DATA", self.base):
+            (self.base / "10.json").write_text(json.dumps(raw), encoding="utf-8")
+            log.write_text(entry * 2, encoding="utf-8")
+            self.assertEqual(mpv_direct.read_snapshot()["output_state"], "target")
+            raw["output_format"] = "nv12"
+            (self.base / "10.json").write_text(json.dumps(raw), encoding="utf-8")
+            log.write_text(entry, encoding="utf-8")
+            self.assertEqual(mpv_direct.read_snapshot()["output_state"], "target")
+            log.write_text(entry * 2, encoding="utf-8")
+            status = mpv_direct.read_snapshot()
+            self.assertEqual(status["output_state"], "ready")
+            self.assertEqual((status["input"]["bit_depth"], status["output"]["bit_depth"]), (10, 8))

@@ -1,10 +1,12 @@
 """Read authoritative VapourSynth filter telemetry for the PotPlayer branch."""
 
+from collections import Counter
 import json
 import math
 from pathlib import Path
 import re
 
+from animejanai import native_kernels
 from engine import DATA
 from policy import VSR_NODE_LABELS, VSR_SOURCE_LABELS
 from potplayer.setup import filter_status, is_potplayer_alive
@@ -105,7 +107,7 @@ def _playback_status(raw, modified):
     stages = []
     native_stages = []
     logs = []
-    warnings = []
+    warnings = [raw["error"]] if raw.get("error") else []
     runtime_failed = False
     active_backends = []
     vsr_preparing = ""
@@ -169,9 +171,11 @@ def _playback_status(raw, modified):
             entry["display_title"] = " → ".join(labels) or "AnimeJaNai"
             runtime_error = log if log.startswith("Native CUDA failed: ") else ""
             issue = entry.get("error")
-            kernels = set(re.findall(r"Native kernels:\s*([^\s(]+)\s*\(", log))
-            expected = {item["kernel"] for item in models}
-            if "nvidia_vfg" in kernels:
+            # A custom model name can include spaces or parentheses. Each use
+            # of a model in a slot needs its own kernel record.
+            expected = Counter(item["kernel"] for item in models)
+            missing = expected - native_kernels(log)
+            if "nvidia_vfg" in expected and "nvidia_vfg" not in missing:
                 confirmed_mode = re.search(r"Native kernels: nvidia_vfg \(NVIDIA VFX SDK, (Low|Medium|High),", log)
                 if confirmed_mode:
                     active_backends.append(f"NVIDIA VFG {confirmed_mode[1]}")
@@ -183,9 +187,9 @@ def _playback_status(raw, modified):
                 warnings.append(issue or ("所选模型未启用原生内核，详见诊断"
                                           if "AJN_ENGINE_MISSING" in runtime_error
                                           else "增强处理失败，详见诊断"))
-            elif expected and expected <= kernels:
+            elif expected and not missing:
                 entry["state"] = "cuda-native"
-            elif expected - kernels == {"nvidia_vfg"} and "Exact duplicate: skipped interpolation" in log:
+            elif set(missing) == {"nvidia_vfg"} and "Exact duplicate: skipped interpolation" in log:
                 entry["state"] = "reused"
             else:
                 entry["state"] = "pending"

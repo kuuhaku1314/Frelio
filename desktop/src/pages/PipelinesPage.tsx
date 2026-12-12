@@ -356,13 +356,13 @@ export function PipelinesPage({
 }: PipelinesPageProps) {
   const pipes = draftDoc.pipelines || [];
   // Editor identities survive moves and immutable field edits, and stay out of rules.json.
-  const nodeKeys = useRef(new WeakMap<PipelineNode, string>());
-  const nextNodeKey = useRef(0);
-  const keyForNode = (node: PipelineNode) => {
-    let key = nodeKeys.current.get(node);
+  const editorKeys = useRef(new WeakMap<PipelineNode | PipelineRule, string>());
+  const nextKey = useRef(0);
+  const editorKey = (entry: PipelineNode | PipelineRule) => {
+    let key = editorKeys.current.get(entry);
     if (!key) {
-      key = `node-${++nextNodeKey.current}`;
-      nodeKeys.current.set(node, key);
+      key = `entry-${++nextKey.current}`;
+      editorKeys.current.set(entry, key);
     }
     return key;
   };
@@ -370,10 +370,10 @@ export function PipelinesPage({
     updateSelectedPipe((p) => ({
       ...p,
       nodes: p.nodes.map((n) => {
-        if (keyForNode(n) !== key) return n;
+        if (editorKey(n) !== key) return n;
         const next = { ...n, ...patch };
         for (const field of removeKeys) delete next[field];
-        nodeKeys.current.set(next, key);
+        editorKeys.current.set(next, key);
         return next;
       }),
     }));
@@ -607,15 +607,15 @@ export function PipelinesPage({
     }
 
     updateSelectedPipe((pipe) => ({ ...pipe, nodes: [...pipe.nodes, node] }));
-    setOpenDrawer(keyForNode(node));
+    setOpenDrawer(editorKey(node));
   };
 
   const handleNodesDragEnd = (event: DragEndEvent) => {
     if (!selectedPipe) return;
     const { active, over } = event;
     if (!over || active.id === over.id) return;
-    const oldIndex = selectedPipe.nodes.findIndex((n) => keyForNode(n) === active.id);
-    const newIndex = selectedPipe.nodes.findIndex((n) => keyForNode(n) === over.id);
+    const oldIndex = selectedPipe.nodes.findIndex((n) => editorKey(n) === active.id);
+    const newIndex = selectedPipe.nodes.findIndex((n) => editorKey(n) === over.id);
     if (oldIndex >= 0 && newIndex >= 0 && oldIndex !== newIndex) {
       updateSelectedPipe((pipe) => ({
         ...pipe,
@@ -1021,14 +1021,14 @@ export function PipelinesPage({
                   ) : (
                     <>
                       {selectedPipe.rules.map((rule, rIdx) => {
-                        const drawerKey = `rule-${rIdx}`;
+                        const drawerKey = editorKey(rule);
                         const isOpen = openDrawer === drawerKey;
                         const active = pipeEnabled && rulesEnabled && rule.enabled !== false;
                         const chips = formatRuleConditionChips(rule.if || {}, boot.catalog);
 
                         return (
                           <div
-                            key={rIdx}
+                            key={drawerKey}
                             className={`overflow-hidden rounded-xl border transition-colors ${
                               isOpen
                                 ? "border-white/[0.15] bg-[#232323]"
@@ -1067,9 +1067,12 @@ export function PipelinesPage({
                                   onChange={(val) =>
                                     updateSelectedPipe((p) => ({
                                       ...p,
-                                      rules: p.rules.map((r, i) =>
-                                        i === rIdx ? { ...r, enabled: val } : r
-                                      ),
+                                      rules: p.rules.map((r, i) => {
+                                        if (i !== rIdx) return r;
+                                        const next = { ...r, enabled: val };
+                                        editorKeys.current.set(next, drawerKey);
+                                        return next;
+                                      }),
                                     }))
                                   }
                                 />
@@ -1196,12 +1199,12 @@ export function PipelinesPage({
                       onDragEnd={handleNodesDragEnd}
                     >
                       <SortableContext
-                        items={selectedPipe.nodes.map(keyForNode)}
+                        items={selectedPipe.nodes.map(editorKey)}
                         strategy={verticalListSortingStrategy}
                       >
                         <div>
                           {selectedPipe.nodes.map((node, nIdx) => {
-                            const drawerKey = keyForNode(node);
+                            const drawerKey = editorKey(node);
                             return (
                               <SortableNodeCard
                                 key={drawerKey}
@@ -1221,7 +1224,7 @@ export function PipelinesPage({
                                 onDelete={() => {
                                   updateSelectedPipe((p) => ({
                                     ...p,
-                                    nodes: p.nodes.filter((n) => keyForNode(n) !== drawerKey),
+                                    nodes: p.nodes.filter((n) => editorKey(n) !== drawerKey),
                                   }));
                                   if (openDrawer === drawerKey) setOpenDrawer(null);
                                 }}

@@ -28,6 +28,30 @@ class PipelinePolicyTest(unittest.TestCase):
     def _pipe(self, pid):
         return next(p for p in self.policy.pipelines if p["id"] == pid)
 
+    def test_fps_boundaries_allow_directshow_tick_rounding_without_changing_the_rate(self):
+        pro = self._pipe("rtx5090_pro")
+        pro["enabled"] = True
+        with patch("policy.backend_issue", return_value=""):
+            for limit, ticks in ((24, 416666), (23.976, 417083), (30, 333333)):
+                pro["rules"][0]["if"].update(fps_min=limit, fps_max=limit)
+                for period, expected in ((ticks, True), (ticks + 1, True), (ticks - 2, False), (ticks + 3, False)):
+                    with self.subTest(limit=limit, period=period):
+                        pipe, _ = select_pipeline(self.policy.document, width=1920, height=1080,
+                                                  fps=10_000_000 / period)
+                        self.assertEqual(pipe is pro, expected)
+
+    def test_new_shader_can_be_saved_disabled_and_invalid_node_settings_are_rejected(self):
+        pipe = self._pipe("both")
+        pipe["nodes"] = [{"node": "shader", "file": "", "enabled": False}]
+        self.policy.validate()
+        self.assertEqual(nodes_for_player(pipe, "potplayer"), [])
+        for invalid in ({"node": "shader", "file": ""}, {"node": "rife", "factor": 2, "max_fps": 60},
+                        {"node": "vfg", "scene": True}, {"node": "resize", "width": 960.5, "height": 540},
+                        {"node": "resize", "width": 960, "height": 540, "method": "unknown"}):
+            pipe["nodes"] = [invalid]
+            with self.subTest(node=invalid), self.assertRaises(ValueError):
+                self.policy.validate()
+
     def test_bit_depth_rule_matches_decoder_input_on_both_players(self):
         ten = {"id": "ten", "nodes": [{"node": "upscale"}], "rules": [{"if": {"bit_depth": 10, "width_max": 1920}}]}
         eight = {"id": "eight", "nodes": [], "rules": [{"if": {"bit_depth": 8}}]}

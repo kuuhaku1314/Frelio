@@ -239,12 +239,15 @@ class Runner:
         content = render_slots({1: ("Frelio PotPlayer", plan)}, reuse_held_frames=self.reuse_duplicates)
         key = sha256(content.encode("utf-8")).hexdigest()[:16]
         config = STATE / "libaji-configs" / f"{key}.conf"
-        if not config.exists():
-            config.parent.mkdir(parents=True, exist_ok=True)
-            atomic_text(config, content)
-
-        log = self.log_path("libaji", index)
-        model_dir, rife_dir = graph_model_dirs(plan_stages, paths)
+        try:
+            if not config.exists():
+                config.parent.mkdir(parents=True, exist_ok=True)
+                atomic_text(config, content)
+            log = self.log_path("libaji", index)
+            model_dir, rife_dir = graph_model_dirs(plan_stages, paths)
+        except OSError as error:
+            stage.update(backend="unavailable", error=str(error), preflight_blocked=True)
+            return clip, stage
         options = {
             "library": str(runtime / "inference" / "aji.dll"), "config": str(config),
             "models": str(model_dir), "rife": str(rife_dir),
@@ -270,10 +273,8 @@ class Runner:
         source = self.detect_cuts(clip, scene) if ratio != 1 else clip
         try:
             output = self.native_plugin().Native(source, **options)
-        except vs.Error as error:
-            if not use_vfg and not temporal_radius:
-                raise
-            stage.update(backend="unavailable", error=str(error), log=log.name)
+        except (vs.Error, OSError, AttributeError) as error:
+            stage.update(backend="unavailable", error=str(error), log=log.name, preflight_blocked=True)
             return clip, stage
         stage.update(output=clip_info(output), log=log.name)
         return output, stage
@@ -360,8 +361,9 @@ class Runner:
                              "shader": self.shader, "vs": self.plugin}[kind]
                 try:
                     output, backend = operation(clip, spec)
-                    if not isinstance(output, vs.VideoNode) or not output.format or not output.width or not output.height:
-                        raise ValueError("节点需要输出固定尺寸和格式的单路视频")
+                    if (not isinstance(output, vs.VideoNode) or not output.format or not output.width
+                            or not output.height or output.fps <= 0):
+                        raise ValueError("节点需要输出固定尺寸和格式、帧率已知的单路视频")
                 except (vs.Error, OSError, AttributeError, KeyError, TypeError, ValueError) as error:
                     stages.append({"node": kind, "backend": "unavailable", "input": before, "output": before,
                                    "error": str(error), "preflight_blocked": True})
@@ -402,6 +404,15 @@ class Runner:
 
 
 def run(clip, refresh=60.0, config=None, profile=None, *, probe=False):
-    doc = read_document(config)
+    try:
+        doc = read_document(config)
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, OverflowError) as error:
+        # A broken user file must not turn the playback script into an error overlay.
+        stream = clip_info(clip)
+        return clip, {
+            "profile": "original", "reason": "个人规则读取失败", "error": str(error),
+            "input": stream, "output": stream, "refresh": refresh, "stages": [],
+            "source_radius": 0, "pass_through": True, "disconnect": True,
+        }
     base = Path(config).parent if config else HERE
     return Runner(doc, base, probe=probe).build(clip, refresh, profile)

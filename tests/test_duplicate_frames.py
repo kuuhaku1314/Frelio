@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from animejanai import render_slots
+from animejanai import native_kernels, render_slots
 from engine import DATA, FACTORY_RULES, RIFE, backend_issue, model_path
 from policy import DEFAULTS, Policy
 from potplayer import config, telemetry
@@ -50,6 +50,19 @@ class DuplicateSettingsTest(unittest.TestCase):
         self.assertTrue(snapshot["native_confirmed"])
         self.assertIn("静帧复用 28%", snapshot["stages"][0]["display_title"])
 
+    def test_custom_model_names_and_repeated_nodes_are_confirmed_separately(self):
+        stream = {"width": 640, "height": 360, "fps": 24}
+        model = {"kind": "restore", "label": "修复", "kernel": "My Fix (v1)"}
+        stage = {"node": "libaji", "models": [model, model]}
+        raw = {"profile": "custom", "stages": [stage], "input": stream, "output": stream}
+        entry = "Native kernels: My Fix (v1) (SPAN)\n"
+        self.assertEqual(native_kernels(entry + "2. Native kernels: My Fix (GPU (FP16))\r\n" +
+                                        "3. Native kernels: My Fix (partial"), {"My Fix (v1)": 1, "My Fix": 1})
+        for count in (1, 2):
+            with patch.object(telemetry, "_native_log", return_value=entry * count):
+                snapshot = telemetry._playback_status(raw, 1)
+                self.assertEqual(snapshot["native_confirmed"], count == 2)
+
 
 @unittest.skipUnless(vs is not None, "Requires VapourSynth")
 class DuplicateFrameTest(unittest.TestCase):
@@ -76,7 +89,7 @@ class DuplicateFrameTest(unittest.TestCase):
                 frame = blank.get_frame(0).copy()
                 for p in range(3):
                     samples = frame[p]
-                    samples[-1, -1] = int((p == 1 and n >= 2) or (p == 2 and n >= 3) or (p == 0 and n >= 4))
+                    samples[-1, -1] = int((p == 1 and n >= 2) or (p == 2 and n >= 3) or (p == 0 and n == 4))
                 frame.props.update({"_AbsoluteTime": n / 24, "_Transfer": 13 if n >= 5 else 1})
                 if n % 2:
                     frame.props["CurrentSource"] = n
@@ -92,7 +105,8 @@ class DuplicateFrameTest(unittest.TestCase):
                     out, _ = runner.build(source, 60, profile="interpolate")
                     for n in range(6):
                         with out.get_frame(2 * n + 1) as f:
-                            self.assertEqual(y_address(f) == y_address(frames[n]), reuse and n in (0, 5))
+                            # At n=4 both luma and transfer change. Never blend across the boundary.
+                            self.assertEqual(y_address(f) == y_address(frames[n]), n == 4 or (reuse and n in (0, 5)))
                             self.assertAlmostEqual(f.props["_AbsoluteTime"], (2 * n + 1) / 48, delta=1e-7)
 
                     out, _ = runner.build(source, 60, profile="spatial")

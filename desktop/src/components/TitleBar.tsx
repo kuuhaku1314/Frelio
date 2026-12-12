@@ -69,7 +69,7 @@ export function TitleBar({
             className="ml-1 inline-flex items-center gap-1.5 rounded-full bg-[#34D399]/[0.12] border border-[#34D399]/[0.24] px-2 py-0.5 text-[10.5px] font-medium text-[#4ADE80]"
           >
             <span className="h-1.5 w-1.5 rounded-full bg-[#4ADE80] animate-pulse" />
-            {livePlayer} 增强中
+            {livePlayer} 播放中
           </span>
         )}
       </div>

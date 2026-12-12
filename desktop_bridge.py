@@ -140,12 +140,14 @@ class BridgeState:
             temp = RULES.with_name(f".{RULES.name}.{uuid.uuid4().hex}.tmp")
             try:
                 temp.write_bytes(raw)
-                Policy(temp)
-                if RULES.is_file() and RULES.read_bytes() != self.saved_rules:
+                validated = Policy(temp)
+                if validated.document.get("active_pipeline") != candidate_doc.get("active_pipeline"):
+                    return False, "指定的流程已不存在，请重新选择。"
+                if not RULES.is_file() or RULES.read_bytes() != self.saved_rules:
                     return False, "规则已在外部修改：请点击「重新读取磁盘配置」后再进行本次修改。"
                 temp.replace(RULES)
                 self.saved_rules = raw
-                self.doc = copy.deepcopy(candidate_doc)
+                self.doc = validated.document
             finally:
                 temp.unlink(missing_ok=True)
             return True, ""
@@ -219,7 +221,7 @@ class BridgeState:
         if "active_pipeline" in doc:
             candidate["active_pipeline"] = doc["active_pipeline"]
         if "enabled" in doc:
-            candidate["enabled"] = bool(doc["enabled"])
+            candidate["enabled"] = doc["enabled"]
         ok, err = self._save_doc_atomic(candidate)
         if not ok:
             return {"ok": False, "error": err}
@@ -244,7 +246,7 @@ class BridgeState:
 
     def set_enabled(self, enabled):
         candidate = copy.deepcopy(self.doc)
-        candidate["enabled"] = bool(enabled)
+        candidate["enabled"] = enabled
         ok, err = self._save_doc_atomic(candidate)
         if not ok:
             return {"ok": False, "error": err, "doc": self.doc}
@@ -261,10 +263,12 @@ class BridgeState:
     def update_setting(self, key, value):
         if key not in DEFAULTS:
             return {"ok": False, "error": f"未知设置项：{key}"}
+        if type(value) is not type(DEFAULTS[key]):
+            return {"ok": False, "error": f"设置值类型无效：{key}"}
+        if key in ("upscale", "rife") and value not in self.doc["models"][key]:
+            return {"ok": False, "error": "请选择已登记的模型"}
         updated = {**self.settings, key: value}
         if key == "interpolation":
-            if not isinstance(value, dict):
-                return {"ok": False, "error": "请选择插帧模型"}
             if value.get("node") == "rife":
                 model = value.get("model")
                 if not isinstance(model, str) or model not in self.doc["models"]["rife"]:
