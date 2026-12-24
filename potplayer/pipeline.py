@@ -20,7 +20,7 @@ if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
 
 from animejanai import render_slots
-from engine import MODELS, NVIDIA_VFG, RIFE, USERDATA, atomic_text, backend_issue, cuda_device, model_path, native_model_dirs
+from engine import INFERENCE, MODELS, NVIDIA_VFG, RIFE, USERDATA, atomic_text, backend_issue, cuda_device, model_path, native_model_dirs
 from policy import (
     DEFAULTS, DEFAULT_VFG_MODE, DEFAULT_VSR_SOURCE, MAX_SLOT_MODELS, MODEL_NODES, RULE_BIT_DEPTHS,
     VSR_NODE_LABELS, Plan, Stage, nodes_for_player, resolve_model, resolve_rife, rife_filename, rife_ratio,
@@ -225,7 +225,6 @@ class Runner:
             return clip, stage
         stage["device"] = {"ordinal": device.ordinal, "name": device.name}
 
-        runtime = WORKSPACE / "runtime" / "animejanai"
         paths = [model_path(model.kind, model.model) for model in plan_stages]
         for model, path in zip(plan_stages, paths):
             if not path.is_file():
@@ -249,14 +248,14 @@ class Runner:
             stage.update(backend="unavailable", error=str(error), preflight_blocked=True)
             return clip, stage
         options = {
-            "library": str(runtime / "inference" / "aji.dll"), "config": str(config),
+            "library": str(INFERENCE / "aji.dll"), "config": str(config),
             "models": str(model_dir), "rife": str(rife_dir),
             "device": device.ordinal,
             "stats": str(log), "ratio_num": ratio.numerator, "ratio_den": ratio.denominator,
             "reuse_duplicates": self.reuse_duplicates,
         }
         if "rife" in model_ids:
-            options["rife_model"] = Path(plan_stages[0].model).stem
+            options["rife_code"] = plan_stages[0].code
         if model_names:
             options.update(upscale=model_names, spatial_scale=scale)
         temporal_radius = 3 * sum(model.kind == "temporalfix" for model in plan_stages)

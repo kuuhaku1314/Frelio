@@ -100,6 +100,8 @@ export interface BackendHardwareState {
 
 export interface HardwareInfo {
   devices: Array<{ name: string; capability: [number, number]; ordinal: number }>;
+  driver_version: string;
+  cuda_driver_api: string;
   backends: Record<string, BackendHardwareState>;
 }
 

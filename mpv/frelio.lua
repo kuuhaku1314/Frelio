@@ -66,14 +66,25 @@ local function native_order_issue()
     for _, path in ipairs(pending_order.stats_files) do
         local log = read_file(path)
         if not log then return end
-        -- A custom ONNX filename can itself contain spaces and parentheses.
-        for name in (log .. "\n"):gmatch("Native kernels: ([^\r\n]+) %b()[\r\n]") do
-            actual[#actual + 1] = name
+        local step = ""
+        for line in (log .. "\n"):gmatch("([^\n]*)\n") do
+            if line:match("^%s*native kernels: %S") then
+                local code = step:match("RIFE v(%d+) Interpolation ")
+                local name = step:match("Applied Model: (.+); +New Video Resolution:")
+                    or step:match("Applied Temporal Model: (.+) %(%d+ frames")
+                if code then name = "RIFE v" .. code end
+                if name then actual[#actual + 1] = name end
+            end
+            step = line
         end
     end
     local models = {}
     for _, stage in ipairs(pending_order.stages) do
-        if stage.kind ~= "depth8" then models[#models + 1] = stage.model:gsub("%.onnx$", "") end
+        if stage.kind == "rife" then
+            models[#models + 1] = "RIFE v" .. stage.code
+        elseif stage.kind ~= "depth8" then
+            models[#models + 1] = stage.model:gsub("%.onnx$", "")
+        end
     end
     if #actual < #models then return end
     pending_order = nil

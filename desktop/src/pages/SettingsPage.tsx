@@ -74,11 +74,19 @@ export function SettingsPage({
       <section className="space-y-2.5">
         <h2 className="text-[13px] font-semibold text-[#D4D4D8]">PotPlayer 增强硬件支持</h2>
         <div className="overflow-hidden rounded-xl border border-white/[0.08] bg-[#1E1E1E] divide-y divide-white/[0.06]">
-          <div className="flex items-center gap-2.5 bg-[#161616] px-5 py-3">
+          <div className="flex flex-wrap items-center gap-2.5 bg-[#161616] px-5 py-3">
             <Badge tone="blue" mono>
               <Cpu size={11} /> GPU
             </Badge>
             <span className="text-[13px] font-semibold text-[#F4F4F5]">{gpuText}</span>
+            {(hardware.driver_version || hardware.cuda_driver_api) && (
+              <span className="ml-auto text-xs text-[#B4B4BC]">
+                {[
+                  hardware.driver_version && `驱动 ${hardware.driver_version}`,
+                  hardware.cuda_driver_api && `CUDA 驱动 API ${hardware.cuda_driver_api}`,
+                ].filter(Boolean).join(" · ")}
+              </span>
+            )}
           </div>
 
           {backendRows.map(({ key, title }) => {
@@ -86,14 +94,15 @@ export function SettingsPage({
             const ready = st?.ready;
             return (
               <div key={key} className="flex items-center justify-between gap-4 px-5 py-3.5">
-                <span className="text-[13px] text-[#E4E4E7]">{title}</span>
+                <span className="shrink-0 text-[13px] text-[#E4E4E7]">{title}</span>
                 {ready ? (
                   <Badge tone="emerald">
                     <CheckCircle2 size={12} /> {st.label}
                   </Badge>
                 ) : (
-                  <Badge tone="amber">
-                    <AlertTriangle size={12} /> {st?.label || "不可用"}
+                  <Badge tone="amber" className="min-w-0">
+                    <AlertTriangle size={12} className="shrink-0" />
+                    <span className="whitespace-normal break-words">{st?.label || "不可用"}</span>
                   </Badge>
                 )}
               </div>

@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -32,9 +33,11 @@ public:
 
     void open(const std::filesystem::path &path, DWORD flags) {
         handle_ = LoadLibraryExW(path.c_str(), nullptr, flags);
-        if (!handle_)
+        if (!handle_) {
+            const auto code = GetLastError();
             throw std::runtime_error("Loading " + path.u8string() + " failed: " +
-                                     std::to_string(GetLastError()));
+                                     std::to_string(code));
+        }
     }
 
     template<class Function>
@@ -107,7 +110,41 @@ struct Cuda {
     }
 };
 
+// aji_create can fail before there is a context for aji_last_error(). The
+// backend retains log_opaque, so keep this buffer alive until it unloads.
+struct AjiCreateLog {
+    std::atomic<bool> active{true};
+    std::mutex mutex;
+    std::string errors;
+
+    static void receive(void *opaque, int level, const char *message) noexcept {
+        auto &log = *static_cast<AjiCreateLog *>(opaque);
+        if (!message || !*message || !log.active.load()) return;
+        // With the CUDA-only package the dispatcher logs the real loader error
+        // at INFO, then reports the intentionally absent TensorRT backend.
+        if (level > 1 && !std::strstr(message, "backend CUDA (aji_cuda):") &&
+            !std::strstr(message, "backend: CUDA (aji_cuda)")) return;
+        if (std::strstr(message, "(aji_trt):") || std::strstr(message, "TensorRT isn't available;")) return;
+        try {
+            std::lock_guard lock(log.mutex);
+            constexpr size_t limit = 2048;
+            if (log.errors.size() >= limit) return;
+            if (!log.errors.empty()) log.errors += '\n';
+            log.errors.append(message, strnlen(message, limit - log.errors.size()));
+        } catch (...) {
+            // Diagnostics must never propagate exceptions through the C callback.
+        }
+    }
+
+    std::string finish() {
+        active.store(false);
+        std::lock_guard lock(mutex);
+        return std::move(errors);
+    }
+};
+
 struct Aji {
+    AjiCreateLog createLog;
     Library library;
     AJI_FUNCTIONS(DECLARE)
     AJI_HELD_FUNCTIONS(DECLARE)
@@ -360,7 +397,8 @@ struct Filter {
     VSVideoInfo input{}, output{};
     int ratioNum = 1;
     int ratioDen = 1;
-    std::string library, config, models, rife, rifeModel, stats, vfgPath, evidence;
+    std::string library, config, models, rife, stats, vfgPath, evidence;
+    int64_t rifeCode = 0;
     std::vector<std::string> spatialModels;
     Cuda cuda;
     Aji aji;
@@ -457,10 +495,17 @@ struct Filter {
         params.model_dir = models.c_str();
         params.rife_model_dir = rife.c_str();
         params.slot = 1;
-        params.async_build = 2; // Use native kernels and verify every stage before rendering.
+        // aji_cuda has no engine builder. Cached-engine mode (2) disables it.
+        params.async_build = 0;
+        params.log = AjiCreateLog::receive;
+        params.log_opaque = &aji.createLog;
         session = aji.aji_create(&params);
-        if (!session)
-            throw std::runtime_error("libaji rejected the configuration");
+        auto details = aji.createLog.finish();
+        if (!session) {
+            if (details.empty())
+                details = "aji_create returned null without details (API " + std::to_string(AJI_API_VERSION) + ")";
+            throw std::runtime_error("Initializing libaji: " + details);
+        }
         int width = 0, height = 0;
         const double fps = static_cast<double>(input.fpsNum) / input.fpsDen;
         // A RIFE-only chain returns 0 because there is no spatial processing.
@@ -470,19 +515,34 @@ struct Filter {
             throw std::runtime_error("The model's temporal window does not match the configured node");
         int numerator = 0, denominator = 0;
         const bool hasRife = aji.aji_rife_factor(session, &numerator, &denominator) == 1;
-        if (hasRife != !rifeModel.empty() || width != output.width || height != output.height ||
+        if (hasRife != (rifeCode != 0) || width != output.width || height != output.height ||
             (hasRife && (denominator <= 0 ||
              static_cast<int64_t>(numerator) * ratioDen != static_cast<int64_t>(denominator) * ratioNum ||
              (!spatialModels.empty() && aji.aji_rife_before_upscale(session) != 1))))
             throw std::runtime_error("Unexpected libaji output size or interpolation rate");
         const char *log = aji.aji_current_log(session);
         evidence = log ? log : "";
-        auto requireKernel = [&](const std::string &model) {
-            if (evidence.find("Native kernels: " + model + " (") == std::string::npos)
-                throw std::runtime_error("Native CUDA kernel unavailable for " + model);
+        if (details.find("backend: CUDA (aji_cuda)") != std::string::npos)
+            evidence += "\nbackend: CUDA (aji_cuda)\n";
+        // Each native detail belongs to the preceding step. Verify every
+        // occurrence in order, including repeated uses of the same model.
+        std::istringstream lines(evidence);
+        auto requireKernel = [&](const std::string &step, const std::string &temporal = {}) {
+            std::string line;
+            while (std::getline(lines, line)) {
+                if (line.find(step) == std::string::npos &&
+                    (temporal.empty() || line.find(temporal) == std::string::npos)) continue;
+                if (std::getline(lines, line)) {
+                    const auto start = line.find_first_not_of(" \t");
+                    if (start != std::string::npos && line.find("native kernels: ") == start) return;
+                }
+                break;
+            }
+            throw std::runtime_error("Native CUDA kernel unavailable for " + step);
         };
-        if (!rifeModel.empty()) requireKernel(rifeModel);
-        for (const auto &model : spatialModels) requireKernel(model);
+        if (rifeCode) requireKernel("RIFE v" + std::to_string(rifeCode) + " Interpolation ");
+        for (const auto &model : spatialModels)
+            requireKernel("Applied Model: " + model + ";", "Applied Temporal Model: " + model + " (");
     }
 
     void open() {
@@ -492,7 +552,7 @@ struct Filter {
         check(cuda.cuDevicePrimaryCtxRetain(&context, device), "Retaining the CUDA context");
         CurrentContext current(cuda, context);
         check(cuda.cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING), "Creating the inference stream");
-        if (!rifeModel.empty() || !spatialModels.empty())
+        if (rifeCode || !spatialModels.empty())
             openAji();
         const bool tenBit = input.format.bitsPerSample == 10;
         if (!vfgPath.empty()) {
@@ -792,7 +852,7 @@ void VS_CC create(const VSMap *in, VSMap *out, void *, VSCore *core, const VSAPI
             const char *value = vs->mapGetData(in, key, index, &error);
             return error ? std::string() : std::string(value);
         };
-        filter->rifeModel = getText("rife_model");
+        filter->rifeCode = property(vs, in, "rife_code", 0);
         const int spatialCount = vs->mapNumElements(in, "upscale");
         if (spatialCount > 4)
             throw std::runtime_error("A native slot accepts up to four spatial models");
@@ -808,12 +868,12 @@ void VS_CC create(const VSMap *in, VSMap *out, void *, VSCore *core, const VSAPI
         if (ordinal < 0 || ordinal > std::numeric_limits<int>::max())
             throw std::runtime_error("Invalid CUDA device ordinal");
         filter->deviceOrdinal = static_cast<int>(ordinal);
-        const bool motion = !filter->rifeModel.empty() || !filter->vfgPath.empty();
+        const bool motion = filter->rifeCode || !filter->vfgPath.empty();
         const auto radius = property(vs, in, "temporal_radius", 0);
         if (radius < 0 || radius > 3 * static_cast<int>(filter->spatialModels.size()) || (motion && radius))
             throw std::runtime_error("Invalid native temporal window");
         filter->temporalRadius = static_cast<int>(radius);
-        if ((!motion && filter->spatialModels.empty()) || (!filter->rifeModel.empty() && !filter->vfgPath.empty()))
+        if ((!motion && filter->spatialModels.empty()) || (filter->rifeCode && !filter->vfgPath.empty()))
             throw std::runtime_error("Choose one interpolation backend, spatial models, or both");
         const auto num = property(vs, in, "ratio_num", 1);
         const auto den = property(vs, in, "ratio_den", 1);
@@ -865,6 +925,6 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin *plugin, const VSPLUGINAPI
     api->registerFunction("VideoSuperRes", "clip:vnode;fallback:vnode;runtime:data;quality:int:opt;device:int:opt;stats:data:opt;reuse_duplicates:int:opt;",
                       "clip:vnode;", createVsr, nullptr, plugin);
     api->registerFunction("Native", "clip:vnode;library:data;config:data;models:data;rife:data;"
-                          "upscale:data[]:opt;spatial_scale:int:opt;temporal_radius:int:opt;rife_model:data:opt;vfg:data:opt;vfg_mode:int:opt;device:int:opt;probe:int:opt;stats:data:opt;ratio_num:int:opt;ratio_den:int:opt;reuse_duplicates:int:opt;",
+                          "upscale:data[]:opt;spatial_scale:int:opt;temporal_radius:int:opt;rife_code:int:opt;vfg:data:opt;vfg_mode:int:opt;device:int:opt;probe:int:opt;stats:data:opt;ratio_num:int:opt;ratio_den:int:opt;reuse_duplicates:int:opt;",
                           "clip:vnode;", create, nullptr, plugin);
 }

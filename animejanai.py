@@ -2,8 +2,9 @@
 
 from collections import Counter
 from pathlib import Path
+import re
 
-from policy import MAX_SLOT_MODELS, MODEL_NODES
+from policy import MAX_SLOT_MODELS, MODEL_NODES, rife_filename
 
 
 def native_groups(stages):
@@ -28,7 +29,7 @@ def native_groups(stages):
         yield stages[start:]
 
 def render_slots(plans, *, reuse_held_frames=True):
-    lines = ["[global]", "config_version=3", "backend=TensorRT", "logging=yes",
+    lines = ["[global]", "config_version=3", "backend=CUDA", "logging=yes",
              "native=on", f"reuse_held_frames={'yes' if reuse_held_frames else 'no'}"]
     for slot, (token, plan) in plans.items():
         lines += ["", f"[slot_{slot}]", f"profile_name={token}"]
@@ -51,22 +52,20 @@ def render_slots(plans, *, reuse_held_frames=True):
 
 
 def native_kernels(stats):
-    """Count complete kernel records. Model names may themselves contain parentheses."""
+    """libaji 0.35 puts the native kernel detail directly below its model step."""
     counts = Counter()
+    step = ""
     for line in stats.splitlines():
-        _, marker, record = line.partition("Native kernels: ")
-        if not marker or not record.endswith(")"):
-            continue
-        depth = 0
-        for index in range(len(record) - 1, 0, -1):
-            if record[index] == ")":
-                depth += 1
-            elif record[index] == "(":
-                depth -= 1
-                if depth == 0:
-                    if record[index - 1] == " ":
-                        counts[record[:index - 1]] += 1
-                    break
+        if line.startswith("Native kernels: nvidia_vfg (NVIDIA VFX SDK, ") and line.endswith(")"):
+            counts["nvidia_vfg"] += 1
+        elif line.strip().startswith("native kernels: "):
+            if match := re.search(r"Applied Model: (.+); +New Video Resolution:", step):
+                counts[match[1]] += 1
+            elif match := re.search(r"Applied Temporal Model: (.+) \(\d+ frames", step):
+                counts[match[1]] += 1
+            elif match := re.search(r"RIFE v(\d{3,4}) Interpolation ", step):
+                counts[Path(rife_filename(int(match[1]))).stem] += 1
+        step = line
     return counts
 
 

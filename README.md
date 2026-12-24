@@ -12,12 +12,16 @@ RIFE、AnimeJaNai 和 TemporalFix 的原生内核适用于 GeForce RTX 30、40�
 
 ## PotPlayer 快速开始
 
-1. 解压发行包到固定目录并运行 `Frelio.exe`。发行包已内置便携版 Python 3.13 与 VapourSynth R77 运行时，无需单独安装 Python 或 VapourSynth，电脑只需自备 64 位 PotPlayer（桌面界面复用 Windows 10/11 内置 WebView2）。
+1. 将发行包完整解压到固定目录，在该目录运行 `Frelio.exe`。如需从桌面启动，请创建快捷方式。发行包已内置 Python 3.13、VapourSynth R82 和原生 CUDA 推理库，自备 64 位 PotPlayer 即可。桌面界面使用 WebView2。
 2. 在 Frelio 打开「设置 → PotPlayer 外部滤镜」，点击「注册」，同意 Windows 的管理员提示。Windows 会将同一个系统滤镜指向当前目录。即使旧目录已经删除，也可以在新目录直接点「注册」修复。
 3. 在 PotPlayer 打开「F5 → 滤镜 → 全局滤镜优先权 → 添加系统滤镜」。添加 **Frelio VapourSynth Filter**，设为「强制使用」。如果列表已有其他 VapourSynth 滤镜，将其设为「不使用」。保存并重启 PotPlayer。
 4. 使用 PotPlayer 当前的视频渲染器打开视频即可，包括 PotPlayer 自带的渲染器。Frelio 滤镜先处理视频帧，再将结果交给渲染器显示。主页会显示选中的流程、滤镜输出和实际推理后端。
 
 使用「添加系统滤镜」创建的条目会随新的注册路径生效，重新打开 PotPlayer 即可。如果曾用「添加外部滤镜」指定旧 `.ax` 文件，请将那一项换成上述系统滤镜。移除滤镜时，先在 PotPlayer 停用或移除该条目，再在 Frelio 点击「注销」。
+
+**驱动与诊断**　RIFE、AnimeJaNai 和 TemporalFix 使用原生 CUDA 内核，需要支持 CUDA 13 的 NVIDIA 驱动（[R580 或更新](https://docs.nvidia.com/deploy/cuda-compatibility/latest/minor-version-compatibility.html)）。无需安装 CUDA Toolkit 或 TensorRT。「设置」里的基础检查查看显卡、驱动和运行库文件。打开视频后，在「诊断」查看实际启用的模型和错误详情。
+
+**杜比视界片源**建议使用 LAV Video Decoder 和 MPC Video Renderer，保留 10-bit，先用「只插帧」确认效果。在 MPCVR 中启用「Prefer Dolby Vision over PQ and HLG」，通过渲染器的统计信息检查是否识别到 Dolby Vision。Frelio 转发解码器提供的动态元数据，由渲染器按显示设置映射为 HDR 或 SDR。[适用范围和限制](docs/PIPELINE.md#dolby-vision)
 
 发行包已内置 NVIDIA VFG。Windows 上的 RTX 40／50 系可在「处理流程」中添加「NVIDIA VFG 插帧」，或在流程菜单切换 PotPlayer 插帧后端。展开 VFG 节点，在「VFG 模型档位」选择 Low、Medium 或 High，再按需要设置插帧策略与倍率或目标帧率。点击「保存更改」后重新打开视频，主页会显示本次播放使用的档位。「设置 → PotPlayer 增强硬件支持」可查看本机显卡和运行库状态。
 

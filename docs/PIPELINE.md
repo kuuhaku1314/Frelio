@@ -56,7 +56,7 @@ mpv 的单个原生槽位容纳最多四个画面处理模型，RIFE 可位于�
 
 老 DVD 动画若有颜色溢出线稿的问题，可在 `models.restore` 中登记 Sirosky 的 `1x_AniSD_DB_i2_SPAN_85K_fp32.onnx`，在超分前使用。该可选权重采用 CC BY-NC 4.0。[AniSD DeBleed 下载](https://github.com/Sirosky/Upscale-Hub/releases/tag/AniSD) · [模型许可](https://github.com/Sirosky/Upscale-Hub/blob/main/LICENSE.md)
 
-> **兼容性说明**：Frelio 使用 `aji.dll`（`animejanai-inference`）的 CUDA 原生推理内核，新加入的超分 ONNX 需在输入输出格式、形状与算子上匹配上游内核（如 AnimeJaNai 系列及兼容的 FP16 SPAN / Compact 架构）；不兼容的模型会在首帧校验时在主页标记为不可用，详细原因记录在 `data/potplayer/logs/` 或 mpv 日志中。
+> **自定义模型**　PotPlayer 和 mpv 都通过 libaji v0.35.1 的 `aji.dll` 加载 `aji_cuda.dll`。这个后端只运行原生 CUDA 内核，无需编译 TensorRT 引擎。自定义 ONNX 的输入输出格式、形状与算子需匹配上游内核，例如兼容的 FP16 SPAN 或 Compact 模型。加载失败时可查看 `data/potplayer/logs/` 或 mpv 日志。
 
 ## PotPlayer 的 libaji 节点
 
@@ -85,3 +85,11 @@ PotPlayer 的插帧、插帧后融合超分、独立 1× 修复和 NVIDIA VSR �
 mpv-AnimeJaNai 3.12.6 将此开关传给原生 `reuse_held_frames`。上游对纯空间处理链按静帧阈值决定是否复用，在含 RIFE 或时序模型的槽位内会关闭这项复用。[上游滤镜实现](https://github.com/the-database/mpv/blob/41868e1757bea768b07b0e020aa11b9654772c22/video/filter/vf_animejanai.c#L964-L986)
 
 外部滤镜位于 `data/potplayer/external-filter/frelio_vapoursynth_filter_64.ax`，使用 Frelio 独立的 DirectShow 类标识。跳转和停止播放时，滤镜暂停接收新请求，等已发出的异步取帧回调结束，再释放脚本。 [重建滤镜](BUILD.md#potplayer-滤镜)
+
+### Dolby Vision
+
+PotPlayer 的 Frelio 滤镜通过 [DirectShow 的 IMediaSideData 接口](https://github.com/Nevcairiel/LAVFilters/blob/master/include/IMediaSideData.h) 接收和转发 Dolby Vision RPU、V1 和 V2 元数据。原帧使用自身的数据，RIFE 和 VFG 生成的中间帧沿用前一张源帧的数据。Frelio 不会为新画面重新生成 Dolby Vision 元数据。自定义节点需要保留源帧序号，解码器和渲染器也需要支持相应的接口。
+
+建议使用 10-bit 输出，关闭「10-bit 转 8-bit」。超分、裁剪或改变色彩的节点可能使画面与原始元数据不再匹配。排查时先保留单个插帧节点，对照关闭增强前后 MPC Video Renderer 统计中的 `DolbyVision Profile`。只显示 P010 或 HDR 不能确认渲染器已识别 Dolby Vision。
+
+验证范围为 LAV Video Decoder 与 MPC Video Renderer 下的 Profile 5 和 8.1。最终 HDR 或 SDR 映射由渲染器完成。此功能不包含增强层合成、显示器原生 Dolby Vision 信号输出或 mpv 路径。

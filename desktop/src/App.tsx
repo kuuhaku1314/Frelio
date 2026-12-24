@@ -376,7 +376,7 @@ export function App() {
             <div className="flex h-full flex-col items-center justify-center p-8 text-center">
               <AlertCircle size={28} className="text-[#F87171]" />
               <h2 className="mt-3 text-[15px] font-semibold text-[#F4F4F5]">无法初始化 Frelio 引擎</h2>
-              <p className="mt-1.5 max-w-[460px] text-[12.5px] text-[#8E8E96]">{bootError}</p>
+              <p className="mt-1.5 max-w-[460px] whitespace-pre-line [overflow-wrap:anywhere] text-[12.5px] leading-5 text-[#B4B4BC] select-text">{bootError}</p>
             </div>
           ) : !boot || !draftDoc ? (
             <div className="flex h-full items-center justify-center text-[13px] text-[#6E6E76]">

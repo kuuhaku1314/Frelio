@@ -76,7 +76,7 @@ function MetricCard({
       >
         {value}
       </div>
-      <div className="mt-1.5 truncate text-[12px] text-[#7E7E86]">{sub || "—"}</div>
+      <div className="mt-1.5 truncate text-[12px] text-[#7E7E86]" title={sub}>{sub || "—"}</div>
     </div>
   );
 }

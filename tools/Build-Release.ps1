@@ -8,6 +8,7 @@ if (-not $SkipBuild -or $VfgWheel) {
     & (Join-Path $project 'tools/Prepare-NvidiaVfgRuntime.ps1') -Wheel $VfgWheel
 }
 if (-not $SkipBuild) {
+    & (Join-Path $project 'tools/Prepare-LibAjiRuntime.ps1')
     & (Join-Path $project 'tools/Build-LibAji.ps1')
     & (Join-Path $project 'tools/Build-PotPlayerFilter.ps1')
     & (Join-Path $project 'Build.ps1') -StageOnly
@@ -32,6 +33,8 @@ try {
     if (-not (Test-Path -LiteralPath $python) -or -not (Test-Path -LiteralPath $vsscript)) {
         throw 'Prepare the portable runtime with tools/Prepare-VapourSynthRuntime.ps1 before packaging.'
     }
+    & $python -B -c "import sys, vapoursynth as vs; assert sys.version_info[:3] == (3,13,17) and str(vs.__version__) == 'R82'; vs.core.std.BlankClip(width=64,height=64).resize.Bicubic(32,32).get_frame(0)"
+    if ($LASTEXITCODE -ne 0) { throw 'Refresh the portable runtime with tools/Prepare-VapourSynthRuntime.ps1.' }
     Copy-ReleaseFile 'build/package/Frelio/Frelio.exe' 'Frelio.exe'
     $files = @(
         'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'LICENSES/avisynth_filter.txt', 'LICENSES/CC-BY-4.0.txt',
@@ -106,9 +109,14 @@ for code in sys.argv[2:]:
     $rifeNames = & $python -c $modelNames $project @rifeCodes
     if ($LASTEXITCODE -ne 0) { throw 'Could not read the bundled RIFE model list.' }
     foreach ($file in $rifeNames) { Copy-ReleaseFile "runtime/animejanai/rife/$file" }
-    Get-ChildItem -LiteralPath (Join-Path $project 'runtime/animejanai/inference') -File | ForEach-Object {
-        if ($_.Extension -in '.dll', '.txt') { Copy-ReleaseFile "runtime/animejanai/inference/$($_.Name)" }
+    foreach ($name in 'aji.dll', 'aji_cuda.dll') {
+        Copy-ReleaseFile "runtime/animejanai/cuda/$name"
     }
+    # mpv loads the dispatcher directly, without starting VapourSynth in its process.
+    foreach ($name in 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
+        Copy-ReleaseFile "runtime/vapoursynth/$name" "runtime/animejanai/cuda/$name"
+    }
+    Copy-ReleaseFile 'LICENSES/CUDA.txt'
 
     Get-ChildItem -LiteralPath $vsRoot -Recurse -File | ForEach-Object {
         if ($_.FullName -notmatch '\\__pycache__\\' -and $_.Extension -ne '.pdb') {

@@ -15,41 +15,72 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const STARTUP_VALUE_NAME: &str = "Frelio";
 
-pub fn resolve_project_root() -> PathBuf {
-    let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            candidates.push(parent.to_path_buf());
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd);
-    }
-    for start in candidates {
-        for ancestor in start.ancestors() {
-            if ancestor.join("desktop_bridge.py").is_file() && ancestor.join("rules.json").is_file() {
-                return ancestor.to_path_buf();
+// A portable release must never pick up another installation's scripts or userdata.
+fn project_root(exe_dir: &Path, development: bool) -> PathBuf {
+    if development {
+        let cwd = std::env::current_dir().ok();
+        for start in std::iter::once(exe_dir).chain(cwd.as_deref()) {
+            for dir in start.ancestors() {
+                if dir.join("desktop_bridge.py").is_file() && dir.join("rules.json").is_file() {
+                    return dir.to_path_buf();
+                }
             }
         }
     }
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."))
+    exe_dir.to_path_buf()
 }
 
-pub fn resolve_python_exe(root: &Path) -> PathBuf {
-    let bundled = root.join("runtime").join("vapoursynth").join("python.exe");
-    if bundled.is_file() {
-        return bundled;
+fn resolve_project_root() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("无法定位 Frelio.exe（{e}）"))?;
+    let dir = exe.parent().ok_or("无法定位 Frelio.exe 所在目录")?;
+    Ok(project_root(dir, cfg!(debug_assertions)))
+}
+
+fn require_file(path: PathBuf) -> Result<PathBuf, String> {
+    if path.is_file() {
+        return Ok(path);
     }
-    PathBuf::from("python")
+    Err(format!(
+        "请完整解压发行包，勿单独移动 Frelio.exe。需要从桌面启动时，请创建快捷方式。\n缺少文件：{}",
+        path.display()
+    ))
+}
+
+fn resolve_python_exe(root: &Path, development: bool) -> Result<PathBuf, String> {
+    let bundled = root.join("runtime").join("vapoursynth").join("python.exe");
+    if development && !bundled.is_file() {
+        return Ok(PathBuf::from("python"));
+    }
+    require_file(bundled)
+}
+
+fn bridge_script(root: &Path) -> Result<PathBuf, String> {
+    let script = require_file(root.join("desktop_bridge.py"))?;
+    // Only files imported at startup belong here. Optional playback components
+    // have their own diagnostics and must not block the desktop.
+    for file in [
+        "rules.json",
+        "engine.py",
+        "policy.py",
+        "animejanai.py",
+        "mpv_direct.py",
+        r"potplayer\config.py",
+        r"potplayer\setup.py",
+        r"potplayer\telemetry.py",
+    ] {
+        require_file(root.join(file))?;
+    }
+    Ok(script)
 }
 
 /// Headless entrypoint for `mpv/frelio.lua` (`--mpv-plan SESSION W H FPS HZ [PIXEL_FORMAT [HARDWARE]]`).
 pub fn run_mpv_plan(plan_args: &[String]) -> i32 {
-    let root = resolve_project_root();
-    let python = resolve_python_exe(&root);
+    let Ok(root) = resolve_project_root() else {
+        return 1;
+    };
+    let Ok(python) = resolve_python_exe(&root, cfg!(debug_assertions)) else {
+        return 1;
+    };
     let script = r#"import sys; sys.path.insert(0, sys.argv[1]); from mpv_direct import write_plan; write_plan(*sys.argv[2:])"#;
     let status = Command::new(python)
         .creation_flags(CREATE_NO_WINDOW)
@@ -76,15 +107,13 @@ struct BridgeProcess {
 }
 
 struct PythonBridge {
-    root: PathBuf,
     next_id: u64,
     proc: Option<BridgeProcess>,
 }
 
 impl PythonBridge {
-    fn new(root: PathBuf) -> Self {
+    fn new() -> Self {
         Self {
-            root,
             next_id: 1,
             proc: None,
         }
@@ -97,17 +126,15 @@ impl PythonBridge {
             }
         }
         self.proc = None;
-        let python = resolve_python_exe(&self.root);
-        let bridge_script = self.root.join("desktop_bridge.py");
-        if !bridge_script.is_file() {
-            return Err(format!("找不到后端桥接脚本：{}", bridge_script.display()));
-        }
+        let root = resolve_project_root()?;
+        let script = bridge_script(&root)?;
+        let python = resolve_python_exe(&root, cfg!(debug_assertions))?;
 
         let mut child = Command::new(&python)
             .creation_flags(CREATE_NO_WINDOW)
-            .current_dir(&self.root)
+            .current_dir(&root)
             .arg("-u")
-            .arg(&bridge_script)
+            .arg(&script)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -303,8 +330,7 @@ fn reveal_window(app: &AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let start_hidden = std::env::args().any(|arg| arg == "--tray");
-    let root = resolve_project_root();
-    let bridge = Arc::new(Mutex::new(PythonBridge::new(root)));
+    let bridge = Arc::new(Mutex::new(PythonBridge::new()));
     let bridge_warmup = Arc::clone(&bridge);
 
     // Pre-warm Python bridge off the UI thread so first bootstrap is instant
@@ -394,4 +420,38 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running Frelio desktop");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_stays_beside_exe_while_debug_can_find_sources() {
+        let nested = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let repo = nested.parent().unwrap().parent().unwrap();
+        assert_eq!(project_root(nested, false), nested);
+        assert_eq!(project_root(nested, true), repo);
+        assert_eq!(bridge_script(repo).unwrap(), repo.join("desktop_bridge.py"));
+    }
+
+    #[test]
+    fn incomplete_installation_reports_the_missing_path_and_recovery() {
+        let dir = std::env::temp_dir().join(format!("Frelio 测试 {}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let bridge = bridge_script(&dir).unwrap_err();
+        let script = dir.join("desktop_bridge.py");
+        std::fs::write(&script, "").unwrap();
+        let rules = bridge_script(&dir).unwrap_err();
+        let python = resolve_python_exe(&dir, false).unwrap_err();
+        let fallback = resolve_python_exe(&dir, true).unwrap();
+        std::fs::remove_file(&script).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+
+        assert!(bridge.contains(&script.display().to_string()));
+        assert!(bridge.contains("完整解压") && bridge.contains("快捷方式"));
+        assert!(rules.contains("rules.json"));
+        assert!(python.contains(r"runtime\vapoursynth\python.exe"));
+        assert_eq!(fallback, Path::new("python"));
+    }
 }

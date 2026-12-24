@@ -26,6 +26,20 @@ def _native_log(stage):
         return ""
 
 
+def _native_failure(log):
+    if "failed to initialize CUDA runtime (error 35)" in log or "driver version is insufficient" in log.lower():
+        return "NVIDIA 驱动版本过低，请更新驱动"
+    if "failed to load (error 126)" in log or re.search(r"Loading .+\.dll failed: 126\b", log):
+        return "运行库或其依赖缺失，请检查隔离记录并完整解压发行包"
+    if "failed to load (error 193)" in log or re.search(r"Loading .+\.dll failed: 193\b", log):
+        return "运行库或其依赖已损坏或位数不符，请重新解压 x64 发行包"
+    if "the native kernels can't run this model" in log or "Native CUDA kernel unavailable" in log:
+        return "所选模型未启用原生内核，详见诊断"
+    if "Initializing libaji:" in log:
+        return "AnimeJaNai 初始化失败，详见诊断"
+    return "增强处理失败，详见诊断"
+
+
 def _vsr_state(entry, log):
     kind = entry["node"]
     quality = entry["quality"].title()
@@ -184,9 +198,7 @@ def _playback_status(raw, modified):
                 entry["state"] = "unavailable"
                 entry["display_title"] += " · 未启用" if issue else " · 失败"
                 runtime_failed |= bool(runtime_error and not issue)
-                warnings.append(issue or ("所选模型未启用原生内核，详见诊断"
-                                          if "AJN_ENGINE_MISSING" in runtime_error
-                                          else "增强处理失败，详见诊断"))
+                warnings.append(issue or _native_failure(runtime_error))
             elif expected and not missing:
                 entry["state"] = "cuda-native"
             elif set(missing) == {"nvidia_vfg"} and "Exact duplicate: skipped interpolation" in log:

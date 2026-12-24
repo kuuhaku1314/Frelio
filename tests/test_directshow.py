@@ -13,17 +13,10 @@ import unittest
 class DirectShowTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        import winreg
         from potplayer import setup
 
-        if not (setup.FILTER.is_file() and setup.BUNDLED_VSSCRIPT.is_file()
-                and shutil.which("g++") and shutil.which("ffmpeg")):
-            raise unittest.SkipTest("Requires the built AX, portable VapourSynth, MinGW and FFmpeg")
-        for clsid in ("{B98D13E7-55DB-4385-A33D-09FD1BA26338}", "{EE30215D-164F-4A92-A4EB-9D4C13390F9F}"):
-            try:
-                winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, rf"CLSID\{clsid}\InprocServer32").Close()
-            except FileNotFoundError:
-                raise unittest.SkipTest("Requires 64-bit LAV Filters")
+        if not (setup.FILTER.is_file() and setup.BUNDLED_VSSCRIPT.is_file() and shutil.which("g++")):
+            raise unittest.SkipTest("Requires the built AX, portable VapourSynth and MinGW")
         cls.folder = Path(cls.enterClassContext(TemporaryDirectory()))
         cls.graph = cls.folder / "graph.exe"
         cls.ax = Path(shutil.copyfile(setup.FILTER, cls.folder / setup.FILTER.name))
@@ -36,7 +29,21 @@ class DirectShowTest(unittest.TestCase):
         subprocess.run(["g++", "-std=c++17", "-static", "-municode", Path(__file__).with_name("directshow_graph.cpp"),
                         "-o", cls.graph, "-lstrmiids", "-lole32", "-luuid"], check=True)
 
+    def test_dolby_vision_side_data_does_not_survive_sample_reuse(self):
+        result = subprocess.run([self.graph, self.ax, self.clsid, "--dovi-allocator"], cwd=self.folder,
+                                capture_output=True, text=True, errors="replace", timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def play(self, count, script, event=1):
+        import winreg
+
+        if not shutil.which("ffmpeg"):
+            self.skipTest("Requires FFmpeg")
+        for clsid in ("{B98D13E7-55DB-4385-A33D-09FD1BA26338}", "{EE30215D-164F-4A92-A4EB-9D4C13390F9F}"):
+            try:
+                winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, rf"CLSID\{clsid}\InprocServer32").Close()
+            except FileNotFoundError:
+                self.skipTest("Requires 64-bit LAV Filters")
         video = self.folder / "test.mp4"
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24",
                         "-frames:v", str(count), "-c:v", "libx264", "-bf", "0", video], check=True)

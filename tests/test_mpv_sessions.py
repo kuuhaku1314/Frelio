@@ -71,7 +71,7 @@ class MpvSessionTest(unittest.TestCase):
                 "target": {"bit_depth": 8, "fps": 24}}
         (session / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
         log = session / "native-stats-2.txt"
-        entry = "Native kernels: fix (22 kernels)\nApplied Model: fix; New Video Resolution: 1920x1080\n"
+        entry = "1. Applied Model: fix; New Video Resolution: 1920x1080\n   native kernels: 22 kernels\n"
         with patch.object(mpv_direct, "MPV_DATA", self.base):
             (self.base / "10.json").write_text(json.dumps(raw), encoding="utf-8")
             log.write_text(entry * 2, encoding="utf-8")

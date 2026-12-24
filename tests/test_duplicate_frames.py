@@ -44,7 +44,7 @@ class DuplicateSettingsTest(unittest.TestCase):
         stream = {"width": 640, "height": 360, "fps": 24}
         stage = {"node": "libaji", "models": [{"kind": "upscale", "label": "HD 2×", "kernel": "hd"}]}
         status = {"profile": "up", "stages": [stage], "input": stream, "output": stream}
-        log = "Native kernels: hd (SPAN)\nHeld frames: reused 72 of 256"
+        log = "1. Applied Model: hd; New Video Resolution: 1280x720\n   native kernels: SPAN\nHeld frames: reused 72 of 256"
         with patch.object(telemetry, "_native_log", return_value=log), patch.object(telemetry, "is_potplayer_alive", return_value=True):
             snapshot = telemetry._playback_status(status, 1)
         self.assertTrue(snapshot["native_confirmed"])
@@ -55,13 +55,20 @@ class DuplicateSettingsTest(unittest.TestCase):
         model = {"kind": "restore", "label": "修复", "kernel": "My Fix (v1)"}
         stage = {"node": "libaji", "models": [model, model]}
         raw = {"profile": "custom", "stages": [stage], "input": stream, "output": stream}
-        entry = "Native kernels: My Fix (v1) (SPAN)\n"
-        self.assertEqual(native_kernels(entry + "2. Native kernels: My Fix (GPU (FP16))\r\n" +
-                                        "3. Native kernels: My Fix (partial"), {"My Fix (v1)": 1, "My Fix": 1})
+        entry = "1. Applied Model: My Fix (v1); New Video Resolution: 640x360\n   native kernels: SPAN\n"
+        self.assertEqual(native_kernels(entry + "2. Applied Temporal Model: My Fix (7 frames); New Video Resolution: 640x360\r\n"
+                                       "   native kernels: TemporalFix\r\n3. Applied Model: partial; New Video Resolution: 640x360"),
+                         {"My Fix (v1)": 1, "My Fix": 1})
         for count in (1, 2):
             with patch.object(telemetry, "_native_log", return_value=entry * count):
                 snapshot = telemetry._playback_status(raw, 1)
                 self.assertEqual(snapshot["native_confirmed"], count == 2)
+
+    def test_rife_requires_its_own_native_detail(self):
+        log = ("1. Applied RIFE v4221 Interpolation 2.500x; New Video FPS: 60.000\n   native kernels: 4 blocks\n"
+               "2. Padded to 1920x1088, applied RIFE v425 Interpolation 2.500x, cropped back to 1920x1080\n"
+               "   native kernels: 5 blocks\n3. Applied RIFE v425 Interpolation 2.000x\n   (native kernels not used: example)")
+        self.assertEqual(native_kernels(log), {"rife_v4.22_lite": 1, "rife_v4.25": 1})
 
 
 @unittest.skipUnless(vs is not None, "Requires VapourSynth")

@@ -12,14 +12,18 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 import copy
+import ctypes
+from functools import lru_cache
 import json
 import uuid
 
 from engine import (
+    AJI_LIBRARIES,
     ASSETS,
     BACKEND_LABELS,
     DATA,
     FACTORY_RULES,
+    INFERENCE,
     ROOT,
     USERDATA,
     USER_MODELS,
@@ -27,6 +31,7 @@ from engine import (
     backend_issue,
     cuda_device,
     cuda_devices,
+    cuda_driver_api,
     model_path,
 )
 from mpv_direct import read_snapshot as read_mpv_snapshot
@@ -58,6 +63,44 @@ from policy import (
 from potplayer.config import SETTINGS_FILE, UNIFIED_CONFIG as RULES, config_path, read_settings
 from potplayer.setup import change_system_filter_registration, filter_status
 from potplayer.telemetry import read_snapshot as read_potplayer_snapshot
+
+
+@lru_cache(maxsize=1)
+def nvidia_driver_version():
+    """NVML is optional. Only the desktop needs the display driver's release number."""
+    if sys.platform == "win32":
+        try:
+            nvml = ctypes.WinDLL("nvml.dll", winmode=0x800)
+            if nvml.nvmlInit_v2() == 0:
+                try:
+                    version = ctypes.create_string_buffer(96)
+                    if nvml.nvmlSystemGetDriverVersion(version, len(version)) == 0:
+                        return version.value.decode("ascii", errors="replace")
+                finally:
+                    nvml.nvmlShutdown()
+        except (OSError, AttributeError):
+            pass
+    return ""
+
+
+def _aji_image_issue():
+    """Map the image for a structural check without executing DLL code or loading dependencies."""
+    if sys.platform != "win32":
+        return ""
+    kernel = ctypes.WinDLL("kernel32.dll", use_last_error=True, winmode=0x800)
+    load = kernel.LoadLibraryExW
+    load.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_uint]
+    load.restype = ctypes.c_void_p
+    kernel.FreeLibrary.argtypes = [ctypes.c_void_p]
+    for name in AJI_LIBRARIES:
+        handle = load(str(INFERENCE / name), None, 0x20)  # LOAD_LIBRARY_AS_IMAGE_RESOURCE
+        if not handle:
+            error = ctypes.get_last_error()
+            if error == 193:
+                return f"{name} 格式异常，请重新完整解压发行包"
+            return f"无法读取 {name}（Windows 错误 {error}）"
+        kernel.FreeLibrary(handle)
+    return ""
 
 
 class BridgeState:
@@ -107,14 +150,20 @@ class BridgeState:
         backends = {}
         for kind in ("animejanai", "vfg", "vsr", "vsr_streaming"):
             issue = backend_issue(kind)
+            if kind == "animejanai" and not issue:
+                issue = _aji_image_issue()
             dev = cuda_device(kind) if not issue else None
-            ready_text = dev.name if dev and len(devices) > 1 else "显卡和运行库就绪"
+            ready_text = "基础检查通过"
+            if dev and len(devices) > 1:
+                ready_text += f" · {dev.name}"
             backends[kind] = {
                 "ready": not bool(issue),
                 "issue": issue,
                 "label": issue or ready_text,
             }
         return {
+            "driver_version": nvidia_driver_version(),
+            "cuda_driver_api": cuda_driver_api(),
             "devices": [
                 {"name": d.name, "capability": [d.capability[0], d.capability[1]], "ordinal": d.ordinal}
                 for d in devices
@@ -300,16 +349,14 @@ class BridgeState:
         lines = [f"外部滤镜状态: {note}（就绪: {ready}）"]
         if self.error:
             lines.append(self.error)
-        devices = cuda_devices()
+        hardware = self._hardware_info()
         lines.append(
             "本机可见 CUDA 设备: "
-            + (", ".join(f"#{d.ordinal} {d.name}" for d in devices) or "无")
+            + (", ".join(f"#{d['ordinal']} {d['name']}" for d in hardware["devices"]) or "无")
         )
+        lines.append(f"NVIDIA 驱动: {hardware['driver_version'] or '未读取到'} · CUDA 驱动 API: {hardware['cuda_driver_api'] or '未读取到'}")
         for kind, title in (("animejanai", "RIFE / AnimeJaNai"), ("vfg", "NVIDIA VFG"), ("vsr", "NVIDIA VSR")):
-            issue = backend_issue(kind)
-            dev = cuda_device(kind) if not issue else None
-            ready_text = dev.name if dev and len(devices) > 1 else "显卡和运行库就绪"
-            lines.append(f"{title}: {issue or ready_text}")
+            lines.append(f"{title}: {hardware['backends'][kind]['label']}")
         lines.append(f"统一配置文件: {RULES}")
         if pot.get("error"):
             lines.append(f"\nPotPlayer 异常: {pot['error']}")

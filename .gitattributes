@@ -1,3 +1,5 @@
 * text=auto
 *.patch text eol=lf whitespace=-blank-at-eol
 *.ico binary
+# Preserve the upstream CUDA license verbatim.
+LICENSES/CUDA.txt -text -whitespace

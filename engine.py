@@ -17,7 +17,8 @@ RUNTIME = ROOT / "runtime"
 DATA = ROOT / "data"
 USERDATA = ROOT / "userdata"
 USER_MODELS = USERDATA / "models"
-INFERENCE = RUNTIME / "animejanai" / "inference"
+INFERENCE = RUNTIME / "animejanai" / "cuda"
+AJI_LIBRARIES = ("aji.dll", "aji_cuda.dll")
 MODELS = RUNTIME / "animejanai" / "onnx"
 RIFE = RUNTIME / "animejanai" / "rife"
 NVIDIA_VFG = RUNTIME / "nvidia-vfg"
@@ -73,6 +74,20 @@ def cuda_device(kind="animejanai"):
     return next((device for device in cuda_devices() if device.supports(kind)), None)
 
 
+@lru_cache(maxsize=1)
+def cuda_driver_api():
+    """Maximum CUDA API supported by the driver, independent of any local toolkit."""
+    if sys.platform == "win32":
+        try:
+            driver = ctypes.WinDLL("nvcuda.dll", winmode=0x800)
+            version = ctypes.c_int()
+            if driver.cuDriverGetVersion(ctypes.byref(version)) == 0 and version.value > 0:
+                return f"{version.value // 1000}.{version.value % 1000 // 10}"
+        except (OSError, AttributeError):
+            pass
+    return ""
+
+
 def vfx_runtime_available(kind):
     feature = ("libs/nvVFXVideoFrameGeneration.dll",) if kind == "vfg" else (
         "libs/nvVFXVideoSuperRes.dll", "libs/nvngx_vsr.dll")
@@ -94,8 +109,16 @@ def backend_issue(kind, device=None):
         effect = "vfg" if kind == "vfg" else "vsr"
         if not vfx_runtime_available(effect):
             return f"缺少 NVIDIA {effect.upper()} 运行库，请重新解压完整发行包"
-    elif not all((INFERENCE / name).is_file() for name in ("aji.dll", "aji_trt.dll", "nvinfer_11.dll")):
-        return "缺少 AnimeJaNai 运行库"
+    elif kind == "animejanai":
+        api = cuda_driver_api()
+        if api and int(api.split(".")[0]) < 13:
+            return f"驱动仅支持 CUDA {api}，请更新 NVIDIA 驱动（R580 或更新）"
+        for name in AJI_LIBRARIES:
+            if not (INFERENCE / name).is_file():
+                return f"缺少 {name}，请重新完整解压发行包"
+        # The dispatcher tries TensorRT first if the two backends share a directory.
+        if (INFERENCE / "aji_trt.dll").exists():
+            return "CUDA 目录混入了 aji_trt.dll，请将发行包解压到新目录"
     return ""
 
 
@@ -126,7 +149,7 @@ def model_path(kind, filename):
 def filter_option(config, stats, *, models, rife, label, keep_420=False):
     options = {
         "lib": INFERENCE / "aji.dll", "conf": config, "stats": stats,
-        "model-dir": models, "rife-model-dir": rife, "stream-mode": "required", "slot": 1,
+        "model-dir": models, "rife-model-dir": rife, "stream-mode": "normal", "slot": 1,
     }
     if keep_420:
         options["output-444"] = "no"
@@ -139,8 +162,7 @@ def filter_option(config, stats, *, models, rife, label, keep_420=False):
 
 
 def native_model_dirs(session, stages):
-    # stream-mode=required prohibits builds but can still load cached engines.
-    # The per-session directories expose ONNX inputs only.
+    # Each slot takes a single directory even when it mixes built-in and personal models.
     models, rife = session / "onnx", session / "rife"
     for directory in (models, rife):
         directory.mkdir(exist_ok=True)

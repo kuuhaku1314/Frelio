@@ -63,6 +63,36 @@ index 7594e13..d715808 100644
    }
  
    //
+diff --git a/filter_common/src/allocator.cpp b/filter_common/src/allocator.cpp
+index 0b2b1b3..316201f 100644
+--- a/filter_common/src/allocator.cpp
++++ b/filter_common/src/allocator.cpp
+@@ -11,6 +11,13 @@ namespace SynthFilter {
+ CSynthFilterAllocator::CSynthFilterAllocator(HRESULT *phr)
+     : CMemAllocator(NAME("CSynthFilterAllocator"), nullptr, phr) {}
+ 
++auto STDMETHODCALLTYPE CSynthFilterAllocator::ReleaseBuffer(IMediaSample *sample) -> HRESULT {
++    if (!sample) return E_POINTER;
++    // Clear per-frame data before the pool can hand this sample to another decoder frame.
++    static_cast<CSynthFilterMediaSample *>(sample)->ClearSideData();
++    return __super::ReleaseBuffer(sample);
++}
++
+ // allocate CSynthFilterMediaSample instead of CMediaSample
+ auto CSynthFilterAllocator::Alloc() -> HRESULT {
+     const std::unique_lock lock(*this);
+diff --git a/filter_common/src/allocator.h b/filter_common/src/allocator.h
+index f0e3a85..1504b49 100644
+--- a/filter_common/src/allocator.h
++++ b/filter_common/src/allocator.h
+@@ -12,6 +12,7 @@ public:
+     explicit CSynthFilterAllocator(HRESULT *phr);
+ 
+     DISABLE_COPYING(CSynthFilterAllocator)
++    auto STDMETHODCALLTYPE ReleaseBuffer(IMediaSample *sample) -> HRESULT override;
+ 
+ protected:
+     auto Alloc() -> HRESULT override;
 diff --git a/filter_common/src/environment.cpp b/filter_common/src/environment.cpp
 index 673a266..e179c85 100644
 --- a/filter_common/src/environment.cpp
@@ -476,6 +506,132 @@ index 0de0403..1ccbc08 100644
  
      return true;
  }
+diff --git a/filter_common/src/hdr.cpp b/filter_common/src/hdr.cpp
+index fac3006..1b13f7f 100644
+--- a/filter_common/src/hdr.cpp
++++ b/filter_common/src/hdr.cpp
+@@ -11,8 +11,15 @@ auto STDMETHODCALLTYPE HDRSideData::StoreSideData(GUID guidType, const BYTE *pDa
+         return E_FAIL;
+     }
+ 
+-    data->resize(size);
+-    data->assign(pData, pData + size);
++    if (!pData || !size || size > data->max_size()) return E_INVALIDARG;
++    if ((guidType == IID_MediaSideDataHDR && size < sizeof(MediaSideDataHDR)) ||
++        (guidType == IID_MediaSideDataHDRContentLightLevel && size < sizeof(MediaSideDataHDRContentLightLevel)))
++        return E_INVALIDARG;
++    try {
++        data->assign(pData, pData + size);
++    } catch (const std::bad_alloc &) {
++        return E_OUTOFMEMORY;
++    }
+ 
+     return S_OK;
+ }
+@@ -32,43 +39,38 @@ auto STDMETHODCALLTYPE HDRSideData::RetrieveSideData(GUID guidType, const BYTE *
+     return S_OK;
+ }
+ 
+-auto HDRSideData::ReadFrom(IMediaSideData *from) -> void {
+-    const BYTE *data;
+-    size_t dataSize;
+-
+-    if (SUCCEEDED(from->GetSideData(IID_MediaSideDataHDR, &data, &dataSize))) {
+-        StoreSideData(IID_MediaSideDataHDR, data, dataSize);
+-    }
+-
+-    if (SUCCEEDED(from->GetSideData(IID_MediaSideDataHDRContentLightLevel, &data, &dataSize))) {
+-        StoreSideData(IID_MediaSideDataHDRContentLightLevel, data, dataSize);
+-    }
+-
+-    if (SUCCEEDED(from->GetSideData(IID_MediaSideDataHDR10Plus, &data, &dataSize))) {
+-        StoreSideData(IID_MediaSideDataHDR10Plus, data, dataSize);
+-    }
++void HDRSideData::Clear() {
++    _hdrData.clear();
++    _hdrContentLightLevelData.clear();
++    _hdr10PlusData.clear();
++    _hdr3DOffsetData.clear();
++    _doviRpu.clear();
++    _doviMetadata.clear();
++    _doviMetadataV2.clear();
++}
+ 
+-    if (SUCCEEDED(from->GetSideData(IID_MediaSideData3DOffset, &data, &dataSize))) {
+-        StoreSideData(IID_MediaSideData3DOffset, data, dataSize);
++auto HDRSideData::ReadFrom(IMediaSideData *from) -> void {
++    for (const auto &id : {IID_MediaSideDataHDR, IID_MediaSideDataHDRContentLightLevel,
++                           IID_MediaSideDataHDR10Plus, IID_MediaSideData3DOffset,
++                           IID_MediaSideDataDOVIRPU, IID_MediaSideDataDOVIMetadata, IID_MediaSideDataDOVIMetadataV2}) {
++        const BYTE *data = nullptr;
++        size_t size = 0;
++        if (from->GetSideData(id, &data, &size) == S_OK)
++            StoreSideData(id, data, size);
+     }
+ }
+ 
+ auto HDRSideData::WriteTo(IMediaSideData *to) const -> void {
+-    if (!_hdrData.empty()) {
+-        to->SetSideData(IID_MediaSideDataHDR, _hdrData.data(), _hdrData.size());
+-    }
+-
+-    if (!_hdrContentLightLevelData.empty()) {
+-        to->SetSideData(IID_MediaSideDataHDRContentLightLevel, _hdrContentLightLevelData.data(), _hdrContentLightLevelData.size());
+-    }
+-
+-    if (!_hdr10PlusData.empty()) {
+-        to->SetSideData(IID_MediaSideDataHDR10Plus, _hdr10PlusData.data(), _hdr10PlusData.size());
+-    }
+-
+-    if (!_hdr3DOffsetData.empty()) {
+-        to->SetSideData(IID_MediaSideData3DOffset, _hdr3DOffsetData.data(), _hdr3DOffsetData.size());
+-    }
++    const auto send = [to](const GUID &id, const std::vector<BYTE> &bytes) {
++        if (!bytes.empty()) to->SetSideData(id, bytes.data(), bytes.size());
++    };
++    send(IID_MediaSideDataHDR, _hdrData);
++    send(IID_MediaSideDataHDRContentLightLevel, _hdrContentLightLevelData);
++    send(IID_MediaSideDataHDR10Plus, _hdr10PlusData);
++    send(IID_MediaSideData3DOffset, _hdr3DOffsetData);
++    send(IID_MediaSideDataDOVIRPU, _doviRpu);
++    send(IID_MediaSideDataDOVIMetadata, _doviMetadata);
++    send(IID_MediaSideDataDOVIMetadataV2, _doviMetadataV2);
+ }
+ 
+ auto HDRSideData::GetHDRData() const -> std::optional<const BYTE *> {
+@@ -120,6 +122,10 @@ auto HDRSideData::GetDataByGUID(GUID guidType) -> std::vector<BYTE> * {
+         return &_hdr3DOffsetData;
+     }
+ 
++    if (guidType == IID_MediaSideDataDOVIRPU) return &_doviRpu;
++    if (guidType == IID_MediaSideDataDOVIMetadata) return &_doviMetadata;
++    if (guidType == IID_MediaSideDataDOVIMetadataV2) return &_doviMetadataV2;
++
+     return nullptr;
+ }
+ 
+diff --git a/filter_common/src/hdr.h b/filter_common/src/hdr.h
+index 57e3fce..46e4bc8 100644
+--- a/filter_common/src/hdr.h
++++ b/filter_common/src/hdr.h
+@@ -15,6 +15,7 @@ public:
+     auto STDMETHODCALLTYPE StoreSideData(GUID guidType, const BYTE *pData, size_t size) -> HRESULT;
+     auto STDMETHODCALLTYPE RetrieveSideData(GUID guidType, const BYTE **pData, size_t *pSize) const -> HRESULT;
+ 
++    void Clear();
+     auto ReadFrom(IMediaSideData *from) -> void;
+     auto WriteTo(IMediaSideData *to) const -> void;
+ 
+@@ -31,6 +32,9 @@ private:
+     std::vector<BYTE> _hdrContentLightLevelData;
+     std::vector<BYTE> _hdr10PlusData;
+     std::vector<BYTE> _hdr3DOffsetData;
++    std::vector<BYTE> _doviRpu;
++    std::vector<BYTE> _doviMetadata;
++    std::vector<BYTE> _doviMetadataV2;
+ };
+ 
+ }
 diff --git a/filter_common/src/main.cpp b/filter_common/src/main.cpp
 index 3072fa1..b36786f 100644
 --- a/filter_common/src/main.cpp
@@ -496,6 +652,19 @@ index 3072fa1..b36786f 100644
  }
  
  }
+diff --git a/filter_common/src/media_sample.h b/filter_common/src/media_sample.h
+index ede0cc0..900f07f 100644
+--- a/filter_common/src/media_sample.h
++++ b/filter_common/src/media_sample.h
+@@ -20,6 +20,8 @@ public:
+     auto STDMETHODCALLTYPE AddRef() -> ULONG override;
+     auto STDMETHODCALLTYPE Release() -> ULONG override;
+ 
++    void ClearSideData() { _hdr.Clear(); }
++
+     // IMediaSideData
+     auto STDMETHODCALLTYPE SetSideData(GUID guidType, const BYTE *pData, size_t size) -> HRESULT override;
+     auto STDMETHODCALLTYPE GetSideData(GUID guidType, const BYTE **pData, size_t *pSize) -> HRESULT override;
 diff --git a/filter_common/src/prop_settings.h b/filter_common/src/prop_settings.h
 index ebed37c..7a811ab 100644
 --- a/filter_common/src/prop_settings.h
@@ -522,6 +691,22 @@ index e78e4c3..f29d41a 100644
  #endif
          CSynthFilterPropStatus : public CBasePropertyPage {
  
+diff --git a/filter_common/src/side_data.h b/filter_common/src/side_data.h
+index abe6a08..f2a951c 100644
+--- a/filter_common/src/side_data.h
++++ b/filter_common/src/side_data.h
+@@ -31,6 +31,11 @@ interface __declspec(uuid("F940AE7F-48EB-4377-806C-8FC48CAB2292")) IMediaSideDat
+ // High-Dynamic-Range (HDR) Side Data
+ // -----------------------------------------------------------------
+ 
++// LAV Filters IMediaSideData.h. Keep raw RPU and each parsed ABI separate.
++DEFINE_GUID(IID_MediaSideDataDOVIRPU, 0xbae40e6c, 0x5b93, 0x4170, 0x90, 0xcc, 0x5d, 0x5f, 0x02, 0xa2, 0x96, 0x38);
++DEFINE_GUID(IID_MediaSideDataDOVIMetadata, 0x277ee779, 0x13f4, 0x434e, 0xbd, 0xec, 0x3d, 0x6f, 0x8c, 0x0e, 0x15, 0xd2);
++DEFINE_GUID(IID_MediaSideDataDOVIMetadataV2, 0xf1949f1c, 0x7474, 0x4f0f, 0xb1, 0x10, 0xfb, 0x73, 0x4c, 0x08, 0x85, 0x1d);
++
+ // {53820DBC-A7B8-49C4-B17B-E511591A790C}
+ DEFINE_GUID(IID_MediaSideDataHDR, 0x53820dbc, 0xa7b8, 0x49c4, 0xb1, 0x7b, 0xe5, 0x11, 0x59, 0x1a, 0x79, 0xc);
+ 
 diff --git a/filter_common/src/version.h b/filter_common/src/version.h
 index 1d2436d..41e636a 100644
 --- a/filter_common/src/version.h
@@ -538,7 +723,7 @@ index 1d2436d..41e636a 100644
  
  #define FILTER_NAME_WIDE          WIDEN(FILTER_NAME_BASE)
 diff --git a/vapoursynth_filter/src/frame_handler.cpp b/vapoursynth_filter/src/frame_handler.cpp
-index 1052e29..fb79d0e 100644
+index 1052e29..6098b82 100644
 --- a/vapoursynth_filter/src/frame_handler.cpp
 +++ b/vapoursynth_filter/src/frame_handler.cpp
 @@ -8,11 +8,19 @@
@@ -949,7 +1134,14 @@ index 1052e29..fb79d0e 100644
          }
  
          if (_isFlushing) {
-@@ -470,21 +548,29 @@ auto FrameHandler::WorkerProc() -> void {
+@@ -466,25 +544,36 @@ auto FrameHandler::WorkerProc() -> void {
+         const VSMap *frameProps = AVSF_VPS_API->getFramePropertiesRO(iter->second.frame);
+         int propGetError;
+         const int sourceFrameNb = static_cast<int>(AVSF_VPS_API->mapGetInt(frameProps, FRAME_PROP_NAME_SOURCE_FRAME_NB, 0, &propGetError));
++        // Interpolated frames inherit the left frame's metadata. A custom filter
++        // can drop the source index; never attach frame zero's metadata by mistake.
++        const int metadataFrameNb = propGetError == peSuccess ? sourceFrameNb : -1;
+ 
          _lastUsedSourceFrameNb = sourceFrameNb;
          _addInputSampleCv.notify_all();
  
@@ -958,7 +1150,7 @@ index 1052e29..fb79d0e 100644
 -            RefreshDeliveryFrameRates(iter->first);
 -
 -            Environment::GetInstance().Log(L"Deliver output sample %6d from source frame %6d", iter->first, sourceFrameNb);
-+        if (ATL::CComPtr<IMediaSample> outSample; PrepareOutputSample(outSample, iter->first, iter->second.frame, sourceFrameNb, finalStop)) {
++        if (ATL::CComPtr<IMediaSample> outSample; PrepareOutputSample(outSample, iter->first, iter->second.frame, metadataFrameNb, finalStop)) {
 +            const HRESULT hr = _filter.m_pOutput->Deliver(outSample);
 +            if (hr == S_OK) {
 +                RefreshDeliveryFrameRates(iter->first);

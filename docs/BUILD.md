@@ -23,8 +23,8 @@ Frelio 对固定版本上游滤镜的改动集中在 `potplayer/frelio-filter.pa
 
 | 路径 | 内容 |
 | --- | --- |
-| `runtime/vapoursynth/` | 便携版 64 位 Python 3.13 Embeddable + VapourSynth R77（运行 `./tools/Prepare-VapourSynthRuntime.ps1` 自动准备，使 PotPlayer 发行包零外部 Python 依赖）。 |
-| `runtime/animejanai/inference/` | AnimeJaNai 的 `aji.dll`、原生后端 DLL 及其匹配的 CUDA / TensorRT 依赖。 |
+| `runtime/vapoursynth/` | 运行 `./tools/Prepare-VapourSynthRuntime.ps1` 下载并校验 64 位 Python 3.13.17 和 VapourSynth R82，旧运行时会备份到 `build/`。 |
+| `runtime/animejanai/cuda/` | `./tools/Prepare-LibAjiRuntime.ps1` 从 libaji v0.35.1 提取 `aji.dll` 和 `aji_cuda.dll`。完整构建会自动执行此步骤。请保持该目录独立，避免混入优先加载的 `aji_trt.dll`。 |
 | `runtime/animejanai/onnx/` | 根目录 `rules.json` 所列的超分、修复和时序模型。本地缺少 DeH264 或 TemporalFix 时，打包脚本下载指定的 ONNX 并校验 SHA256。 |
 | `runtime/animejanai/rife/` | `rife_v4.25.onnx` 和 `rife_v4.22_lite.onnx`。 |
 | `build/third-party/nvidia-vfg/nvidia_vfx-0.2.0.0-cp312-abi3-win_amd64.whl` | 从 [NVIDIA 官方索引](https://pypi.nvidia.com/nvidia-vfx/) 下载的 NVIDIA VFG 与 VSR 构建资源。两种效果共用一套颜色转换内核及 SDK 基础库。 |
