@@ -1,20 +1,141 @@
 {
-  "conditions": "RTX 5090  ·  驱动 621.24  ·  PotPlayer 原生 CUDA 滤镜  ·  8-bit SDR",
+  "conditions": "v0.4.0 · RTX 5090 · 驱动 621.47 · 多架构 CUDA",
+  "scheduling": {
+    "conditions": "v0.4.0 · RTX 5090 · 驱动 621.47 · 150 Hz",
+    "summary": "VFG High 渲染帧率提升 49.5%，RIFE 4.25 整卡平均功耗下降 16.5%",
+    "note": "PotPlayer 全屏实播 · 预热 4 秒，每组测两轮，每轮 12 秒。按渲染器的绘制和丢弃计数统计，GPU 负载取整卡平均值。",
+    "groups": [
+      {
+        "title": "完整版本对照 · HD Balanced 2× → 4K 插帧",
+        "note": "8-bit 1080p24，目标 120 fps。v0.3.2 使用原版 MPCVR，v0.4.0 使用多架构推理库和 FVR 直连。",
+        "columns": ["插帧模型", "版本", "渲染 fps", "丢帧 / 总帧", "GPU %", "整卡 W"],
+        "rows": [
+          ["VFG High", "0.3.2", 80.22, "954 / 2880", 89.1, 418.1],
+          ["VFG High", "0.4.0", 119.96, "1 / 2880", 67.5, 410.5],
+          ["RIFE 4.25", "0.3.2", 119.76, "6 / 2880", 89.6, 394.5],
+          ["RIFE 4.25", "0.4.0", 120.0, "0 / 2880", 51.4, 329.3]
+        ]
+      },
+      {
+        "title": "单、双实例对照 · HD Balanced 2× → VFG High",
+        "note": "固定 v0.4.0 和 FVR 直连。8-bit 为 24 fps，10-bit 为 23.976 fps，均保留源位深。自动模式在这两组使用双实例。显存为两轮整卡峰值的平均值。",
+        "columns": ["输入与流程", "VFG 并行", "渲染 fps", "丢帧 / 总帧", "GPU %", "整卡 W", "显存 GiB"],
+        "rows": [
+          ["8-bit", "单实例", 120.0, "0 / 2880", 75.0, 408.5, "7.50"],
+          ["8-bit", "双实例", 120.0, "0 / 2880", 68.9, 409.9, "9.15"],
+          ["10-bit", "单实例", 119.91, "2 / 2880", 92.3, 483.3, "7.96"],
+          ["10-bit", "双实例", 119.81, "4 / 2880", 84.3, 479.9, "9.68"]
+        ]
+      }
+    ]
+  },
+  "playback": {
+    "conditions": "v0.4.0 · RTX 5090 · 驱动 621.47 · 150 Hz",
+    "summary": "1080p → 4K · PotPlayer 实播",
+    "note": "使用 FVR，静帧复用开启。前两组使用显存直通。预热 4 秒后取 12 秒，帧率与丢帧取自渲染器。",
+    "groups": [
+      {
+        "title": "常用组合 · 8-bit 1080p24",
+        "note": "先用 AnimeJaNai HD 超分 2×，再插帧到 60 fps。每项一轮，VFG 使用单实例。",
+        "columns": ["节点顺序", "目标 fps", "渲染 fps", "丢帧 / 总帧", "GPU %", "整卡 W"],
+        "rows": [
+          ["Performance → RIFE 4.25", 60.0, 59.99, "0 / 720", 29.9, 211.3],
+          ["Performance → VFG High", 60.0, 60.0, "0 / 720", 38.7, 260.7],
+          ["Balanced → RIFE 4.25", 60.0, 60.01, "0 / 720", 31.1, 232.4],
+          ["Balanced → VFG High", 60.0, 60.0, "0 / 720", 38.1, 277.9]
+        ]
+      },
+      {
+        "title": "VFG High 单、双实例对照",
+        "note": "Balanced 2× 后固定 60 fps。5090Pro 将 10-bit 转为 8-bit，再以 Balanced Sharp 2×、TemporalFix 和 2.5× 插帧输出 59.94 fps。各两轮，显存取整卡峰值的平均值。",
+        "columns": ["输入与流程", "VFG 并行", "渲染 fps", "丢帧 / 总帧", "GPU %", "整卡 W", "显存 GiB"],
+        "rows": [
+          ["8-bit · Balanced", "单实例", 60.0, "0 / 1440", 38.2, 279.0, "7.43"],
+          ["8-bit · Balanced", "双实例", 60.0, "0 / 1440", 38.2, 284.0, "8.98"],
+          ["10-bit · Balanced", "单实例", 60.0, "0 / 1440", 49.8, 319.7, "8.08"],
+          ["10-bit · Balanced", "双实例", 60.0, "0 / 1440", 49.6, 315.6, "9.34"],
+          ["10-bit · 5090Pro", "单实例", 59.93, "0 / 1438", 70.6, 400.8, "10.01"],
+          ["10-bit · 5090Pro", "双实例", 59.94, "0 / 1438", 70.2, 406.5, "11.62"]
+        ]
+      },
+      {
+        "title": "5090Pro · 完整版本对照",
+        "note": "同一段 1080p 23.976 fps Main10 视频，按 2.5× 插到 59.94 fps。两版都用单实例，每组两轮，每轮 720 帧。",
+        "columns": ["版本与渲染器", "目标 fps", "渲染 fps", "丢帧 / 总帧", "GPU %", "整卡 W"],
+        "rows": [
+          ["0.3.2 · MPCVR", 59.94, 59.94, "0 / 1440", 87.0, 423.0],
+          ["0.4.0 · FVR 直连", 59.94, 59.94, "0 / 1440", 69.4, 405.4]
+        ]
+      },
+      {
+        "title": "5090Pro · 只切换 GPU 直连与调度",
+        "note": "同一段 10-bit 视频，FVR 与字幕设置不变，VFG 为单实例。独立交叉测试，每组两轮。",
+        "columns": ["交付方式", "目标 fps", "渲染 fps", "丢帧 / 总帧", "GPU %", "整卡 W"],
+        "rows": [
+          ["普通交付", 59.94, 59.93, "0 / 1438", 82.1, 413.2],
+          ["显存直通", 59.94, 59.94, "0 / 1438", 72.2, 405.5]
+        ]
+      }
+    ]
+  },
+  "native4k": {
+    "conditions": "v0.4.0 · RTX 5090 · 驱动 621.47 · 150 Hz",
+    "summary": "原生 4K24 → 4K · PotPlayer 实播",
+    "note": "UVG Jockey · 3840×2160 · 8-bit。使用 FVR 直连，只插帧。每项预热 4 秒后测 12 秒。",
+    "groups": [
+      {
+        "title": "原生 4K · 60 与 120 fps",
+        "note": "VFG 使用自动模式，60 fps 为单实例，120 fps 为双实例。帧率与丢帧取自渲染器。",
+        "columns": ["节点顺序", "目标 fps", "渲染 fps", "丢帧 / 总帧", "GPU %", "整卡 W"],
+        "rows": [
+          ["VFG High", 60.0, 60.0, "0 / 720", 35.1, 237.1],
+          ["VFG High", 120.0, 120.0, "0 / 1440", 63.0, 382.5],
+          ["RIFE 4.25", 60.0, 60.0, "0 / 720", 28.1, 192.0],
+          ["RIFE 4.25", 120.0, 119.99, "0 / 1440", 49.6, 292.4]
+        ]
+      },
+      {
+        "title": "滤镜吞吐参考 · 4K 输入 24.000 fps → 4K 输出",
+        "throughput": true,
+        "columns": ["插帧模型", "目标 fps", "ms/输出帧", "吞吐 fps"],
+        "rows": [
+          ["RIFE 4.25", 60, 5.07, 197.3],
+          ["RIFE 4.25 · 2×", 48, 3.8, 263.1],
+          ["RIFE 4.22 Lite", 60, 5.89, 169.8],
+          ["VFG High", 60, 6.7, 149.3],
+          ["VFG High · 2×", 48, 4.59, 217.7],
+          ["VFG Medium", 60, 3.07, 325.4]
+        ],
+        "note": "预解码视频，普通交付，未经过 FVR。"
+      },
+      {
+        "title": "滤镜吞吐参考 · 4K 输入 23.976 fps → 4K 输出",
+        "note": "预解码视频，普通交付，未经过 FVR。同一批图像改用 24000/1001 fps 时间基。2.5× 的目标为 60000/1001 fps。",
+        "throughput": true,
+        "columns": ["插帧模型", "目标 fps", "ms/输出帧", "吞吐 fps"],
+        "rows": [
+          ["VFG High · 固定 60 fps", 60, 8.27, 120.9],
+          ["VFG High · 2.5×", 59.94, 6.7, 149.2]
+        ]
+      }
+    ]
+  },
   "chains": {
-    "note": "《Sintel》1080p24 → 4K。吞吐是滤镜每秒能处理的输出帧数。预解码并预热后测三轮。",
+    "note": "《Sintel》1080p24 → 4K。每条流程预热 1 秒视频后测 4 秒，三轮按总帧数和总耗时计算吞吐。开启静帧复用，包含格式转换和帧传输，不含解码、GPU 直连和显示。5090Pro 使用 2.5×，8-bit 输入跳过位深转换。",
     "groups": [
       {
         "title": "AnimeJaNai 超分与插帧",
         "throughput": true,
         "columns": ["节点顺序", "目标 fps", "ms/输出帧", "吞吐 fps"],
         "rows": [
-          ["HD Performance → RIFE 4.25", 60, 7.18, 139.2],
-          ["HD Balanced → RIFE 4.25", 60, 7.86, 127.3],
-          ["HD Performance → TemporalFix → RIFE 4.25", 48, 12.44, 80.4],
-          ["HD Performance → TemporalFix → RIFE 4.25", 60, 12.42, 80.5],
-          ["DeH264 → HD Performance → RIFE 4.25", 60, 11.24, 89.0],
-          ["HD Performance → VFG High", 60, 7.89, 126.8],
-          ["RIFE 4.25 → HD Performance", 60, 4.35, 229.8]
+          ["HD Performance → RIFE 4.25", 60, 6.07, 164.6],
+          ["HD Balanced → RIFE 4.25", 60, 6.75, 148.2],
+          ["HD Performance → TemporalFix → RIFE 4.25", 48, 11.6, 86.2],
+          ["HD Performance → TemporalFix → RIFE 4.25", 60, 11.32, 88.3],
+          ["DeH264 → HD Performance → RIFE 4.25", 60, 10.26, 97.5],
+          ["HD Performance → VFG High", 60, 7.86, 127.3],
+          ["5090Pro · Balanced Sharp → TemporalFix → VFG High", 60, 13.71, 72.9],
+          ["RIFE 4.25 → HD Performance", 60, 3.84, 260.6]
         ]
       },
       {
@@ -22,53 +143,27 @@
         "throughput": true,
         "columns": ["节点顺序", "目标 fps", "ms/输出帧", "吞吐 fps"],
         "rows": [
-          ["VSR 普通 High → VFG High", 60, 7.82, 127.8],
-          ["VSR 普通 High → VFG Medium", 60, 4.3, 232.4]
+          ["VSR 普通 High → VFG High", 60, 7.96, 125.6],
+          ["VSR 普通 High → VFG Medium", 60, 4.35, 229.8]
         ]
       }
-    ]
-  },
-  "native4k": {
-    "note": "UVG Jockey 原生 3840×2160 实拍。每 5 个 120 fps 源帧取 1 个，保留 4K 尺寸，仅插帧。预解码、预热后按输出帧计时，取三轮均值。",
-    "groups": [
-      {
-        "title": "4K 输入 24.000 fps → 4K 输出",
-        "throughput": true,
-        "columns": ["插帧模型", "目标 fps", "ms/输出帧", "吞吐 fps"],
-        "rows": [
-          ["RIFE 4.25", 60, 6.34, 157.7],
-          ["RIFE 4.25 · 2×", 48, 4.71, 212.4],
-          ["RIFE 4.22 Lite", 60, 6.08, 164.5],
-          ["VFG High", 60, 6.91, 144.7],
-          ["VFG High · 2×", 48, 4.91, 203.7],
-          ["VFG Medium", 60, 3.35, 298.4]
-        ]
-      },
-      {
-        "title": "4K 输入 23.976 fps → 4K 输出",
-        "note": "同一批图像改用 24000/1001 fps 时间基。2.5× 的目标为 60000/1001 fps。",
-        "throughput": true,
-        "columns": ["插帧模型", "目标 fps", "ms/输出帧", "吞吐 fps"],
-        "rows": [
-          ["VFG High · 固定 60 fps", 60, 8.45, 118.4],
-          ["VFG High · 2.5×", 59.94, 6.74, 148.4]
-        ]
-      }
-    ]
+    ],
+    "conditions": "v0.4.0 · RTX 5090 · 驱动 621.47 · 8-bit SDR · 普通帧交付",
+    "summary": "滤镜吞吐参考 · 不限速，未经过播放器渲染"
   },
   "models": {
-    "note": "《Sintel》1080p24 输入。预热后三轮测量包含模型推理、格式转换与帧传输。解码和显示在计时范围外。",
+    "note": "《Sintel》1080p24 输入。预热后三轮测量包含模型推理、格式转换和帧传输。开启静帧复用，不含解码、GPU 直连和显示。",
     "groups": [
       {
         "title": "插帧 · 1080p 输出",
         "throughput": true,
         "columns": ["模型", "目标 fps", "ms/输出帧", "吞吐 fps"],
         "rows": [
-          ["RIFE 4.25", 60, 2.04, 490.3],
-          ["RIFE 4.22 Lite", 60, 1.93, 518.8],
-          ["NVIDIA VFG Low", 60, 1.2, 833.6],
-          ["NVIDIA VFG Medium", 60, 2.41, 415.1],
-          ["NVIDIA VFG High", 60, 6.14, 162.9]
+          ["RIFE 4.25", 60, 1.65, 604.3],
+          ["RIFE 4.22 Lite", 60, 1.88, 532.0],
+          ["NVIDIA VFG Low", 60, 0.82, 1222.8],
+          ["NVIDIA VFG Medium", 60, 2.02, 495.8],
+          ["NVIDIA VFG High", 60, 5.32, 188.0]
         ]
       },
       {
@@ -76,11 +171,11 @@
         "throughput": true,
         "columns": ["模型", "目标 fps", "ms/输出帧", "吞吐 fps"],
         "rows": [
-          ["AnimeJaNai HD Performance 2×", 24, 3.27, 306.2],
-          ["HD Performance Sharp 2×", 24, 3.24, 308.7],
-          ["AnimeJaNai HD Balanced 2×", 24, 5.12, 195.5],
-          ["HD Balanced Sharp 2×", 24, 5.18, 193.0],
-          ["SD Compact 2×（手动指定）", 24, 9.77, 102.4]
+          ["AnimeJaNai HD Performance 2×", 24, 2.72, 367.9],
+          ["HD Performance Sharp 2×", 24, 2.69, 372.1],
+          ["AnimeJaNai HD Balanced 2×", 24, 4.42, 226.2],
+          ["HD Balanced Sharp 2×", 24, 4.29, 232.9],
+          ["SD Compact 2×（手动指定）", 24, 9.62, 104.0]
         ]
       },
       {
@@ -88,10 +183,10 @@
         "throughput": true,
         "columns": ["模型", "目标 fps", "ms/输出帧", "吞吐 fps"],
         "rows": [
-          ["NVIDIA VSR 普通片源 2× · High", 24, 3.32, 301.4],
-          ["NVIDIA VSR 高码率片源 2× · High", 24, 3.63, 275.5],
-          ["NVIDIA VSR 串流转码前 2× · Medium", 24, 2.34, 427.4],
-          ["NVIDIA VSR 串流转码前 2× · Ultra", 24, 4.83, 207.0]
+          ["NVIDIA VSR 普通片源 2× · High", 24, 3.06, 326.5],
+          ["NVIDIA VSR 高码率片源 2× · High", 24, 3.33, 300.3],
+          ["NVIDIA VSR 串流转码前 2× · Medium", 24, 2.41, 414.3],
+          ["NVIDIA VSR 串流转码前 2× · Ultra", 24, 4.7, 212.6]
         ]
       },
       {
@@ -99,8 +194,8 @@
         "throughput": true,
         "columns": ["模型", "目标 fps", "ms/输出帧", "吞吐 fps"],
         "rows": [
-          ["NVIDIA VSR 降噪 1× · Medium", 24, 1.59, 630.1],
-          ["NVIDIA VSR 去模糊 1× · Medium", 24, 1.59, 627.4]
+          ["NVIDIA VSR 降噪 1× · Medium", 24, 1.71, 585.6],
+          ["NVIDIA VSR 去模糊 1× · Medium", 24, 1.67, 598.2]
         ]
       },
       {
@@ -108,25 +203,12 @@
         "throughput": true,
         "columns": ["模型", "目标 fps", "ms/输出帧", "吞吐 fps"],
         "rows": [
-          ["DeH264 压缩修复", 24, 11.76, 85.0],
-          ["TemporalFix S1", 24, 4.05, 246.6]
+          ["DeH264 压缩修复", 24, 11.65, 85.8],
+          ["TemporalFix S1", 24, 3.67, 272.2]
         ]
       }
-    ]
-  },
-  "playback": {
-    "note": "《Sintel》1080p24 → 4K。每条流程预热后播放约 12 秒，每半秒取一次整卡 GPU 占用和功耗。送帧 fps 是滤镜实际交给渲染器的速率。",
-    "groups": [
-      {
-        "title": "PotPlayer 内置解码与 EVR · 60 Hz 副屏",
-        "note": "三条流程在各自的采样窗口内，EVR 均无新增掉帧。",
-        "columns": ["节点顺序", "目标 fps", "送帧 fps", "GPU %", "整卡 W"],
-        "rows": [
-          ["HD Performance → RIFE 4.25", 60, 60.00, 41.7, 260.5],
-          ["HD Performance → TemporalFix → RIFE 4.25", 48, 48.00, 62.5, 344.5],
-          ["VSR 普通 High → VFG High", 60, 60.01, 41.0, 273.0]
-        ]
-      }
-    ]
+    ],
+    "conditions": "v0.4.0 · RTX 5090 · 驱动 621.47 · 8-bit SDR · 普通帧交付",
+    "summary": "滤镜吞吐参考 · 不限速，未经过播放器渲染"
   }
 }

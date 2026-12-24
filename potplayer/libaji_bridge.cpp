@@ -15,11 +15,13 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -64,7 +66,12 @@ public:
     X(cuStreamCreate, "cuStreamCreate") \
     X(cuStreamDestroy, "cuStreamDestroy_v2") \
     X(cuStreamSynchronize, "cuStreamSynchronize") \
+    X(cuEventCreate, "cuEventCreate") \
+    X(cuEventRecord, "cuEventRecord") \
+    X(cuEventSynchronize, "cuEventSynchronize") \
+    X(cuEventDestroy, "cuEventDestroy_v2") \
     X(cuMemAlloc, "cuMemAlloc_v2") \
+    X(cuMemGetInfo, "cuMemGetInfo_v2") \
     X(cuMemFree, "cuMemFree_v2") \
     X(cuMemAllocHost, "cuMemAllocHost_v2") \
     X(cuMemFreeHost, "cuMemFreeHost") \
@@ -390,6 +397,17 @@ ColorInfo frameColor(const VSAPI *vs, const VSFrame *frame) {
 
 #include "frame_reuse.h"
 #include "vsr_backend.h"
+#include "phase_queue.h"
+#include "surface_cache.h"
+#ifdef FRELIO_DIRECT
+#include "Ledger.h"
+#endif
+
+static bool flag(const wchar_t *key, bool fallback = false) {
+    wchar_t value[2]{};
+    const auto len = GetEnvironmentVariableW(key, value, 2);
+    return len == 1 ? value[0] == L'1' : fallback;
+}
 
 struct Filter {
     const VSAPI *vs;
@@ -409,7 +427,20 @@ struct Filter {
     aji_ctx *session = nullptr;
     std::unique_ptr<NvidiaVideoEffect> vfg;
     unsigned vfgMode = 1;
+    enum class Parallel { Auto, Single, Dual };
+    Parallel vfgParallel = Parallel::Auto;
     bool vfgConfirmed = false;
+    std::string graphStatus;
+    PhaseQueue phases;
+    SurfaceCache cache;
+    bool shareOutput = false, surfaceConfirmed = false;
+#ifdef FRELIO_DIRECT
+    DeviceQueue gpu;
+    bool packed = false, pulseNoted = false;
+    unsigned deliveryNoted = 0;
+    bool exchangeOutput = false, directOriginal = false;
+    VSVideoFormat transport{};
+#endif
     std::vector<Upload> uploads;
     int temporalRadius = 0;
     int lastCenter = -1, lastIngested = -1;
@@ -432,7 +463,7 @@ struct Filter {
     bool ready = false;
     std::string startupError;
 
-    explicit Filter(const VSAPI *api) : vs(api), comparedPair(api), spatialCache(api) {}
+    explicit Filter(const VSAPI *api) : vs(api), phases(api), comparedPair(api), spatialCache(api) {}
 
     PairAction classifyPair(const VSFrame *a, const VSFrame *b, bool anotherPhase) {
         if (a != comparedPair.first || b != comparedPair.second) {
@@ -458,13 +489,19 @@ struct Filter {
     }
 
     ~Filter() {
+        phases.finishLoad();
         for (const auto &upload : uploads)
             if (upload.frame) vs->freeFrame(upload.frame);
         if (source) vs->freeNode(source);
         if (!context)
             return;
         if (cuda.cuCtxPushCurrent(context) == CUDA_SUCCESS) {
-            if (stream) cuda.cuStreamSynchronize(stream);
+            phases.drain(cuda, stream);
+            phases.close(cuda);
+            cache.close(cuda);
+#ifdef FRELIO_DIRECT
+            gpu.clear();
+#endif
             if (held) {
                 if (heldSeen) writeHeldStats();
                 aji.aji_held_destroy(&held);
@@ -555,9 +592,15 @@ struct Filter {
         if (rifeCode || !spatialModels.empty())
             openAji();
         const bool tenBit = input.format.bitsPerSample == 10;
+        // The lab launcher explicitly sets FRELIO_PACKED and controls every
+        // optimization separately. Ordinary playback opts in via the AX handshake.
+        bool paired = false;
+#ifdef FRELIO_DIRECT
+        paired = packed && !GetEnvironmentVariableW(L"FRELIO_PACKED", nullptr, 0);
+#endif
         if (!vfgPath.empty()) {
             vfg = std::make_unique<NvidiaVideoEffect>(cuda, stream);
-            vfg->openVfg(std::filesystem::u8path(vfgPath), device, input.width, input.height, tenBit, vfgMode);
+            vfg->openVfg(std::filesystem::u8path(vfgPath), device, input.width, input.height, tenBit, vfgMode, paired);
             if (evidence.empty()) {
                 char name[256]{};
                 check(cuda.cuDeviceGetName(name, sizeof(name), device), "Reading the NVIDIA VFG device name");
@@ -573,16 +616,100 @@ struct Filter {
         if (!spatialModels.empty())
             result.create(cuda, output.width, output.height, pixelFormat, true);
         if (requestHeld) openHeld(pixelFormat);
+        const bool motionOnly = spatialModels.empty() && ratioNum != ratioDen;
+        if (flag(L"FRELIO_SURFACES", paired || shareOutput) && (motionOnly || shareOutput)) {
+            try {
+                cache.open(cuda, vs, context, shareOutput ? result : midpoint, shareOutput);
+                evidence += shareOutput ? "\nCaching GPU upscale surfaces" : "\nGPU surface lookup enabled";
+            } catch (const std::exception &error) {
+                cache.close(cuda);
+                evidence += std::string("\nSurface cache unavailable: ") + error.what();
+            }
+        }
+        if (motionOnly && ratioNum > 2LL * ratioDen && flag(L"FRELIO_PHASE_AHEAD", paired)) {
+            try {
+                // Reserve headroom for the upstream upscaler, decoder and renderer.
+                // Failure to load an optional worker leaves the first VFG instance usable.
+                size_t available = 0, total = 0;
+                const bool automatic = vfgParallel == Parallel::Auto &&
+                    double(output.fpsNum) / output.fpsDen >= 100;
+                const bool requested = paired && vfg && (vfgParallel == Parallel::Dual || automatic);
+                const bool dual = requested && cuda.cuMemGetInfo(&available, &total) == CUDA_SUCCESS &&
+                    available >= (size_t(5) << 30);
+                if (requested && !dual) evidence += "\nSingle VFG: insufficient free memory or query failed";
+                phases.open(cuda, context, device, midpoint, flag(L"FRELIO_COPY_STREAM", paired),
+                            vfg && flag(L"FRELIO_VFG_DUAL", dual), flag(L"FRELIO_VFG_LAZY"), vfgPath, vfgMode, paired);
+                evidence += "\nInterpolation: phase lookahead";
+                if (phases.copy) evidence += "\nAsync copy stream";
+                if (phases.second) evidence += "\nDual VFG";
+                if (phases.loader.joinable()) evidence += "\nVFG worker loading";
+            } catch (const std::exception &error) {
+                phases.drain(cuda, stream);
+                phases.close(cuda);
+                evidence += std::string("\nLookahead unavailable: ") + error.what();
+            }
+        }
+#ifdef FRELIO_DIRECT
+        if (packed) {
+            exchangeOutput = flag(L"FRELIO_GPU_EXCHANGE", true);
+            directOriginal = flag(L"FRELIO_GPU_ORIGINAL", paired);
+            if (directOriginal && phases.worker && vfgMode == 2 && pixelFormat == AJI_FMT_P010 &&
+                input.width == 3840 && input.height == 2160 &&
+                std::abs(double(output.fpsNum) / output.fpsDen - 120.) < .01) {
+                wchar_t choice[2]{};
+                using Mode = Submission::Mode;
+                const auto len = GetEnvironmentVariableW(L"FRELIO_SCHEDULE", choice, 2);
+                if (!len && paired) choice[0] = L'3';
+                if (flag(L"FRELIO_MPC_PULSE", paired) && len <= 1 && choice[0] >= L'1' && choice[0] <= L'3') {
+                    gpu.enableFeedback(choice[0] == L'1' ? Mode::Align : choice[0] == L'2' ? Mode::Spread : Mode::Split);
+                    if (gpu.progress) evidence += "\nRenderer feedback " + std::to_string(choice[0]-L'0');
+                } else if (flag(L"FRELIO_VFG_PACE")) {
+                    gpu.enablePacing();
+                    if (gpu.progress) evidence += "\nBounded VFG delivery pacing";
+                }
+            }
+            evidence += "\nDirectShow GPU handoff requested";
+        }
+#endif
         if (!temporalRadius) writeStats(evidence);
         ready = true;
     }
 
     void writeStats(const std::string &text) const {
-        if (!stats.empty()) {
-            std::ofstream file(std::filesystem::u8path(stats), std::ios::trunc);
-            file << text;
+        if (stats.empty()) return;
+        std::ofstream file(std::filesystem::u8path(stats), std::ios::trunc);
+        file << text;
+#ifdef FRELIO_DIRECT
+        // Kernel confirmation and graph warm-up can replace the log after the
+        // first output. Preserve the transport counters across those updates.
+        if (packed && (gpu.hits || gpu.misses) && text.rfind("Native CUDA failed:", 0) != 0) {
+            file << "\nGPU terminal " << gpu.hits << " CPU fallback " << gpu.misses << " slots " << gpu.entries.size();
+            if (gpu.progress) file << " yields " << gpu.yields << gpu.progress->scheduler.stats();
+            if (vfg) {
+                file << "\nVFG workers " << (phases.second ? 2 : 1)
+                     << " predicted " << phases.submitted << " used " << phases.used
+                     << " secondary " << phases.secondaryUsed;
+            }
+            file << "\nRenderer input GPU " << gpu.consumedGpu() << " CPU " << gpu.consumedCpu();
+        }
+#endif
+    }
+
+#ifdef FRELIO_DIRECT
+    void publishOutput() {
+        gpu.publish();
+        const bool pulse = gpu.progress && gpu.progress->scheduler.pulses;
+        // Publish first observations immediately, then snapshot periodically.
+        const unsigned seen = (gpu.hits ? 1u : 0u) | (gpu.misses ? 2u : 0u) |
+                              (gpu.consumedGpu() ? 4u : 0u) | (gpu.consumedCpu() ? 8u : 0u) |
+                              (phases.secondaryUsed ? 16u : 0u);
+        if (seen != deliveryNoted || (pulse && !pulseNoted) || (gpu.hits + gpu.misses) % 240 == 0) {
+            deliveryNoted = seen;
+            pulseNoted |= pulse;
+            writeStats(evidence);
         }
     }
+#endif
 
     void ensureOpen() {
         if (!startupError.empty())
@@ -599,12 +726,16 @@ struct Filter {
     }
 
     void stageUpload(Upload &entry, const VSFrame *frame) {
-        if (entry.image.format == AJI_FMT_P010)
-            packP010(vs, frame, entry.image);
-        else
-            pack(vs, frame, entry.image);
-        check(cuda.cuMemcpyHtoDAsync(entry.image.device, entry.image.host, entry.image.size(), stream),
-              "Uploading source frame");
+        if (!cache.reuse(cuda, stream, entry.image, frame)) {
+            if (entry.image.format == AJI_FMT_P010)
+                packP010(vs, frame, entry.image);
+            else
+                pack(vs, frame, entry.image);
+            check(cuda.cuMemcpyHtoDAsync(entry.image.device, entry.image.host, entry.image.size(), stream),
+                  "Uploading source frame");
+        } else if (!surfaceConfirmed) {
+            noteReuse(surfaceConfirmed, "\nReused GPU upscale surface");
+        }
         if (entry.frame) vs->freeFrame(entry.frame);
         entry.frame = vs->addFrameRef(frame);
         entry.id = nextId++;
@@ -649,37 +780,92 @@ struct Filter {
         lastIngested = last;
     }
 
-    void render(const VSFrame *a, const VSFrame *b, double time, int index, VSFrameContext *requests,
-                VSFrame *destination, const Upload *inputUpload = nullptr) {
+    bool interpolate(const Upload &left, const Upload &right, double time, const ColorInfo &color,
+                     Surface &target, NvidiaVideoEffect *effect) {
+        const auto [matrix, range, siting, chroma] = color;
+        if (effect) {
+            effect->interpolate(left.image, left.id, right.image, right.id, target,
+                             static_cast<float>(time), matrix, range, chroma);
+            return true;
+        }
+        const auto a = left.image.describe(matrix, range, siting);
+        const auto b = right.image.describe(matrix, range, siting);
+        const auto out = target.describe(matrix, range, AJI_SITING_LEFT);
+        const int code = aji.aji_infer_rife_ids(session, &a, left.id, &b, right.id, time, &out, stream, 0);
+        if (code == AJI_SCENE) return false;
+        if (code != AJI_OK) throw std::runtime_error("RIFE: " + lastError());
+        return true;
+    }
+
+    VSFrame *allocate(const VSFrame *src, VSCore *core) const {
+#ifdef FRELIO_DIRECT
+        if (packed) {
+            auto *f = vs->newVideoFrame(&transport, output.width, output.height * 3 / 2, src, core);
+            vs->mapDeleteKey(vs->getFramePropertiesRW(f), "_FrelioGpuOutput");
+            return f;
+        }
+#endif
+        return vs->newVideoFrame(&output.format, output.width, output.height, src, core);
+    }
+
+#ifdef FRELIO_DIRECT
+    // A private, terminal surface negotiated with the matching AX. Queue
+    // overflow always carries a full NV12/P010 CPU image.
+    void copyPacked(const uint8_t *inputData, VSFrame *dst) const {
+        const auto pitch = vs->getStride(dst, 0);
+        const int bytes = midpoint.rowBytes();
+        auto *out = vs->getWritePtr(dst, 0);
+        for (int y = 0; y < output.height * 3 / 2; ++y, out += pitch, inputData += bytes)
+            std::memcpy(out, inputData, bytes);
+    }
+
+    void packOriginal(const VSFrame *src, VSFrame *dst) {
+        if (directOriginal) {
+            CurrentContext current(cuda, context);
+            gpu.prepare(cuda, device, vs, dst, midpoint, nullptr);
+            if (gpu.selected) {
+                // Reuse retained input pixels, without changing ownership of
+                // the input slots. Adjacent held frames keep the same bytes.
+                const auto &image = upload(src).image;
+                check(gpu.copy(gpu.selected, image.device, image.size(), stream), "Sending a held GPU frame");
+                check(cuda.cuStreamSynchronize(stream), "Completing a held GPU frame");
+                return;
+            }
+        }
+        Surface tmp = midpoint;
+        if (vs->getStride(dst, 0) == tmp.rowBytes()) tmp.host = vs->getWritePtr(dst, 0);
+        if (tmp.format == AJI_FMT_P010) packP010(vs, src, tmp);
+        else pack(vs, src, tmp);
+        if (tmp.host == midpoint.host) copyPacked(tmp.host, dst);
+    }
+#endif
+
+    void render(const VSFrame *a, const VSFrame *b, int phase, int index, VSFrameContext *requests,
+                VSFrame *destination, const Upload *inputUpload = nullptr, int outputIndex = -1) {
         CurrentContext current(cuda, context);
-        const auto [matrix, range, siting, chroma] = frameColor(vs, a);
+        const auto color = frameColor(vs, a);
+        const auto [matrix, range, siting, chroma] = color;
         auto outputChroma = chroma;
         const bool firstTemporal = temporalRadius && lastCenter < 0;
         try {
+            const bool hit = phases.take(cuda, stream, midpoint, a, b, outputIndex);
+            const bool worker = hit && phases.onWorker;
+            const CUstream active = worker ? phases.worker : stream;
             const auto &left = inputUpload ? *inputUpload : upload(a);
             CUdeviceptr download = left.image.device;
             auto work = left.image.describe(matrix, range, siting);
-            if (b) {
-                const auto &right = upload(b, &left);
-                if (vfg) {
-                    vfg->interpolate(left.image, left.id, right.image, right.id, midpoint,
-                                     static_cast<float>(time), matrix, range, chroma);
-                    work = midpoint.describe(matrix, range, AJI_SITING_CENTER);
-                    download = midpoint.device;
-                    outputChroma = 1;
-                } else {
-                    const auto next = right.image.describe(matrix, range, siting);
-                    const auto interpolated = midpoint.describe(matrix, range, AJI_SITING_LEFT);
-                    const int code = aji.aji_infer_rife_ids(session, &work, left.id, &next, right.id,
-                                                           time, &interpolated, stream, 0);
-                    if (code == AJI_OK) {
-                        work = interpolated;
-                        download = midpoint.device;
-                        outputChroma = 0;
-                    } else if (code != AJI_SCENE) {
-                        throw std::runtime_error("RIFE: " + lastError());
-                    }
+            const auto *right = b ? &upload(b, &left) : nullptr;
+            if (right && !hit) {
+                if (phases.activate()) {
+                    evidence += phases.second ? "\nDual VFG" : "\nSingle VFG: " + phases.loadError;
+                    writeStats(evidence);
                 }
+                phases.shareInputs(cuda, stream);
+            }
+            if (right && (hit || interpolate(left, *right, double(phase) / ratioNum, color, midpoint, vfg.get()))) {
+                work = midpoint.describe(matrix, range, vfg ? AJI_SITING_CENTER : AJI_SITING_LEFT);
+                download = midpoint.device;
+                outputChroma = vfg ? 1 : 0;
             }
             if (!spatialModels.empty()) {
                 const auto out = result.describe(matrix, range, AJI_SITING_LEFT);
@@ -691,9 +877,59 @@ struct Filter {
                 outputChroma = 0;
             }
             auto &target = spatialModels.empty() ? midpoint : result;
-            check(cuda.cuMemcpyDtoHAsync(target.host, download, target.size(), stream),
-                  "Downloading output frame");
-            check(cuda.cuStreamSynchronize(stream), "Completing the output frame");
+            bool predict = phases.downloaded && right && phase + ratioDen < ratioNum &&
+                           outputIndex + 1 < output.numFrames;
+#ifdef FRELIO_DIRECT
+            if (predict && packed && phases.second && gpu.deferPrediction()) predict = false;
+            bool onDevice = false;
+#endif
+            auto dma = active;
+#ifdef FRELIO_DIRECT
+            gpu.selected = 0;
+            if (packed && right && download == midpoint.device) {
+                gpu.prepare(cuda, device, vs, destination, target, nullptr);
+                onDevice = gpu.selected != 0;
+            }
+            // A terminal slot replaces the output allocation. Both RIFE's post
+            // conversion and VFG's writeYuv bind the output on every call.
+            if (onDevice && exchangeOutput) {
+                gpu.exchange(midpoint.device);
+            } else
+#endif
+            {
+                dma = phases.outputStream(cuda, active, predict);
+#ifdef FRELIO_DIRECT
+                if (onDevice)
+                    check(gpu.copy(gpu.selected, download, target.size(), dma), "Sending a device frame");
+                else
+#endif
+                    check(cuda.cuMemcpyDtoHAsync(target.host, download, target.size(), dma), "Downloading output frame");
+            }
+            if (predict) {
+                check(cuda.cuEventRecord(phases.downloaded, dma), "Recording the output boundary");
+                phases.onWorker = phases.second && !worker;
+                auto *effect = phases.onWorker ? phases.second.get() : vfg.get();
+                auto &out = phases.spare.device ? phases.spare : midpoint;
+                const double time = double(phase + ratioDen) / ratioNum;
+                try {
+                    if (interpolate(left, *right, time, color, out, effect)) {
+                        phases.pair.store(a, b);
+                        phases.pending = outputIndex + 1;
+                        ++phases.submitted;
+                    }
+                } catch (const std::exception &error) {
+                    // Only the optional second instance can be discarded safely.
+                    // Recompute its unpublished request normally on the next call.
+                    if (!phases.onWorker || !phases.drain(cuda, stream)) throw;
+                    phases.second.reset();
+                    phases.onWorker = false;
+                    evidence += std::string("\nSingle VFG: worker disabled: ") + error.what();
+                    writeStats(evidence);
+                }
+                check(cuda.cuEventSynchronize(phases.downloaded), "Waiting for the current output");
+            } else {
+                check(cuda.cuStreamSynchronize(dma), "Completing the output frame");
+            }
             if (firstTemporal) writeStats(evidence);
             if (b && vfg && !vfgConfirmed) {
                 vfgConfirmed = true;
@@ -703,12 +939,23 @@ struct Filter {
                 evidence += input.format.bitsPerSample == 10 ? "RGB10A2)\n" : "RGBA8)\n";
                 writeStats(evidence);
             }
-            if (target.format == AJI_FMT_P010)
-                unpackP010(vs, target, destination);
-            else
-                unpack(vs, target, destination);
+            if (vfg && b && vfg->vfgGraphStatus() && graphStatus != vfg->vfgGraphStatus()) {
+                graphStatus = vfg->vfgGraphStatus();
+                evidence += "\nVFG graph: " + graphStatus;
+                writeStats(evidence);
+            }
+#ifdef FRELIO_DIRECT
+            if (packed) {
+                if (!onDevice) copyPacked(target.host, destination);
+            } else
+#endif
+            {
+                if (target.format == AJI_FMT_P010) unpackP010(vs, target, destination);
+                else unpack(vs, target, destination);
+                cache.remember(target, destination);
+            }
         } catch (...) {
-            cuda.cuStreamSynchronize(stream);
+            phases.drain(cuda, stream);
             if (temporalRadius) {
                 aji.aji_temporal_reset(session);
                 lastCenter = lastIngested = -1;
@@ -782,6 +1029,9 @@ const VSFrame *VS_CC getFrame(int n, int reason, void *data, void **, VSFrameCon
     std::unique_ptr<const VSFrame, decltype(free)> a(vs->getFrameFilter(index, filter.source, frame), free);
     try {
         filter.ensureOpen();
+#ifdef FRELIO_DIRECT
+        if (filter.packed) filter.gpu.pace();
+#endif
         if (filter.held) {
             if (auto *out = filter.heldUpscale(index, a.get(), frame, core)) return out;
         }
@@ -796,6 +1046,10 @@ const VSFrame *VS_CC getFrame(int n, int reason, void *data, void **, VSFrameCon
                                             : Filter::PairAction::hold;
         const bool duplicate = action == Filter::PairAction::duplicate;
         const bool interpolate = action == Filter::PairAction::interpolate;
+#ifdef FRELIO_DIRECT
+        if (filter.packed && filter.phases.second)
+            filter.gpu.beforeMotion(n, phase <= filter.ratioDen, interpolate);
+#endif
         const bool cutOrTail = spatialMotion && (cut || index + 1 == filter.input.numFrames);
         const bool cacheSpatial = !filter.spatialModels.empty() && !filter.temporalRadius && !interpolate &&
                                   (filter.reuseDuplicates || cutOrTail);
@@ -805,13 +1059,25 @@ const VSFrame *VS_CC getFrame(int n, int reason, void *data, void **, VSFrameCon
             if (out && filter.reuseDuplicates && (duplicate || index != filter.spatialCache.index))
                 filter.noteReuse(filter.notedSpatialReuse, "\nExact duplicate: reused spatial output");
         } else if (filter.spatialModels.empty() && !interpolate) {
-            out.reset(vs->copyFrame(a.get(), core));
+            // A seek to a source frame or cut bypasses render() and take().
+            // Wait only for the discarded prediction and release its inputs.
+            if (filter.phases.pending >= 0) {
+                CurrentContext current(filter.cuda, filter.context);
+                filter.phases.discard(filter.cuda, filter.stream);
+                filter.comparedPair.clear();
+            }
+#ifdef FRELIO_DIRECT
+            if (filter.packed) {
+                out.reset(filter.allocate(a.get(), core));
+                filter.packOriginal(a.get(), out.get());
+            } else
+#endif
+                out.reset(vs->copyFrame(a.get(), core));
         }
         if (!out) {
             filter.spatialCache.frames.clear();
-            out.reset(vs->newVideoFrame(&filter.output.format, filter.output.width, filter.output.height, a.get(), core));
-            filter.render(a.get(), interpolate ? b.get() : nullptr,
-                          static_cast<double>(phase) / filter.ratioNum, index, frame, out.get());
+            out.reset(filter.allocate(a.get(), core));
+            filter.render(a.get(), interpolate ? b.get() : nullptr, phase, index, frame, out.get(), nullptr, n);
         }
         // Spatial-only processing inherits each source frame's timing.
         if (filter.ratioNum != filter.ratioDen)
@@ -822,8 +1088,26 @@ const VSFrame *VS_CC getFrame(int n, int reason, void *data, void **, VSFrameCon
             filter.spatialCache.remember(index, a.get(), out.get());
         else
             filter.spatialCache.frames.clear();
+#ifdef FRELIO_DIRECT
+        if (filter.packed) filter.publishOutput();
+#endif
         return out.release();
     } catch (const std::exception &error) {
+#ifdef FRELIO_DIRECT
+        if (filter.packed && filter.ready) {
+            // packOriginal can fail after reservation and setTiming can
+            // fail after a queued prediction. If the device is unhealthy,
+            // do not reuse its allocations until the graph is rebuilt.
+            bool drained = false;
+            if (filter.cuda.cuCtxPushCurrent(filter.context) == CUDA_SUCCESS) {
+                drained = filter.phases.drain(filter.cuda, filter.stream);
+                CUcontext previous;
+                filter.cuda.cuCtxPopCurrent(&previous);
+            }
+            filter.gpu.cancel();
+            if (!drained) filter.startupError = "CUDA stream failed while reclaiming an output frame";
+        }
+#endif
         filter.heldSeen = 0; // Preserve the error log when this graph is destroyed.
         filter.writeStats(std::string("Native CUDA failed: ") + error.what());
         vs->setFilterError(error.what(), frame);
@@ -863,6 +1147,10 @@ void VS_CC create(const VSMap *in, VSMap *out, void *, VSCore *core, const VSAPI
         if (mode < 0 || mode > 2)
             throw std::runtime_error("NVIDIA VFG mode must be Low (0), Medium (1) or High (2)");
         filter->vfgMode = static_cast<unsigned>(mode);
+        const auto parallel = property(vs, in, "vfg_parallel", 0);
+        if (parallel < 0 || parallel > 2)
+            throw std::runtime_error("Invalid NVIDIA VFG parallel mode");
+        filter->vfgParallel = static_cast<Filter::Parallel>(parallel);
         filter->reuseDuplicates = property(vs, in, "reuse_duplicates", 1) != 0;
         const auto ordinal = property(vs, in, "device", 0);
         if (ordinal < 0 || ordinal > std::numeric_limits<int>::max())
@@ -901,6 +1189,20 @@ void VS_CC create(const VSMap *in, VSMap *out, void *, VSCore *core, const VSAPI
         filter->output.width *= static_cast<int>(scale);
         filter->output.height *= static_cast<int>(scale);
         filter->requestHeld = filter->reuseDuplicates && scale > 1 && !motion && !radius;
+        filter->shareOutput = !motion && scale > 1 && property(vs, in, "share_output", 0);
+        auto vi = filter->output;
+        if (property(vs, in, "packed", 0)) {
+#ifdef FRELIO_DIRECT
+            if (!motion || !filter->spatialModels.empty() || vi.height > INT_MAX / 3 ||
+                !vs->getVideoFormatByID(&filter->transport, f.bitsPerSample == 10 ? pfGray16 : pfGray8, core))
+                throw std::runtime_error("Invalid terminal surface");
+            filter->packed = true;
+            vi.format = filter->transport;
+            vi.height = vi.height * 3 / 2;
+#else
+            throw std::runtime_error("This build has no DirectShow GPU transport");
+#endif
+        }
         filter->library = getText("library");
         filter->config = getText("config");
         filter->models = getText("models");
@@ -909,9 +1211,14 @@ void VS_CC create(const VSMap *in, VSMap *out, void *, VSCore *core, const VSAPI
         if ((!filter->vfgPath.empty() || filter->temporalRadius) && !property(vs, in, "probe", 0))
             filter->ensureOpen();
         const VSFilterDependency dependency{filter->source, rpGeneral};
-        vs->createVideoFilter(out, "LibAji", &filter->output, getFrame, freeFilter, fmParallelRequests,
-                              &dependency, 1, filter.get(), core);
+        auto *node = vs->createVideoFilter2("LibAji", &vi, getFrame, freeFilter, fmParallelRequests,
+                                           &dependency, 1, filter.get(), core);
+        if (!node) throw std::runtime_error("Creating interpolation node failed");
+#ifdef FRELIO_DIRECT
+        if (filter->packed) vs->setCacheMode(node, cmForceDisable);
+#endif
         filter.release();
+        vs->mapConsumeNode(out, "clip", node, maReplace);
     } catch (const std::exception &error) {
         vs->mapSetError(out, error.what());
     }
@@ -921,10 +1228,10 @@ void VS_CC create(const VSMap *in, VSMap *out, void *, VSCore *core, const VSAPI
 
 VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin *plugin, const VSPLUGINAPI *api) {
     api->configPlugin("org.frelio.libaji", "frelio_aji", "Frelio AnimeJaNai",
-                      VS_MAKE_VERSION(1, 5), VAPOURSYNTH_API_VERSION, 0, plugin);
+                      VS_MAKE_VERSION(1, 6), VAPOURSYNTH_API_VERSION, 0, plugin);
     api->registerFunction("VideoSuperRes", "clip:vnode;fallback:vnode;runtime:data;quality:int:opt;device:int:opt;stats:data:opt;reuse_duplicates:int:opt;",
                       "clip:vnode;", createVsr, nullptr, plugin);
     api->registerFunction("Native", "clip:vnode;library:data;config:data;models:data;rife:data;"
-                          "upscale:data[]:opt;spatial_scale:int:opt;temporal_radius:int:opt;rife_code:int:opt;vfg:data:opt;vfg_mode:int:opt;device:int:opt;probe:int:opt;stats:data:opt;ratio_num:int:opt;ratio_den:int:opt;reuse_duplicates:int:opt;",
+                          "upscale:data[]:opt;spatial_scale:int:opt;temporal_radius:int:opt;share_output:int:opt;packed:int:opt;rife_code:int:opt;vfg:data:opt;vfg_mode:int:opt;vfg_parallel:int:opt;device:int:opt;probe:int:opt;stats:data:opt;ratio_num:int:opt;ratio_den:int:opt;reuse_duplicates:int:opt;",
                           "clip:vnode;", create, nullptr, plugin);
 }

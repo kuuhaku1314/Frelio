@@ -1,0 +1,41 @@
+diff --git a/Source/DX11VideoProcessor.cpp b/Source/DX11VideoProcessor.cpp
+index d144130..72a1ebd 100644
+--- a/Source/DX11VideoProcessor.cpp
++++ b/Source/DX11VideoProcessor.cpp
+@@ -784,6 +784,7 @@ void CDX11VideoProcessor::ReleaseDevice()
+ 
+ void CDX11VideoProcessor::ReleaseSwapChain()
+ {
++	m_trialFlipActive = false;
+ 	if (m_savedFrameLatency) {
+ 		CComQIPtr<IDXGIDevice1> device(m_pDevice);
+ 		if (device) device->SetMaximumFrameLatency(m_savedFrameLatency);
+@@ -1605,6 +1606,7 @@ HRESULT CDX11VideoProcessor::InitSwapChain(bool bWindowChanged)
+ 			hr = m_pDXGIFactory2->CreateSwapChainForHwnd(m_pDevice, m_hWnd, &desc1, nullptr, nullptr, &m_pDXGISwapChain1);
+ 			if (SUCCEEDED(hr)) {
+ 				CComQIPtr<IDXGIDevice1> device(m_pDevice);
++				m_trialFlipActive = true;
+ 				UINT previous = 0;
+ 				if (device && SUCCEEDED(device->GetMaximumFrameLatency(&previous)) && previous > 1
+ 						&& SUCCEEDED(device->SetMaximumFrameLatency(1))) {
+@@ -2769,7 +2771,7 @@ bool CDX11VideoProcessor::WaitForPresent(REFERENCE_TIME start)
+ 	// The audio reference clock remains authoritative. Never accumulate a
+ 	// relative sleep error across frames. Limit this to progressive playback.
+ 	const int half = m_pFilter->HalfRefreshTicks();
+-	if (!m_precisePresent || !half || !m_useStaging || !m_fastUpload || m_timerUnavailable
++	if (!m_precisePresent || !m_trialFlipActive || !half || !m_useStaging || !m_fastUpload || m_timerUnavailable
+ 			|| m_UsedSwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD || !m_privateDevice
+ 			|| start == INVALID_TIME || m_pFilter->m_filterState != State_Running) return false;
+ 	if (!m_presentTimer) {
+diff --git a/Source/DX11VideoProcessor.h b/Source/DX11VideoProcessor.h
+index 81ba9f0..f6b7256 100644
+--- a/Source/DX11VideoProcessor.h
++++ b/Source/DX11VideoProcessor.h
+@@ -50,6 +50,7 @@ private:
+ 	CComPtr<ID3D11Device1>        m_pDevice;
+ 	bool m_privateDevice = false;
+ 	UINT m_savedFrameLatency = 0;
++	bool m_trialFlipActive = false;
+ 	HANDLE m_presentTimer = nullptr;
+ 	bool m_timerUnavailable = false;
+ 	const bool m_precisePresent = frelio::enabled(L"FRELIO_MPC_PRECISE");

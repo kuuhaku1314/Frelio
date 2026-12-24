@@ -1,0 +1,97 @@
+diff --git a/filter_common/src/filter.cpp b/filter_common/src/filter.cpp
+index 8018a00..243acdf 100644
+--- a/filter_common/src/filter.cpp
++++ b/filter_common/src/filter.cpp
+@@ -171,6 +171,11 @@ auto CSynthFilter::CheckTransform(const CMediaType *mtIn, const CMediaType *mtOu
+     return S_OK;
+ }
+ 
++HRESULT CSynthFilter::AlterQuality(Quality q) {
++    const auto status = CVideoTransformFilter::AlterQuality(q);
++    Environment::GetInstance().Log(L"BENCH quality %lld %lld %d %d %d",q.Late, q.TimeStamp,(int)q.Type,q.Proportion,(int)status);
++    return status;
++}
+ auto CSynthFilter::DecideBufferSize(IMemAllocator *pAlloc, ALLOCATOR_PROPERTIES *pProperties) -> HRESULT {
+     HRESULT hr;
+ 
+diff --git a/filter_common/src/filter.h b/filter_common/src/filter.h
+index fb4a8c6..1455203 100644
+--- a/filter_common/src/filter.h
++++ b/filter_common/src/filter.h
+@@ -41,6 +41,7 @@ public:
+     auto CheckInputType(const CMediaType *mtIn) -> HRESULT override;
+     auto GetMediaType(int iPosition, CMediaType *pMediaType) -> HRESULT override;
+     auto CheckTransform(const CMediaType *mtIn, const CMediaType *mtOut) -> HRESULT override;
++    HRESULT AlterQuality(Quality q) override;
+     auto DecideBufferSize(IMemAllocator *pAlloc, ALLOCATOR_PROPERTIES *pProperties) -> HRESULT override;
+     auto CompleteConnect(PIN_DIRECTION direction, IPin *pReceivePin) -> HRESULT override;
+     auto StartStreaming() -> HRESULT override;
+diff --git a/vapoursynth_filter/src/frame_handler.cpp b/vapoursynth_filter/src/frame_handler.cpp
+index e943898..7ed6fa0 100644
+--- a/vapoursynth_filter/src/frame_handler.cpp
++++ b/vapoursynth_filter/src/frame_handler.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "constants.h"
+ #include "filter.h"
++#include "observer.h"
+ #include "Terminal.h"
+ 
+ 
+@@ -78,7 +79,10 @@ auto FrameHandler::AddInputSample(IMediaSample *inputSample) -> HRESULT {
+         return S_FALSE;
+     }
+ 
+-    VSFrame *frame = Format::CreateFrame(_filter._inputVideoFormat, sampleBuffer);
++    if (!_nextSourceFrameNb) probeSample(inputSample, L"input");
++    const auto beforeConvert = probeMicros();
++    VSFrame *frame = Format::CreateFrame(_filter._inputVideoFormat, sampleBuffer);
++    Environment::GetInstance().Log(L"BENCH input %d %lld", _nextSourceFrameNb, probeMicros() - beforeConvert);
+     VSMap *frameProps = AVSF_VPS_API->getFramePropertiesRW(frame);
+ 
+     AVSF_VPS_API->mapSetFloat(frameProps, FRAME_PROP_NAME_ABS_TIME, inputSampleStartTime / static_cast<double>(UNITS), maReplace);
+@@ -483,6 +487,8 @@ auto FrameHandler::PrepareOutputSample(ATL::CComPtr<IMediaSample> &outSample, in
+         }
+     }
+ 
++    if (!outputFrameNb) probeSample(outSample, L"output");
++    const auto beforeConvert = probeMicros();
+     if (packed) {
+         const int pitch = _filter._outputVideoFormat.bmi.biWidth * (packed == 10 ? 2 : 1);
+         if (!Terminal::write(outputFrame, outSample, _filter.TerminalPin(), outputFrameNb, packed, outputBuffer, pitch)) {
+@@ -497,6 +503,7 @@ auto FrameHandler::PrepareOutputSample(ATL::CComPtr<IMediaSample> &outSample, in
+         Format::WriteSample(_filter._outputVideoFormat, outputFrame, outputBuffer);
+     }
+ 
++    Environment::GetInstance().Log(L"BENCH output %d %lld", outputFrameNb, probeMicros() - beforeConvert);
+     if (const ATL::CComQIPtr<IMediaSideData> sideData(outSample); sideData != nullptr) {
+         const std::shared_lock lock(_sourceMutex);
+         if (const auto source = _sourceFrames.find(sourceFrameNb); source != _sourceFrames.end())
+@@ -578,7 +585,26 @@ auto FrameHandler::WorkerProc() -> void {
+         _addInputSampleCv.notify_all();
+ 
+         if (ATL::CComPtr<IMediaSample> outSample; PrepareOutputSample(outSample, iter->first, iter->second.frame, metadataFrameNb, finalStop)) {
+-            const HRESULT hr = _filter.m_pOutput->Deliver(outSample);
++            CRefTime before;
++            REFERENCE_TIME pts=0, stop=0;
++            bool timed = SUCCEEDED(outSample->GetTime(&pts,&stop)) && SUCCEEDED(_filter.StreamTime(before));
++            const HRESULT hr = _filter.m_pOutput->Deliver(outSample);
++            CRefTime after;
++            if (timed && SUCCEEDED(_filter.StreamTime(after))) {
++                Environment::GetInstance().Log(L"BENCH delivery %d %lld %lld", iter->first,
++                    pts - static_cast<REFERENCE_TIME>(before), pts - static_cast<REFERENCE_TIME>(after));
++            }
++            probeRenderer(_filter.m_pOutput, iter->first);
++            if (iter->first == 24 && _filter.m_pClock) {
++                ATL::CComQIPtr<IBaseFilter> clock(_filter.m_pClock);
++                FILTER_INFO info{};
++                if (clock && SUCCEEDED(clock->QueryFilterInfo(&info))) {
++                    Environment::GetInstance().Log(L"BENCH clock %ls", info.achName);
++                    if (info.pGraph) info.pGraph->Release();
++                } else {
++                    Environment::GetInstance().Log(L"BENCH clock external");
++                }
++            }
+             if (hr == S_OK) {
+                 RefreshDeliveryFrameRates(iter->first);
+                 Environment::GetInstance().Log(L"Deliver output sample %6d from source frame %6d", iter->first, sourceFrameNb);

@@ -1,0 +1,286 @@
+diff --git a/Source/DX11VideoProcessor.cpp b/Source/DX11VideoProcessor.cpp
+--- a/Source/DX11VideoProcessor.cpp
++++ b/Source/DX11VideoProcessor.cpp
+@@ -663,6 +663,7 @@
+ void CDX11VideoProcessor::ReleaseVP()
+ {
+ 	DLog(L"CDX11VideoProcessor::ReleaseVP()");
++	m_cuda.close();
+ 	for (auto& texture : m_cpuUpload) {
+ 		texture.Release();
+ 	}
+@@ -2226,6 +2227,19 @@
+ 	return FALSE;
+ }
+ 
++void CDX11VideoProcessor::PrimeGpu(IMediaSample* sample)
++{
++	if (m_D3D11VP.IsReady() && m_pDevice && m_pDeviceContext && !m_bInterlaced &&
++			(m_srcDXGIFormat == DXGI_FORMAT_NV12 || m_srcDXGIFormat == DXGI_FORMAT_P010)) {
++		if (CComQIPtr<frelio::ISample> link = sample) {
++			CComPtr<frelio::IFrame> frame;
++			if (link->Frame(&frame) == S_OK) {
++				m_cuda.prepare(m_pDevice, m_pDeviceContext, frame, m_srcWidth, m_srcHeight, m_srcDXGIFormat);
++			}
++		}
++	}
++}
++
+ HRESULT CDX11VideoProcessor::ProcessSample(IMediaSample* pSample)
+ {
+ 	REFERENCE_TIME rtStart, rtEnd;
+@@ -2672,6 +2686,26 @@
+ 			updateStats = true;
+ 		}
+ 
++		if (CComQIPtr<frelio::ISample> link = pSample) {
++			CComPtr<frelio::IFrame> frame;
++			if (link->Frame(&frame) == S_OK) {
++				if (m_D3D11VP.IsReady() && !m_bInterlaced && m_SampleFormat == D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE &&
++						(m_srcDXGIFormat == DXGI_FORMAT_NV12 || m_srcDXGIFormat == DXGI_FORMAT_P010) &&
++						m_cuda.send(m_pDevice, m_pDeviceContext, frame, pSample, m_srcWidth, m_srcHeight, m_srcDXGIFormat, m_srcPitch)) {
++					m_pDeviceContext->CopyResource(m_D3D11VP.GetNextInputTexture(m_SampleFormat), m_cuda.output);
++					m_fastUpload = true;
++					if (updateStats) UpdateStatsStatic();
++					m_RenderStats.copyticks = GetPreciseTick() - tick;
++					return S_OK;
++				}
++				// Materialize this exact sample on any interop or layout failure.
++				// Never let a failed GetPointer fall through to an old VP texture.
++				BYTE* fallback = nullptr;
++				if (m_srcPitch <= 0 || int64_t(m_srcPitch) * m_srcLines > pSample->GetActualDataLength() ||
++						pSample->GetPointer(&fallback) != S_OK || !fallback) return E_FAIL;
++				m_cuda.fallback();
++			}
++		}
+ 		BYTE* data = nullptr;
+ 		const int size = pSample->GetActualDataLength();
+ 		if (size >= abs(m_srcPitch) * (int)m_srcLines && S_OK == pSample->GetPointer(&data)) {
+@@ -4180,6 +4214,7 @@
+ 
+ void CDX11VideoProcessor::Flush()
+ {
++	m_cuda.flush();
+ 	if (m_D3D11VP.IsReady()) {
+ 		m_D3D11VP.ResetFrameOrder();
+ 	}
+diff --git a/Source/DX11VideoProcessor.h b/Source/DX11VideoProcessor.h
+--- a/Source/DX11VideoProcessor.h
++++ b/Source/DX11VideoProcessor.h
+@@ -34,6 +34,7 @@
+ #include "SubPic/DX11SubPic.h"
+ 
+ #include <atomic>
++#include "GpuInput.h"
+ 
+ #define TEST_SHADER 0
+ 
+@@ -74,6 +75,7 @@
+ 	bool m_useStaging = false;
+ 	bool m_stagingFailed = false;
+ 	bool m_fastUpload = false;
++	frelio::Textures m_cuda;
+ 	Tex2D_t m_TexConvertOutput;
+ 	Tex2D_t m_TexResize;        // for intermediate result of two-pass resize
+ 	CTex2DRing m_TexsPostScale;
+@@ -261,6 +263,7 @@
+ 
+ public:
+ 	CDX11VideoProcessor(CMpcVideoRenderer* pFilter, const Settings_t& config, HRESULT& hr);
++	void PrimeGpu(IMediaSample* sample);
+ 	~CDX11VideoProcessor() override;
+ 
+ 	int Type() override { return VP_DX11; }
+diff --git a/Source/MediaSampleSideData.cpp b/Source/MediaSampleSideData.cpp
+--- a/Source/MediaSampleSideData.cpp
++++ b/Source/MediaSampleSideData.cpp
+@@ -35,6 +35,8 @@
+   CheckPointer(ppv, E_POINTER);
+   ValidateReadWritePtr(ppv, sizeof(PVOID));
+ 
++  if (riid == __uuidof(frelio::ISample))
++    return GetInterface(static_cast<frelio::ISample*>(this), ppv);
+   if (riid == __uuidof(IMediaSideData)) {
+     return GetInterface((IMediaSideData*) this, ppv);
+   }
+@@ -67,6 +69,8 @@
+     m_dwTypeSpecificFlags = 0;
+     m_dwStreamId = AM_STREAM_MEDIA;
+ 
++    m_hostReady = false;
++    m_frame.Release();
+     ReleaseSideData();
+ 
+     /* This may cause us to be deleted */
+@@ -147,3 +151,49 @@
+ 
+   return E_FAIL;
+ }
++
++STDMETHODIMP CMediaSampleSideData::Attach(HMODULE bridge, INT64 ticket, int w, int h, int bits, int pitch)
++{
++  if (!bridge || m_frame || h <= 0 || w <= 0 || pitch <= 0 ||
++      INT64(pitch) * (INT64(h) + h / 2) > m_cbBuffer) return E_INVALIDARG;
++  auto *frame = new(std::nothrow) frelio::Lease(bridge, ticket, w, h, bits, pitch);
++  if (!frame) return E_OUTOFMEMORY;
++  if (!frame->valid()) {
++    frame->Release();
++    return E_FAIL;
++  }
++  m_frame.Attach(frame);
++  return S_OK;
++}
++
++STDMETHODIMP CMediaSampleSideData::Frame(frelio::IFrame **out)
++{
++  if (!out) return E_POINTER;
++  *out = nullptr;
++  return m_frame ? m_frame.CopyTo(out) : S_FALSE;
++}
++
++STDMETHODIMP CMediaSampleSideData::GetPointer(BYTE **ptr)
++{
++  if (!ptr) return E_POINTER;
++  *ptr = nullptr;
++  CAutoLock lock(&m_csSideData);
++  if (m_frame && !m_hostReady) {
++    if (m_frame->Read(m_pBuffer, m_cbBuffer) != S_OK) return E_FAIL;
++    m_hostReady = true;
++  }
++  return CMediaSample::GetPointer(ptr);
++}
++
++STDMETHODIMP CMediaSampleSideData::GetProperties(DWORD size, BYTE *props)
++{
++  CAutoLock lock(&m_csSideData);
++  const auto hr = CMediaSample::GetProperties(size, props);
++  // Only the directly connected renderer can receive this sample. DirectShow
++  // asks for the flags during PrepareReceive, long before it needs pixels.
++  if (SUCCEEDED(hr) && m_frame && !m_hostReady && size > offsetof(AM_SAMPLE2_PROPERTIES, pbBuffer)) {
++    const size_t pos = offsetof(AM_SAMPLE2_PROPERTIES, pbBuffer);
++    memset(props + pos, 0, std::min<size_t>(size - pos, sizeof(BYTE*)));
++  }
++  return hr;
++}
+diff --git a/Source/MediaSampleSideData.h b/Source/MediaSampleSideData.h
+--- a/Source/MediaSampleSideData.h
++++ b/Source/MediaSampleSideData.h
+@@ -21,6 +21,7 @@
+ 
+ #include <IMediaSideData.h>
+ #include <map>
++#include "SurfaceAbi.h"
+ 
+ struct SideDataGUIDComparer
+ {
+@@ -31,7 +32,7 @@
+   }
+ };
+ 
+-class CMediaSampleSideData : public CMediaSample, public IMediaSideData
++class CMediaSampleSideData : public CMediaSample, public IMediaSideData, public frelio::ISample
+ {
+ public:
+   CMediaSampleSideData(LPCTSTR pName, CBaseAllocator *pAllocator, HRESULT *phr, LPBYTE pBuffer, LONG length);
+@@ -45,6 +46,12 @@
+   STDMETHODIMP GetSideData(GUID guidType, const BYTE **pData, size_t *pSize);
+ 
+ private:
++  CComPtr<frelio::IFrame> m_frame;
++  bool m_hostReady = false;
++  STDMETHODIMP Attach(HMODULE bridge, INT64 ticket, int w, int h, int bits, int pitch) override;
++  STDMETHODIMP Frame(frelio::IFrame **out) override;
++  STDMETHODIMP GetPointer(BYTE **ptr) override;
++  STDMETHODIMP GetProperties(DWORD size, BYTE *props) override;
+   void ReleaseSideData();
+ 
+   struct SideDataEntry {
+diff --git a/Source/MpcVideoRenderer.vcxproj b/Source/MpcVideoRenderer.vcxproj
+--- a/Source/MpcVideoRenderer.vcxproj
++++ b/Source/MpcVideoRenderer.vcxproj
+@@ -49,15 +49,16 @@
+     <Link>
+       <!-- Prefer the DirectShow IID_IQualityControl over the homonym in uuid.lib. -->
+       <AdditionalDependencies>strmiids.lib;%(AdditionalDependencies)</AdditionalDependencies>
++      <AdditionalLibraryDirectories>$(CUDA_PATH)\lib\x64;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+       <ModuleDefinitionFile>MpcVideoRenderer.def</ModuleDefinitionFile>
+       <ImageHasSafeExceptionHandlers>false</ImageHasSafeExceptionHandlers>
+-      <DelayLoadDLLs>d3d9.dll;dxva2.dll;dxgi.dll;d3d11.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
++      <DelayLoadDLLs>nvcuda.dll;d3d9.dll;dxva2.dll;dxgi.dll;d3d11.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
+     </Link>
+     <PreBuildEvent>
+       <Command>..\update_revision.cmd</Command>
+     </PreBuildEvent>
+     <ClCompile>
+-      <AdditionalIncludeDirectories>$(SolutionDir)Include;$(ProjectDir)</AdditionalIncludeDirectories>
++      <AdditionalIncludeDirectories>$(SolutionDir)Include;$(ProjectDir);$(CUDA_PATH)\include</AdditionalIncludeDirectories>
+       <PrecompiledHeader>Use</PrecompiledHeader>
+       <PrecompiledHeaderFile>stdafx.h</PrecompiledHeaderFile>
+     </ClCompile>
+diff --git a/Source/VideoRenderer.cpp b/Source/VideoRenderer.cpp
+--- a/Source/VideoRenderer.cpp
++++ b/Source/VideoRenderer.cpp
+@@ -529,6 +529,19 @@
+ 	}
+ 
+ 	return hr;
++}
++
++BOOL CMpcVideoRenderer::ScheduleSample(IMediaSample* pSample)
++{
++	// PrepareReceive already holds the renderer lock here. Re-entering it
++	// *after* PrepareReceive can deadlock BeginFlush, which holds that lock
++	// while waiting for Receive to complete. Never overrule a rejected frame.
++	const BOOL accepted = CBaseVideoRenderer2::ScheduleSample(pSample);
++	if (accepted && m_State == State_Running && m_filterState == State_Running && !m_bFlushing
++			&& m_VideoProcessor->Type() == VP_DX11 && frelio::enabled(L"FRELIO_GPU_EARLY")) {
++		static_cast<CDX11VideoProcessor*>(m_VideoProcessor.get())->PrimeGpu(pSample);
++	}
++	return accepted;
+ }
+ 
+ HRESULT CMpcVideoRenderer::Receive(IMediaSample* pSample)
+diff --git a/Source/VideoRenderer.h b/Source/VideoRenderer.h
+--- a/Source/VideoRenderer.h
++++ b/Source/VideoRenderer.h
+@@ -151,6 +151,7 @@
+ 	HRESULT CheckMediaType(const CMediaType *pmt) override;
+ 	HRESULT SetMediaType(const CMediaType *pmt) override;
+ 	HRESULT DoRenderSample(IMediaSample* pSample) override;
++	BOOL ScheduleSample(IMediaSample* pSample) override;
+ 	HRESULT Receive(IMediaSample* pMediaSample) override;
+ 
+ 	HRESULT BeginFlush() override;
+diff --git a/Source/VideoRendererInputPin.cpp b/Source/VideoRendererInputPin.cpp
+--- a/Source/VideoRendererInputPin.cpp
++++ b/Source/VideoRendererInputPin.cpp
+@@ -38,6 +38,10 @@
+ {
+ 	CheckPointer(ppv, E_POINTER);
+ 
++	if (riid == __uuidof(frelio::IInput) && m_pBaseRenderer->m_VideoProcessor->Type() == VP_DX11
++			&& !frelio::enabled(L"FRELIO_MPCVR_STOCK")) {
++		return GetInterface(static_cast<frelio::IInput*>(this), ppv);
++	}
+ 	if (riid == __uuidof(IMFGetService) && m_pBaseRenderer->m_VideoProcessor->Type() == VP_DX9) {
+ 		return GetInterface((IMFGetService*)this, ppv);
+ 	}
+diff --git a/Source/VideoRendererInputPin.h b/Source/VideoRendererInputPin.h
+--- a/Source/VideoRendererInputPin.h
++++ b/Source/VideoRendererInputPin.h
+@@ -24,6 +24,7 @@
+ #include <mfidl.h>
+ #include <memory>
+ #include <ID3DVideoMemoryConfiguration.h>
++#include "SurfaceAbi.h"
+ 
+ class CMpcVideoRenderer;
+ class CCustomAllocator;
+@@ -33,6 +34,7 @@
+ 	, public IMFGetService
+ 	, public IDirectXVideoMemoryConfiguration
+ 	, public ID3D11DecoderConfiguration
++	, public frelio::IInput
+ {
+ private:
+ 	friend class CCustomAllocator;

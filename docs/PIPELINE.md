@@ -11,6 +11,21 @@ Frelio 将源信息和屏幕信息解析成播放计划。`policy.py` 负责选�
 
 `ratio` 是输出帧率除以源帧率的有理数。`Stage` 保存节点类型、模型标识和显示名。RIFE 节点另带上游模型版本码和切镜阈值。计划里的节点是期望配置，实际启用由统计和失败事件确认。
 
+## PotPlayer GPU 直连
+
+`userdata/settings.json` 中的 `gpu_delivery` 默认为 `true`。它不会注册组件、选择渲染器或改变流程顺序。普通 MPCVR、其他渲染器和 mpv 继续使用各自的交付路径。
+
+- Frelio VapourSynth Filter 只在播放时向直接相邻的 Frelio Video Renderer 的 D3D11 输入查询私有接口。末节点为独立的 RIFE 或 VFG，且协商格式与输出位深匹配时可交付 NV12 或 P010。渲染器前插入其他滤镜、末尾还有超分或 GLSL、只开超分时，正常交付普通视频帧。
+- 插帧前相邻的空间超分可复用仍在显存中的画面。直连保留 CPU 可读回退，输出池最多 20 帧且不超过 512 MiB。该上限只覆盖交付池。显存紧张时可关闭实验开关并重新打开视频。
+- VFG 并行适用于直连 FVR 且倍率超过 2× 的末尾插帧节点，不限定为 4K。同一对原帧之间需要多张中间帧时，副实例可提前生成下一张。「自动」要求输出至少 100 fps，「优先双实例」也会尝试低于 100 fps 的场景，「仅单实例」关闭并行。三种选择都保留节点原定的时间戳、倍率和档位。可用显存不足 5 GiB 或未取得显存信息时不加载副实例。重新打开视频后生效。
+- 主页仅在副实例生成的预计算画面被实际采用后显示「双实例」。诊断日志的 `VFG workers` 记录实例数量，`predicted` 和 `used` 分别累计预计算与采用次数，`secondary` 是其中由副实例生成并采用的次数。实际采用次数不能直接换算为性能增幅。
+- 渲染反馈进一步限于 VFG High、3840×2160、10-bit、约 120 fps 输出和约 150 Hz 下满足条件的 SDR 呈现路径。其他模式也可使用 GPU 交付。关闭直连会恢复普通帧交付，独立渲染器仍可继续工作。
+- 主页沿已连接的视频引脚识别末端渲染器，遇到不确定的分支显示「未确认」。仅在 FVR 确认实际使用显存画面后显示「显存直通」。既使用 GPU 又出现 CPU 回传时显示「部分回传」。交付记录按本次播放会话统计，首个状态变化立即记录，随后定期刷新。「渲染反馈」要求实收调度信号。`CPU fallback` 是输出池回退次数，不能据此推断显卡到屏幕全程零拷贝。诊断日志中的 `VFG graph: warming` 只表示等待可重用的精确相位，`active` 才表示已有重放。
+
+本版多架构库中的标准版 RIFE 4.25 根据 CUDA 设备的计算能力和模型结构选择内核。SM 8.0、8.6、8.9 和 12.0 可使用融合投影、紧凑布局及中间缓存复用。SM 12.0 还会按运行时可用性启用 TMA 卷积。RIFE 4.22 Lite 继续使用常规路径。原生内核选择与播放器的交付方式独立。
+
+性能页的普通交付吞吐计入预解码后的滤镜处理、格式转换及帧传输。4K120 实播组用同一段 1080p24、8-bit 视频，每次预热 4 秒后采集 12 秒。渲染器绘制与丢弃来自 DirectShow IQualProp，渲染帧率按绘制帧数与墙钟耗时计算。交付前的缺帧与桌面合成后的扫描输出不在计数范围内。整卡 GPU 占用由 NVML 采样，平均功耗按能耗差与时间计算。
+
 ## 统一流程配置
 
 mpv 与 PotPlayer 共用 `userdata/rules.json`。根目录的 `rules.json` 提供当前发行版的模型清单和首次使用的流程模板。个人配置使用 `schema_version: 4`，其中的 `models` 保存自定义登记。播放器按节点类型和模型 ID 合并模型，按个人配置中的顺序选择和执行流程。
@@ -56,7 +71,7 @@ mpv 的单个原生槽位容纳最多四个画面处理模型，RIFE 可位于�
 
 老 DVD 动画若有颜色溢出线稿的问题，可在 `models.restore` 中登记 Sirosky 的 `1x_AniSD_DB_i2_SPAN_85K_fp32.onnx`，在超分前使用。该可选权重采用 CC BY-NC 4.0。[AniSD DeBleed 下载](https://github.com/Sirosky/Upscale-Hub/releases/tag/AniSD) · [模型许可](https://github.com/Sirosky/Upscale-Hub/blob/main/LICENSE.md)
 
-> **自定义模型**　PotPlayer 和 mpv 都通过 libaji v0.35.1 的 `aji.dll` 加载 `aji_cuda.dll`。这个后端只运行原生 CUDA 内核，无需编译 TensorRT 引擎。自定义 ONNX 的输入输出格式、形状与算子需匹配上游内核，例如兼容的 FP16 SPAN 或 Compact 模型。加载失败时可查看 `data/potplayer/logs/` 或 mpv 日志。
+> **自定义模型**　PotPlayer 和 mpv 都通过 libaji API 9 的 `aji.dll` 加载 `aji_cuda.dll`。这个后端只运行原生 CUDA 内核，无需编译 TensorRT 引擎。自定义 ONNX 的输入输出格式、形状与算子需匹配上游内核，例如兼容的 FP16 SPAN 或 Compact 模型。加载失败时可查看 `data/potplayer/logs/` 或 mpv 日志。
 
 ## PotPlayer 的 libaji 节点
 
@@ -70,7 +85,7 @@ PotPlayer 的 10-bit 输出使用 `P010`。Frelio 的外部滤镜将解码器提
 
 VFG 运行库位于发行包的 `runtime/nvidia-vfg/`，适用于 Windows 上的 RTX 40／50 系。VFG 接收 8-bit RGBA 或 10-bit RGB10A2，格式转换在 CUDA 上完成。紧邻的 VFG 和 AnimeJaNai 共用 CUDA 上下文及流，中间帧保留在显存。VFG 初始化失败时，诊断页会显示原因，后续超分节点仍按配置运行。
 
-在 Frelio 设置中注册 **Frelio VapourSynth Filter**，然后在 PotPlayer 手动添加和启用。注册同时会在 `.ax` 旁写入独立脚本配置，供该滤镜加载。可直接在 PotPlayer 打开视频，Frelio 主页显示输出分辨率、帧率、命中流程与原生内核状态。
+在 Frelio 设置中一键注册 **Frelio VapourSynth Filter** 和 **Frelio Video Renderer**，然后在 PotPlayer 手动添加并启用。注册同时会在 `.ax` 旁写入独立脚本配置，供该滤镜加载。可直接在 PotPlayer 打开视频，Frelio 主页显示输出分辨率、帧率、命中流程与原生内核状态。
 
 `data/potplayer/status.json` 记录滤镜输入和输出的帧规格。实时送帧情况可结合播放器的掉帧数、队列和抖动判断。处理首帧时，节点检查所选模型的 CUDA 内核，并将结果写入 `data/potplayer/logs/`。
 

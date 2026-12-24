@@ -27,6 +27,61 @@ class DuplicateSettingsTest(unittest.TestCase):
                     value = "yes" if enabled else "no"
                     self.assertIn(f"reuse_held_frames={value}\n", render_slots({}, reuse_held_frames=enabled))
 
+    def test_gpu_labels_require_runtime_evidence(self):
+        stream = {"width": 640, "height": 360, "fps": 24}
+        stage = {"node": "libaji", "models": [{"kind": "vfg", "label": "VFG", "kernel": "nvidia_vfg"}], "terminal_depth": 10}
+        status = {"profile": "vfg", "stages": [stage], "input": stream, "output": stream}
+        for log, expected, pulse in [
+            ("Renderer feedback 3", "pending", False),
+            ("GPU terminal 72 CPU fallback 0 slots 8 pulse 0", "pending", False),
+            ("GPU terminal 72 CPU fallback 0 slots 8\nRenderer input GPU 0 CPU 8", "cpu", False),
+            ("GPU terminal 72 CPU fallback 1 slots 8\nRenderer input GPU 68 CPU 0", "mixed", False),
+            ("GPU terminal 240 CPU fallback 0 slots 8 pulse 35\nRenderer input GPU 220 CPU 0", "gpu", True),
+        ]:
+            with patch.object(telemetry, "_native_log", return_value=log):
+                snapshot = telemetry._playback_status(status, 1)
+                self.assertEqual(snapshot["delivery"], expected)
+                self.assertEqual("渲染反馈" in snapshot["stages"][0]["display_title"], pulse)
+
+    def test_vfg_dual_label_requires_consumed_predictions(self):
+        stream = {"width": 3840, "height": 2160, "fps": 60}
+        stage = {"node": "libaji", "vfg_parallel": "dual", "terminal_depth": 8,
+                 "models": [{"kind": "vfg", "label": "VFG", "kernel": "nvidia_vfg"}]}
+        status = {"profile": "vfg", "stages": [stage], "input": stream, "output": stream}
+        log = "Native kernels: nvidia_vfg (NVIDIA VFX SDK, High, RGBA8)\nDual VFG\n"
+        for workers, used, label in [(2, 0, ""), (2, 1, "双实例"), (1, 1, "单实例"), (1, 0, "单实例")]:
+            stats = f"VFG workers {workers} predicted 10 used 8 secondary {used}"
+            with patch.object(telemetry, "_native_log", return_value=log + stats):
+                title = telemetry._playback_status(status, 1)["stages"][0]["display_title"]
+                self.assertEqual("双实例" in title, label == "双实例")
+                self.assertEqual("单实例" in title, label == "单实例")
+
+    def test_active_renderer_is_independent_of_registration_and_transport(self):
+        from potplayer.setup import RENDERER_CLSID
+
+        raw = {"renderer": "Frelio Video Renderer", "renderer_clsid": RENDERER_CLSID.lower(),
+               "downstream": "DirectVobSub"}
+        result = telemetry._renderer_info(raw, [{"gpu_delivery": True}])
+        self.assertTrue(result["fvr_active"])
+        self.assertEqual(result["delivery"], "cpu")
+        self.assertFalse(telemetry._renderer_info(dict(raw, renderer_clsid="unknown"), [])["fvr_active"])
+        self.assertFalse(telemetry._renderer_info({"renderer": "unknown"}, [])["renderer_name"])
+
+    def test_subtitle_warning_needs_a_confirmed_downstream_blocker(self):
+        stream = {"width": 640, "height": 360, "fps": 24}
+        node = {"node": "libaji", "gpu_delivery": True, "models": []}
+        raw = {"profile": "vfg", "input": stream, "output": stream, "stages": [node]}
+        for name in ("", "MPC Video Renderer", "Enhanced Video Renderer", "unknown"):
+            self.assertFalse(telemetry._playback_status(dict(raw, downstream=name), 1)["delivery_note"])
+        raw["downstream"] = "DirectVobSub (auto-loading version)"
+        self.assertIn("PGS", telemetry._playback_status(raw, 1)["delivery_note"])
+        node["gpu_delivery"] = False
+        self.assertFalse(telemetry._playback_status(raw, 1)["delivery_note"])
+        node.update(terminal_depth=8, gpu_delivery=True)
+        with patch.object(telemetry, "_native_log", return_value="GPU terminal 0 CPU fallback 1"):
+            self.assertIn("CPU", telemetry._playback_status(raw, 1)["delivery_note"])
+        self.assertFalse(telemetry._playback_status(raw, 1)["delivery_note"])
+
     def test_a_held_picture_does_not_confirm_vfg_until_it_interpolates(self):
         stream = {"width": 640, "height": 360, "fps": 24}
         stage = {"node": "libaji", "models": [{"kind": "vfg", "label": "NVIDIA VFG", "kernel": "nvidia_vfg"}]}

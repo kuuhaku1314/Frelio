@@ -1,0 +1,295 @@
+diff --git a/Source/Helper.cpp b/Source/Helper.cpp
+index 4155361..848cbd5 100644
+--- a/Source/Helper.cpp
++++ b/Source/Helper.cpp
+@@ -51,7 +51,7 @@ std::wstring GetVersionStr()
+ 
+ LPCWSTR GetNameAndVersion()
+ {
+-	static std::wstring version = L"MPC Video Renderer " + GetVersionStr();
++	static std::wstring version = L"Frelio Video Renderer " + GetVersionStr();
+ 
+ 	return version.c_str();
+ }
+diff --git a/Source/IVideoRenderer.h b/Source/IVideoRenderer.h
+index 8f25401..be61a4a 100644
+--- a/Source/IVideoRenderer.h
++++ b/Source/IVideoRenderer.h
+@@ -161,7 +161,8 @@ struct Settings_t {
+ 		bInterpolateAt50pct             = true;
+ 		bUseDither                      = true;
+ 		bDeintBlend                     = false;
+-		iSwapEffect                     = SWAPEFFECT_Flip;
++		// The windowed SDR path tries low-latency Flip, with Discard as its fallback.
++		iSwapEffect                     = SWAPEFFECT_Discard;
+ 		bExclusiveFS                    = false;
+ 		bVBlankBeforePresent            = false;
+ 		bAdjustPresentTime              = true;
+diff --git a/Source/MpcVideoRenderer.def b/Source/MpcVideoRenderer.def
+index b560200..da0864e 100644
+--- a/Source/MpcVideoRenderer.def
++++ b/Source/MpcVideoRenderer.def
+@@ -1,4 +1,6 @@
+ EXPORTS
+ 	DllCanUnloadNow			PRIVATE
+ 	DllGetClassObject		PRIVATE
++	DllRegisterServer		PRIVATE
++	DllUnregisterServer		PRIVATE
+ 	OpenConfiguration		PRIVATE
+diff --git a/Source/MpcVideoRenderer.vcxproj b/Source/MpcVideoRenderer.vcxproj
+index 971262b..9878635 100644
+--- a/Source/MpcVideoRenderer.vcxproj
++++ b/Source/MpcVideoRenderer.vcxproj
+@@ -41,9 +41,10 @@
+   <PropertyGroup Label="UserMacros" />
+   <PropertyGroup>
+     <TargetExt>.ax</TargetExt>
++    <TargetName>FrelioVideoRenderer</TargetName>
+   </PropertyGroup>
+   <PropertyGroup Condition="'$(Platform)'=='x64'">
+-    <TargetName>$(ProjectName)64</TargetName>
++    <TargetName>FrelioVideoRenderer64</TargetName>
+   </PropertyGroup>
+   <ItemDefinitionGroup>
+     <Link>
+diff --git a/Source/PropPage.cpp b/Source/PropPage.cpp
+index c46983c..821561c 100644
+--- a/Source/PropPage.cpp
++++ b/Source/PropPage.cpp
+@@ -71,7 +71,7 @@ void ComboBox_SelectByItemData(HWND hWnd, int nIDComboBox, LONG_PTR data)
+ // https://msdn.microsoft.com/ru-ru/library/windows/desktop/dd375010(v=vs.85).aspx
+ 
+ CVRMainPPage::CVRMainPPage(LPUNKNOWN lpunk, HRESULT* phr) :
+-	CBasePropertyPage(L"MainProp", lpunk, IDD_MAINPROPPAGE, IDS_MAINPROPPAGE_TITLE)
++	CBasePropertyPage(L"Frelio Video Renderer Settings", lpunk, IDD_MAINPROPPAGE, IDS_MAINPROPPAGE_TITLE)
+ {
+ 	DLog(L"CVRMainPPage()");
+ }
+@@ -273,7 +273,7 @@ HRESULT CVRMainPPage::OnActivate()
+ 	SendDlgItemMessageW(IDC_COMBO3, CB_ADDSTRING, 0, (LPARAM)L"Bicubic sharp");
+ 	SendDlgItemMessageW(IDC_COMBO3, CB_ADDSTRING, 0, (LPARAM)L"Lanczos");
+ 
+-	SendDlgItemMessageW(IDC_COMBO4, CB_ADDSTRING, 0, (LPARAM)L"Discard");
++	SendDlgItemMessageW(IDC_COMBO4, CB_ADDSTRING, 0, (LPARAM)L"Auto (Flip / Discard)");
+ 	SendDlgItemMessageW(IDC_COMBO4, CB_ADDSTRING, 0, (LPARAM)L"Flip");
+ 
+ 	SendDlgItemMessageW(IDC_SLIDER1, TBM_SETRANGE, 0, MAKELONG(0, 2));
+@@ -652,7 +652,7 @@ void CVRMainPPage::AddHint(int id, const LPCWSTR text)
+ // CVRInfoPPage
+ 
+ CVRInfoPPage::CVRInfoPPage(LPUNKNOWN lpunk, HRESULT* phr) :
+-	CBasePropertyPage(L"InfoProp", lpunk, IDD_INFOPROPPAGE, IDS_INFOPROPPAGE_TITLE)
++	CBasePropertyPage(L"Frelio Video Renderer Information", lpunk, IDD_INFOPROPPAGE, IDS_INFOPROPPAGE_TITLE)
+ {
+ 	DLog(L"CVRInfoPPage()");
+ }
+diff --git a/Source/PropPage.h b/Source/PropPage.h
+index aae83c6..b53dfb7 100644
+--- a/Source/PropPage.h
++++ b/Source/PropPage.h
+@@ -24,7 +24,7 @@
+ 
+ // CVRMainPPage
+ 
+-class __declspec(uuid("DA46D181-07D6-441D-B314-019AEB10148A"))
++class __declspec(uuid("701EF6A6-7ACE-4820-820C-7E553EBB1DFE"))
+ 	CVRMainPPage : public CBasePropertyPage, public CWindow
+ {
+ 	CComQIPtr<IVideoRenderer> m_pVideoRenderer;
+@@ -64,7 +64,7 @@ private:
+ 
+ // CVRInfoPPage
+ 
+-class __declspec(uuid("D697132B-FCA4-4401-8869-D3B39D0750DB"))
++class __declspec(uuid("56837BB8-7DAA-4B24-BEE1-5487A7C744A3"))
+ 	CVRInfoPPage : public CBasePropertyPage, public CWindow
+ {
+ 	HFONT m_hMonoFont = nullptr;
+diff --git a/Source/SurfaceAbi.h b/Source/SurfaceAbi.h
+index 07e4fb2..4290a53 100644
+--- a/Source/SurfaceAbi.h
++++ b/Source/SurfaceAbi.h
+@@ -22,7 +22,12 @@ using ReadFn = int (__stdcall *)(INT64, void*, int, INT64);
+ 
+ inline bool enabled(const wchar_t *key) {
+     wchar_t value[2]{};
+-    return GetEnvironmentVariableW(key, value, 2) == 1 && value[0] == L'1';
++    const auto len = GetEnvironmentVariableW(key, value, 2);
++    if (len || GetLastError() != ERROR_ENVVAR_NOT_FOUND) return len == 1 && value[0] == L'1';
++    // Only this renderer opts into these paths. Explicit 0 always disables.
++    return !wcscmp(key, L"FRELIO_GPU_EARLY") || !wcscmp(key, L"FRELIO_GPU_PRIO") ||
++           !wcscmp(key, L"FRELIO_MPC_FLIP") || !wcscmp(key, L"FRELIO_MPC_TIMING") ||
++           !wcscmp(key, L"FRELIO_MPC_PRECISE") || !wcscmp(key, L"FRELIO_MPC_PULSE");
+ }
+ 
+ class Module {
+diff --git a/Source/VideoRenderer.cpp b/Source/VideoRenderer.cpp
+index 3151628..3b61893 100644
+--- a/Source/VideoRenderer.cpp
++++ b/Source/VideoRenderer.cpp
+@@ -33,7 +33,7 @@
+ 
+ #define WM_SWITCH_FULLSCREEN (WM_APP + 0x1000)
+ 
+-#define OPT_REGKEY_VIDEORENDERER           L"Software\\MPC-BE Filters\\MPC Video Renderer"
++#define OPT_REGKEY_VIDEORENDERER           L"Software\\Frelio\\Video Renderer"
+ #define OPT_UseD3D11                       L"UseD3D11"
+ #define OPT_ShowStatistics                 L"ShowStatistics"
+ #define OPT_ResizeStatistics               L"ResizeStatistics"
+@@ -70,10 +70,10 @@
+ #define OPT_DisplayNits                    L"DisplayNits"
+ 
+ static std::atomic_int g_nInstance = 0;
+-static const wchar_t g_szClassName[] = L"VRWindow";
++static const wchar_t g_szClassName[] = L"FrelioVideoRendererWindow";
+ 
+-LPCWSTR g_pszOldParentWndProc = L"OldParentWndProc";
+-LPCWSTR g_pszThis = L"This";
++LPCWSTR g_pszOldParentWndProc = L"FrelioVideoRenderer.OldParentWndProc";
++LPCWSTR g_pszThis = L"FrelioVideoRenderer.This";
+ 
+ static void RemoveParentWndProc(HWND hWnd)
+ {
+@@ -156,7 +156,7 @@ static LRESULT CALLBACK ParentWndProc(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM
+ //
+ 
+ CMpcVideoRenderer::CMpcVideoRenderer(LPUNKNOWN pUnk, HRESULT* phr)
+-	: CBaseVideoRenderer2(__uuidof(this), L"MPC Video Renderer", pUnk, phr)
++	: CBaseVideoRenderer2(__uuidof(this), L"Frelio Video Renderer", pUnk, phr)
+ {
+ 	DLog(L"CMpcVideoRenderer::CMpcVideoRenderer()");
+ 
+@@ -248,7 +248,7 @@ CMpcVideoRenderer::CMpcVideoRenderer(LPUNKNOWN pUnk, HRESULT* phr)
+ 			m_Sets.bDeintBlend = !!dw;
+ 		}
+ 		if (ERROR_SUCCESS == key.QueryDWORDValue(OPT_SwapEffect, dw)) {
+-			m_Sets.iSwapEffect = discard<int>(dw, SWAPEFFECT_Flip, SWAPEFFECT_Discard, SWAPEFFECT_Flip);
++			m_Sets.iSwapEffect = discard<int>(dw, SWAPEFFECT_Discard, SWAPEFFECT_Discard, SWAPEFFECT_Flip);
+ 		}
+ 		if (ERROR_SUCCESS == key.QueryDWORDValue(OPT_ExclusiveFullscreen, dw)) {
+ 			m_Sets.bExclusiveFS = !!dw;
+@@ -1777,7 +1777,7 @@ STDMETHODIMP CMpcVideoRenderer::GetString(LPCSTR field, LPWSTR* value, int* char
+ 	std::wstring str;
+ 
+ 	if (!strcmp(field, "name")) {
+-		str = L"MPC Video Renderer";
++		str = L"Frelio Video Renderer";
+ 	}
+ 	else if (!strcmp(field, "version")) {
+ 		str = _CRT_WIDE(VERSION_STR);
+diff --git a/Source/VideoRenderer.h b/Source/VideoRenderer.h
+index c740069..6a25815 100644
+--- a/Source/VideoRenderer.h
++++ b/Source/VideoRenderer.h
+@@ -74,7 +74,7 @@ const AMOVIESETUP_MEDIATYPE sudPinTypesIn[] = {
+ 
+ class CVideoRendererInputPin;
+ 
+-class __declspec(uuid("71F080AA-8661-4093-B15E-4F6903E77D0A"))
++class __declspec(uuid("719B1B65-4E5C-4D9A-9436-36D172590B2B"))
+ 	CMpcVideoRenderer
+ 	: public CBaseVideoRenderer2
+ 	, public IKsPropertySet
+diff --git a/Source/dllmain.cpp b/Source/dllmain.cpp
+index 5dfbc2e..faccd29 100644
+--- a/Source/dllmain.cpp
++++ b/Source/dllmain.cpp
+@@ -41,25 +41,64 @@ const AMOVIESETUP_PIN sudpPins[] = {
+ };
+ 
+ const AMOVIESETUP_FILTER sudFilter[] = {
+-	{&__uuidof(CMpcVideoRenderer), L"MPC Video Renderer", MERIT_DO_NOT_USE, (UINT)std::size(sudpPins), sudpPins, CLSID_LegacyAmFilterCategory},
++	{&__uuidof(CMpcVideoRenderer), L"Frelio Video Renderer", MERIT_DO_NOT_USE, (UINT)std::size(sudpPins), sudpPins, CLSID_LegacyAmFilterCategory},
+ };
+ 
+ CFactoryTemplate g_Templates[] = {
+ 	{sudFilter[0].strName, &__uuidof(CMpcVideoRenderer), CreateInstance<CMpcVideoRenderer>, nullptr, &sudFilter[0]},
+-	{L"MainProp", &__uuidof(CVRMainPPage), CreateInstance<CVRMainPPage>, nullptr, nullptr},
+-	{L"InfoProp", &__uuidof(CVRInfoPPage), CreateInstance<CVRInfoPPage>, nullptr, nullptr}
++	{L"Frelio Video Renderer Settings", &__uuidof(CVRMainPPage), CreateInstance<CVRMainPPage>, nullptr, nullptr},
++	{L"Frelio Video Renderer Information", &__uuidof(CVRInfoPPage), CreateInstance<CVRInfoPPage>, nullptr, nullptr}
+ };
+ 
+ int g_cTemplates = (int)std::size(g_Templates);
+ 
++// Serialize a repair and a concurrent uninstall. The CLSIDs are private to
++// Frelio, but the user may have moved a newer copy to another installation.
++static HRESULT UpdateRegistration(bool install)
++{
++	// BaseClasses uses MAX_PATH buffers. Never silently register a truncated path.
++	wchar_t path[MAX_PATH]{};
++	const DWORD length = GetModuleFileNameW(g_hInst, path, MAX_PATH);
++	if (!length) return HRESULT_FROM_WIN32(GetLastError());
++	if (length >= MAX_PATH) return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
++
++	ATL::CHandle mutex(CreateMutexW(nullptr, FALSE, L"Global\\FrelioVideoRenderer.719B1B65.Registration"));
++	if (!mutex) return HRESULT_FROM_WIN32(GetLastError());
++	const DWORD locked = WaitForSingleObject(mutex, 10000);
++	if (locked == WAIT_FAILED) return HRESULT_FROM_WIN32(GetLastError());
++	if (locked != WAIT_OBJECT_0 && locked != WAIT_ABANDONED) return HRESULT_FROM_WIN32(ERROR_BUSY);
++	struct Unlock {
++		HANDLE mutex;
++		~Unlock() { ReleaseMutex(mutex); }
++	} unlock{mutex};
++
++	if (!install) {
++		bool found = false;
++		for (const auto& entry : g_Templates) {
++			wchar_t guid[40]{}, key[80]{}, owner[MAX_PATH]{};
++			if (!StringFromGUID2(*entry.m_ClsID, guid, 40)) return E_FAIL;
++			swprintf_s(key, L"CLSID\\%s\\InprocServer32", guid);
++			DWORD size = sizeof(owner);
++			const auto error = RegGetValueW(HKEY_CLASSES_ROOT, key, nullptr, RRF_RT_REG_SZ, nullptr, owner, &size);
++			if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) continue;
++			if (error != ERROR_SUCCESS) return HRESULT_FROM_WIN32(error);
++			if (CompareStringOrdinal(path, -1, owner, -1, TRUE) != CSTR_EQUAL)
++				return HRESULT_FROM_WIN32(ERROR_NOT_OWNER);
++			found = true;
++		}
++		if (!found) return S_OK;
++	}
++	return AMovieDllRegisterServer2(install);
++}
++
+ STDAPI DllRegisterServer()
+ {
+-	return AMovieDllRegisterServer2(TRUE);
++	return UpdateRegistration(true);
+ }
+ 
+ STDAPI DllUnregisterServer()
+ {
+-	return AMovieDllRegisterServer2(FALSE);
++	return UpdateRegistration(false);
+ }
+ 
+ extern "C" BOOL WINAPI DllEntryPoint(HINSTANCE, ULONG, LPVOID);
+diff --git a/Source/res/MpcVideoRenderer.rc2 b/Source/res/MpcVideoRenderer.rc2
+index bb631c4..147edbc 100644
+--- a/Source/res/MpcVideoRenderer.rc2
++++ b/Source/res/MpcVideoRenderer.rc2
+@@ -125,18 +125,18 @@ BEGIN
+     BEGIN
+         BLOCK "040904b0"
+         BEGIN
+-            VALUE "CompanyName", "MPC-BE Team"
+-            VALUE "FileDescription", "MPC Video Renderer (Frelio experimental, external file)"
++            VALUE "CompanyName", "Frelio / MPC-BE Team"
++            VALUE "FileDescription", "Frelio Video Renderer"
+             VALUE "FileVersion", VERSION_STR
+-            VALUE "InternalName", "MpcVideoRenderer"
++            VALUE "InternalName", "FrelioVideoRenderer"
+             VALUE "LegalCopyright", "Copyright 2018-2026"
+ #ifdef _WIN64
+ 
+-            VALUE "OriginalFilename", "MpcVideoRenderer64.ax"
++            VALUE "OriginalFilename", "FrelioVideoRenderer64.ax"
+ #else
+-            VALUE "OriginalFilename", "MpcVideoRenderer.ax"
++            VALUE "OriginalFilename", "FrelioVideoRenderer.ax"
+ #endif
+-            VALUE "ProductName", "MPC Video Renderer"
++            VALUE "ProductName", "Frelio Video Renderer"
+             VALUE "ProductVersion", VERSION_STR
+         END
+     END

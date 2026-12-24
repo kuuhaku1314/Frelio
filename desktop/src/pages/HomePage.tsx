@@ -89,8 +89,10 @@ export function HomePage({
   onRegisterFilter,
 }: HomePageProps) {
   const { doc, config_error } = boot;
-  const filterReady = telemetry.filter_ready;
-  const filterNote = telemetry.filter_note;
+  const filterReady = telemetry.filter_ready && telemetry.renderer?.ready !== false;
+  const filterNote = telemetry.filter_ready && telemetry.renderer
+    ? telemetry.renderer.note
+    : telemetry.filter_note;
   const { activePlayer, snap } = getLivePlayback(telemetry);
 
   const pipelineOptions = [
@@ -240,7 +242,7 @@ export function HomePage({
             onClick={onRegisterFilter}
             className="shrink-0 rounded-lg bg-[#F4F4F5] px-3 py-1.5 text-[12px] font-medium text-[#111111] transition-colors hover:bg-white cursor-pointer"
           >
-            立即注册滤镜
+            {telemetry.renderer ? "注册滤镜与渲染器" : "立即注册滤镜"}
           </button>
         </div>
       )}
@@ -319,6 +321,29 @@ export function HomePage({
                 </span>
               )}
             </div>
+            {activePlayer === "PotPlayer" && (
+              <div className="flex flex-wrap items-center gap-x-5 gap-y-2 px-1 text-[12px] text-[#A1A1AA]">
+                <div className="flex items-center gap-2">
+                  视频渲染器
+                  <Badge tone={snap.fvr_active ? "emerald" : "neutral"}>
+                    {snap.renderer_name || "未确认"}
+                  </Badge>
+                </div>
+                <div className="flex items-center gap-2">
+                  画面交付
+                  <Badge tone={snap.delivery === "gpu" ? "emerald" : snap.delivery === "mixed" ? "blue" : "neutral"}>
+                    {snap.delivery === "gpu" ? "显存直通" : snap.delivery === "mixed" ? "显存直通 · 部分回传"
+                      : snap.delivery === "cpu" ? "普通交付" : "等待确认"}
+                  </Badge>
+                </div>
+              </div>
+            )}
+            {snap.delivery_note && (
+              <div role="status" className="flex items-center gap-2 text-[12px] text-[#F4CB81]">
+                <AlertTriangle size={14} className="shrink-0" />
+                <span>{snap.delivery_note}</span>
+              </div>
+            )}
           </div>
         )}
       </section>

@@ -1,0 +1,162 @@
+diff --git a/filter_common/src/filter.h b/filter_common/src/filter.h
+index 5fd1dc0..fb4a8c6 100644
+--- a/filter_common/src/filter.h
++++ b/filter_common/src/filter.h
+@@ -57,6 +57,7 @@ public:
+ 
+     constexpr auto GetInputFormat() const -> Format::VideoFormat { return _inputVideoFormat; }
+     constexpr auto GetOutputFormat() const -> Format::VideoFormat { return _outputVideoFormat; }
++    auto TerminalPin() const -> IPin * { return m_pOutput; }
+     auto ReloadScript(const std::filesystem::path &scriptPath) -> void;
+     constexpr auto GetVideoSourcePath() const -> const std::filesystem::path & { return _videoSourcePath; }
+     constexpr auto GetVideoFilterNames() const -> const std::vector<std::wstring> & { return _videoFilterNames; }
+diff --git a/vapoursynth_filter/src/frame_handler.cpp b/vapoursynth_filter/src/frame_handler.cpp
+index 6098b82..e943898 100644
+--- a/vapoursynth_filter/src/frame_handler.cpp
++++ b/vapoursynth_filter/src/frame_handler.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "constants.h"
+ #include "filter.h"
++#include "Terminal.h"
+ 
+ 
+ namespace SynthFilter {
+@@ -250,6 +251,7 @@ auto FrameHandler::EndFlush() -> void {
+     WaitForPendingOutputFrames();
+     {
+         const std::unique_lock outputLock(_outputMutex);
++        for (const auto &[id, pending] : _outputFrames) Terminal::release(pending.frame);
+         _outputFrames.clear();
+     }
+ 
+@@ -273,11 +275,12 @@ auto VS_CC FrameHandler::VpsGetFrameCallback(void *userData, const VSFrame *f, i
+     bool notifyFailure = false;
+     if (frameHandler->_isFlushing) {
+         frameHandler->_outputFrames.erase(n);
++        Terminal::release(f);
+         if (f) AVSF_VPS_API->freeFrame(f);
+     } else {
+         if (!f) {
+             const auto prevFrameIter = frameHandler->_outputFrames.find(n - 1);
+-            if (prevFrameIter != frameHandler->_outputFrames.end() && prevFrameIter->second.frame) {
++            if (!MainFrameServer::GetInstance().PackedDepth() && prevFrameIter != frameHandler->_outputFrames.end() && prevFrameIter->second.frame) {
+                 f = AVSF_VPS_API->addFrameRef(prevFrameIter->second.frame);
+                 Environment::GetInstance().Log(L"Fallback by reusing the previous frame");
+             }
+@@ -402,11 +405,22 @@ auto FrameHandler::PrepareOutputSample(ATL::CComPtr<IMediaSample> &outSample, in
+     // The script can change between negotiation and playback (e.g. a model
+     // was removed). Do not copy a different layout into the negotiated buffer.
+     if (_outputFailed) return false;
+-    if (outputFrameNb == 0 || _notifyChangedOutputMediaType) {
++    const int packed = MainFrameServer::GetInstance().PackedDepth();
++    if (packed || outputFrameNb == 0 || _notifyChangedOutputMediaType) {
+         const auto &expected = _filter._outputVideoFormat;
+         const auto width = AVSF_VPS_API->getFrameWidth(outputFrame, 0);
+-        const auto height = AVSF_VPS_API->getFrameHeight(outputFrame, 0);
+-        if (!vsh::isSameVideoFormat(&expected.videoInfo.format, AVSF_VPS_API->getVideoFrameFormat(outputFrame)) ||
++        const auto rows = AVSF_VPS_API->getFrameHeight(outputFrame, 0);
++        const int height = packed ? rows / 3 * 2 : rows;
++        const auto *actual = AVSF_VPS_API->getVideoFrameFormat(outputFrame);
++        const int bytes = packed == 10 ? 2 : 1;
++        const bool compatible = packed
++            ? actual->colorFamily == cfGray && actual->sampleType == stInteger && actual->bitsPerSample == bytes * 8
++              && rows > 0 && rows % 3 == 0 && width > 0 && width % 2 == 0
++              && height == std::abs(expected.bmi.biHeight) && expected.pixelFormat
++              && expected.pixelFormat->mediaSubtype == (packed == 10 ? MEDIASUBTYPE_P010 : MEDIASUBTYPE_NV12)
++              && int64_t(expected.bmi.biWidth) * bytes * rows <= outSample->GetSize()
++            : vsh::isSameVideoFormat(&expected.videoInfo.format, actual);
++        if (!compatible ||
+             width > expected.bmi.biWidth || height > std::abs(expected.bmi.biHeight) ||
+             (expected.videoInfo.width && width != expected.videoInfo.width) ||
+             (expected.videoInfo.height && height != expected.videoInfo.height) ||
+@@ -469,7 +483,19 @@ auto FrameHandler::PrepareOutputSample(ATL::CComPtr<IMediaSample> &outSample, in
+         }
+     }
+ 
+-    Format::WriteSample(_filter._outputVideoFormat, outputFrame, outputBuffer);
++    if (packed) {
++        const int pitch = _filter._outputVideoFormat.bmi.biWidth * (packed == 10 ? 2 : 1);
++        if (!Terminal::write(outputFrame, outSample, _filter.TerminalPin(), outputFrameNb, packed, outputBuffer, pitch)) {
++            Environment::GetInstance().Log(L"Frelio GPU output transfer failed for frame %d", outputFrameNb);
++            if (!_outputFailed.exchange(true)) {
++                _addInputSampleCv.notify_all();
++                _filter.NotifyEvent(EC_ERRORABORT, E_FAIL, 0);
++            }
++            return false;
++        }
++    } else {
++        Format::WriteSample(_filter._outputVideoFormat, outputFrame, outputBuffer);
++    }
+ 
+     if (const ATL::CComQIPtr<IMediaSideData> sideData(outSample); sideData != nullptr) {
+         const std::shared_lock lock(_sourceMutex);
+@@ -564,6 +590,7 @@ auto FrameHandler::WorkerProc() -> void {
+         bool sendEos = false;
+         {
+             const std::unique_lock uniqueOutputLock(_outputMutex);
++            Terminal::release(iter->second.frame);
+             _outputFrames.erase(iter);
+             if (_sendEosWhenEmpty && _outputFrames.empty()) {
+                 _sendEosWhenEmpty = false;
+diff --git a/vapoursynth_filter/src/frameserver.cpp b/vapoursynth_filter/src/frameserver.cpp
+index 4bb3206..b96e35a 100644
+--- a/vapoursynth_filter/src/frameserver.cpp
++++ b/vapoursynth_filter/src/frameserver.cpp
+@@ -5,6 +5,7 @@
+ #include "api.h"
+ #include "constants.h"
+ #include "filter.h"
++#include "Terminal.h"
+ 
+ 
+ namespace SynthFilter {
+@@ -136,6 +137,16 @@ auto FrameServerBase::ReloadScript(const AM_MEDIA_TYPE &mediaType, bool ignoreDi
+     VSMap *sourceInputs = AVSF_VPS_API->createMap();
+     AVSF_VPS_API->mapSetNode(sourceInputs, VPS_VAR_NAME_SOURCE_NODE, _sourceClip, 0);
+     AVSF_VPS_API->mapSetInt(sourceInputs, "VpsFilterIsProbe", filter == nullptr, maReplace);
++    _packedDepth = 0;
++    int offered = 0;
++    if (filter && Terminal::connects(filter->TerminalPin())) {
++        const auto fmt = filter->GetOutputFormat();
++        if (fmt.pixelFormat && fmt.pixelFormat->mediaSubtype == MEDIASUBTYPE_NV12) offered = 8;
++        if (fmt.pixelFormat && fmt.pixelFormat->mediaSubtype == MEDIASUBTYPE_P010) offered = 10;
++    }
++    AVSF_VPS_API->mapSetInt(sourceInputs, "VpsFilterPackedDepth", offered, maReplace);
++    AVSF_VPS_API->mapSetInt(sourceInputs, "VpsFilterPackedOutput", 0, maReplace);
++
+ 
+     if (filter == nullptr) {
+         AVSF_VPS_API->mapSetData(sourceInputs, VPS_VAR_NAME_SOURCE_PATH, nullptr, 0, dtUtf8, 0);
+@@ -166,6 +177,11 @@ auto FrameServerBase::ReloadScript(const AM_MEDIA_TYPE &mediaType, bool ignoreDi
+             if (AVSF_VPS_SCRIPT_API->getVariable(_vsScript, "VpsFilterSourceRadius", scriptOutputs) == 0) {
+                 _sourceRadius = std::max(0, AVSF_VPS_API->mapGetIntSaturated(scriptOutputs, "VpsFilterSourceRadius", 0, nullptr));
+             }
++            if (offered && _scriptClip && AVSF_VPS_SCRIPT_API->getVariable(_vsScript, "VpsFilterPackedOutput", scriptOutputs) == 0
++                && AVSF_VPS_API->mapGetIntSaturated(scriptOutputs, "VpsFilterPackedOutput", 0, nullptr) == offered) {
++                _packedDepth = offered;
++                Environment::GetInstance().Log(L"Frelio terminal output: %d-bit", offered);
++            }
+             AVSF_VPS_API->freeMap(scriptOutputs);
+         } else {
+             _errorString = AVSF_VPS_SCRIPT_API->getError(_vsScript);
+diff --git a/vapoursynth_filter/src/frameserver.h b/vapoursynth_filter/src/frameserver.h
+index fba095b..bb6d34e 100644
+--- a/vapoursynth_filter/src/frameserver.h
++++ b/vapoursynth_filter/src/frameserver.h
+@@ -75,6 +75,7 @@ protected:
+     VSNode *_scriptClip = nullptr;
+     REFERENCE_TIME _scriptAvgFrameDuration = 0;
+     std::atomic<int> _sourceRadius = 0;
++    int _packedDepth = 0;
+     std::string _errorString;
+ };
+ 
+@@ -88,6 +89,7 @@ public:
+     using FrameServerBase::StopScript;
+     constexpr auto LinkSynthFilter(const CSynthFilter *filter) -> void { _filter = filter; }
+     constexpr auto GetScriptClip() const -> VSNode * { return _scriptClip; }
++    constexpr auto PackedDepth() const -> int { return _packedDepth; }
+     constexpr auto GetSourceAvgFrameDuration() const -> REFERENCE_TIME { return _sourceAvgFrameDuration; }
+     constexpr auto GetSourceAvgFrameRate() const -> int { return _sourceAvgFrameRate; }
+     constexpr auto GetScriptAvgFrameDuration() const -> REFERENCE_TIME { return _scriptAvgFrameDuration; }

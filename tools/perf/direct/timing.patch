@@ -1,0 +1,50 @@
+diff --git a/Source/VideoRenderer.cpp b/Source/VideoRenderer.cpp
+index 2407d3c..3cea542 100644
+--- a/Source/VideoRenderer.cpp
++++ b/Source/VideoRenderer.cpp
+@@ -643,6 +643,9 @@ void CMpcVideoRenderer::UpdateDisplayInfo()
+ 	const bool fast = ret && !optOut && m_VideoProcessor->Type() == VP_DX11 && rate.Denominator
+ 		&& rate.Numerator >= 100ull * rate.Denominator;
+ 	m_highRefresh.store(fast, std::memory_order_relaxed);
++	const auto half = fast && frelio::enabled(L"FRELIO_MPC_TIMING")
++		? int((5000000ull * rate.Denominator + rate.Numerator / 2) / rate.Numerator) : 0;
++	m_halfRefreshTicks.store(half, std::memory_order_relaxed);
+ 
+ 	m_VideoProcessor->SetDisplayInfo(m_DisplayConfig, m_bPrimaryDisplay, m_bExclusiveScreen);
+ }
+diff --git a/Source/renbase2.cpp b/Source/renbase2.cpp
+index 6aff6d2..8bec936 100644
+--- a/Source/renbase2.cpp
++++ b/Source/renbase2.cpp
+@@ -499,6 +499,8 @@ HRESULT CBaseVideoRenderer2::ShouldDrawSampleNow(IMediaSample *pMediaSample,
+     // later than we think when the picture appears.  To compensate a bit
+     // we bias the media samples by -8mSec i.e. 80000 UNITs.
+     // We don't ever make a stream time negative (call it paranoia)
++    const auto half = HighRefresh(*ptrEnd - *ptrStart) && *ptrStart >= 80000
++        ? m_halfRefreshTicks.load(std::memory_order_relaxed) : 0;
+     if (*ptrStart>=80000) {
+         *ptrStart -= 80000;
+         *ptrEnd -= 80000;       // bias stop to to retain valid frame duration
+@@ -522,7 +524,9 @@ HRESULT CBaseVideoRenderer2::ShouldDrawSampleNow(IMediaSample *pMediaSample,
+     // may actually be late (or more likely early if there is a big time
+     // gap) by a very long time.
+     const int trTrueLate = TimeDiff(trRealStream - *ptrStart);
+-    const int trLate = trTrueLate;
++    // Keep the original 8 ms preparation deadline and statistics.
++    // Predict presentation lateness using half the current scan period.
++    const int trLate = half ? TimeDiff(trRealStream - *ptrStart + half - 80000) : trTrueLate;
+ 
+     // Send quality control messages upstream, measured against target
+     HRESULT hr = SendQuality(trLate, trRealStream);
+diff --git a/Source/renbase2.h b/Source/renbase2.h
+index a971d4c..913ec65 100644
+--- a/Source/renbase2.h
++++ b/Source/renbase2.h
+@@ -147,6 +147,7 @@ protected:
+ 
+ 	// Frelio experimental upload path. Published by the window thread.
+ 	std::atomic<bool> m_highRefresh{false};
++	std::atomic<int> m_halfRefreshTicks{0};
+ 
+ 	CFrameStats m_FrameStats; // Used to measure the frame rate of the input video
+ 	CDrawStats  m_DrawStats;  // Used to measure the frame rate of the input video

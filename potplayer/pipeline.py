@@ -23,7 +23,7 @@ from animejanai import render_slots
 from engine import INFERENCE, MODELS, NVIDIA_VFG, RIFE, USERDATA, atomic_text, backend_issue, cuda_device, model_path, native_model_dirs
 from policy import (
     DEFAULTS, DEFAULT_VFG_MODE, DEFAULT_VSR_SOURCE, MAX_SLOT_MODELS, MODEL_NODES, RULE_BIT_DEPTHS,
-    VSR_NODE_LABELS, Plan, Stage, nodes_for_player, resolve_model, resolve_rife, rife_filename, rife_ratio,
+    VFG_PARALLEL_MODES, VSR_NODE_LABELS, Plan, Stage, nodes_for_player, resolve_model, resolve_rife, rife_filename, rife_ratio,
     select_pipeline, vsr_default_quality,
 )
 from potplayer.config import read_document, read_settings
@@ -60,13 +60,15 @@ def graph_model_dirs(stages, paths):
 
 
 class Runner:
-    def __init__(self, document, base, settings=None, *, probe=False):
+    def __init__(self, document, base, settings=None, *, probe=False, packed=0):
         self.document = document
         self.base = base
         self.settings = settings or read_settings()
         self.reuse_duplicates = self.settings.get("reuse_duplicates", DEFAULTS["reuse_duplicates"])
         self.core = vs.core
         self.probe = probe
+        self.gpu_delivery = self.settings.get("gpu_delivery", DEFAULTS["gpu_delivery"])
+        self.packed = packed if not probe and self.gpu_delivery else 0
         self.device = None
         self.log_id = uuid.uuid4().hex[:12]
 
@@ -167,7 +169,7 @@ class Runner:
         stage.update(output=clip_info(output), device={"ordinal": device.ordinal, "name": device.name}, log=log.name)
         return output, stage
 
-    def native(self, clip, motion, model_nodes, refresh, index):
+    def native(self, clip, motion, model_nodes, refresh, index, *, terminal=False, share=False):
         before = clip_info(clip)
         ratio = rife_ratio(motion, float(clip.fps), refresh) if motion else Fraction(1)
         if not model_nodes and ratio == 1:
@@ -270,12 +272,27 @@ class Runner:
         if use_vfg or temporal_radius:
             options["probe"] = self.probe
         source = self.detect_cuts(clip, scene) if ratio != 1 else clip
+        packed = terminal and not model_nodes and ratio > 1 and self.packed == clip.format.bits_per_sample
+        if packed:
+            options["packed"] = 5
+            if use_vfg:
+                parallel = self.settings.get("vfg_parallel", DEFAULTS["vfg_parallel"])
+                options["vfg_parallel"] = VFG_PARALLEL_MODES[parallel]
+                stage["vfg_parallel"] = parallel
+        if share and os.getenv("FRELIO_SURFACES", "1" if self.packed == clip.format.bits_per_sample else "0") == "1":
+            options["share_output"] = 1
         try:
             output = self.native_plugin().Native(source, **options)
         except (vs.Error, OSError, AttributeError) as error:
             stage.update(backend="unavailable", error=str(error), log=log.name, preflight_blocked=True)
             return clip, stage
-        stage.update(output=clip_info(output), log=log.name)
+        if terminal and not model_nodes and ratio > 1:
+            stage["gpu_delivery"] = self.gpu_delivery
+        if packed:
+            stage["terminal_depth"] = self.packed
+            stage.update(output={**before, "fps": float(output.fps)}, log=log.name)
+        else:
+            stage.update(output=clip_info(output), log=log.name)
         return output, stage
 
     def shader(self, clip, spec):
@@ -342,7 +359,11 @@ class Runner:
                         end += 1
                 if motion and any(node["node"] == "temporalfix" for node in nodes[start:end]):
                     end = start
-                clip, stage = self.native(clip, motion, nodes[start:end], refresh, i)
+                next_motion = end < len(nodes) and nodes[end]["node"] in {"rife", "vfg"}
+                if next_motion and os.getenv("FRELIO_SURFACES") != "1":
+                    next_motion = end + 1 == len(nodes) and rife_ratio(nodes[end], float(clip.fps), refresh) > 1
+                clip, stage = self.native(clip, motion, nodes[start:end], refresh, i,
+                                          terminal=end == len(nodes), share=next_motion)
                 if stage and stage.get("error") and end - i > 1:
                     # One unavailable backend or missing model should not disable its neighbours.
                     for index in range(i, end):
@@ -393,7 +414,7 @@ class Runner:
             "profile": profile_id,
             "reason": reason,
             "input": clip_info(original),
-            "output": clip_info(clip),
+            "output": stages[-1]["output"] if stages and stages[-1].get("terminal_depth") else clip_info(clip),
             "refresh": refresh,
             "stages": stages,
             "source_radius": source_radius,
@@ -402,7 +423,7 @@ class Runner:
         }
 
 
-def run(clip, refresh=60.0, config=None, profile=None, *, probe=False):
+def run(clip, refresh=60.0, config=None, profile=None, *, probe=False, packed=0):
     try:
         doc = read_document(config)
     except (OSError, ValueError, TypeError, AttributeError, KeyError, OverflowError) as error:
@@ -414,4 +435,4 @@ def run(clip, refresh=60.0, config=None, profile=None, *, probe=False):
             "source_radius": 0, "pass_through": True, "disconnect": True,
         }
     base = Path(config).parent if config else HERE
-    return Runner(doc, base, probe=probe).build(clip, refresh, profile)
+    return Runner(doc, base, probe=probe, packed=packed).build(clip, refresh, profile)

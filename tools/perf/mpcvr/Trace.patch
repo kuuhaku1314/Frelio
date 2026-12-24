@@ -1,0 +1,715 @@
+diff --git a/Source/D3D11VP.cpp b/Source/D3D11VP.cpp
+index 8330a64..c5965a2 100644
+--- a/Source/D3D11VP.cpp
++++ b/Source/D3D11VP.cpp
+@@ -19,6 +19,7 @@
+ */
+ 
+ #include "stdafx.h"
++#include "FrelioLab.h"
+ #include <cmath>
+ #include "Helper.h"
+ #include "DX11Helper.h"
+@@ -415,7 +416,8 @@ HRESULT CD3D11VP::InitInputTextures(ID3D11Device* pDevice)
+ 	if (m_bUseFutureFrames) {
+ 		referenceFrames += m_RateConvCaps.FutureFrames;
+ 	}
+-	m_VideoTextures.Resize(referenceFrames);
++	if (!m_RateConvCaps.PastFrames&&!m_RateConvCaps.FutureFrames&&vrp::cfg().vps)referenceFrames=std::clamp(vrp::cfg().vps,1,5);
++    m_VideoTextures.Resize(referenceFrames);
+ 	m_VideoInputData.Resize(referenceFrames);
+ 
+ 	HRESULT hr = E_NOT_VALID_STATE;
+diff --git a/Source/DX11VideoProcessor.cpp b/Source/DX11VideoProcessor.cpp
+index 6a13773..60ff48d 100644
+--- a/Source/DX11VideoProcessor.cpp
++++ b/Source/DX11VideoProcessor.cpp
+@@ -19,6 +19,7 @@
+ */
+ 
+ #include "stdafx.h"
++#include "FrelioLab.h"
+ #include <uuids.h>
+ #include <Mferror.h>
+ #include <Mfidl.h>
+@@ -386,6 +387,7 @@ CDX11VideoProcessor::CDX11VideoProcessor(CMpcVideoRenderer* pFilter, const Setti
+ 	m_iResizeStats         = config.iResizeStats;
+ 	m_iTexFormat           = config.iTexFormat;
+ 	m_VPFormats            = config.VPFmts;
++    if(vrp::cfg().sh)m_VPFormats.bNV12=m_VPFormats.bP01x=false;
+ 	m_iVPDeinterlacing     = config.iVPDeinterlacing;
+ 	m_bDeintDouble         = config.bDeintDouble;
+ 	m_bVPScaling           = config.bVPScaling;
+@@ -663,6 +665,7 @@ bool CDX11VideoProcessor::Initialized()
+ void CDX11VideoProcessor::ReleaseVP()
+ {
+ 	DLog(L"CDX11VideoProcessor::ReleaseVP()");
++    for(auto& t:m_labUpload)t.Release();
+ 
+ 	m_pFilter->ResetStreamingTimes2();
+ 	m_RenderStats.Reset();
+@@ -692,6 +695,7 @@ void CDX11VideoProcessor::ReleaseVP()
+ void CDX11VideoProcessor::ReleaseDevice()
+ {
+ 	DLog(L"CDX11VideoProcessor::ReleaseDevice()");
++    m_lab.clear();
+ 
+ 	ReleaseVP();
+ 	m_D3D11VP.ReleaseVideoDevice();
+@@ -1227,10 +1231,10 @@ HRESULT CDX11VideoProcessor::MemCopyToTexSrcVideo(const BYTE* srcData, const int
+ 	D3D11_MAPPED_SUBRESOURCE mappedResource = {};
+ 
+ 	if (m_TexSrcVideo.pTexture2) {
+-		hr = m_pDeviceContext->Map(m_TexSrcVideo.pTexture, 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedResource);
++		VRP_TIMED(map, hr = m_pDeviceContext->Map(m_TexSrcVideo.pTexture, 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedResource));
+ 		if (SUCCEEDED(hr)) {
+ 			m_pCopyPlaneFn(m_srcHeight, (BYTE*)mappedResource.pData, mappedResource.RowPitch, srcData, srcPitch);
+-			m_pDeviceContext->Unmap(m_TexSrcVideo.pTexture, 0);
++			VRP_TIMED(unmap, m_pDeviceContext->Unmap(m_TexSrcVideo.pTexture, 0));
+ 
+ 			hr = m_pDeviceContext->Map(m_TexSrcVideo.pTexture2, 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedResource);
+ 			if (SUCCEEDED(hr)) {
+@@ -1251,11 +1255,11 @@ HRESULT CDX11VideoProcessor::MemCopyToTexSrcVideo(const BYTE* srcData, const int
+ 			}
+ 		}
+ 	} else {
+-		hr = m_pDeviceContext->Map(m_TexSrcVideo.pTexture, 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedResource);
++		VRP_TIMED(map, hr = m_pDeviceContext->Map(m_TexSrcVideo.pTexture, 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedResource));
+ 		if (SUCCEEDED(hr)) {
+ 			const BYTE* src = (srcPitch < 0) ? srcData + srcPitch * (1 - (int)m_srcLines) : srcData;
+-			m_pCopyPlaneFn(m_srcLines, (BYTE*)mappedResource.pData, mappedResource.RowPitch, src, srcPitch);
+-			m_pDeviceContext->Unmap(m_TexSrcVideo.pTexture, 0);
++			VRP_TIMED(write, m_pCopyPlaneFn(m_srcLines, (BYTE*)mappedResource.pData, mappedResource.RowPitch, src, srcPitch));
++			VRP_TIMED(unmap, m_pDeviceContext->Unmap(m_TexSrcVideo.pTexture, 0));
+ 		}
+ 	}
+ 
+@@ -1298,7 +1302,12 @@ HRESULT CDX11VideoProcessor::SetDevice(ID3D11Device *pDevice, ID3D11DeviceContex
+ 	}
+ 
+ 	CComPtr<IDXGIAdapter> pDXGIAdapter;
+-	hr = pDXGIDevice->GetAdapter(&pDXGIAdapter);
++	if(vrp::cfg().priority) pDXGIDevice->SetGPUThreadPriority(std::clamp(vrp::cfg().priority,-2,4));
++    if(vrp::cfg().latency){
++        CComQIPtr<IDXGIDevice1> ll(pDXGIDevice);
++        if(ll)ll->SetMaximumFrameLatency(std::clamp(vrp::cfg().latency,1,4));
++    }
++    hr = pDXGIDevice->GetAdapter(&pDXGIAdapter);
+ 	if (FAILED(hr)) {
+ 		DLog(L"CDX11VideoProcessor::SetDevice() : GetAdapter(IDXGIAdapter) failed with error {}", HR2Str(hr));
+ 		ReleaseDevice();
+@@ -1509,6 +1518,10 @@ HRESULT CDX11VideoProcessor::InitSwapChain(bool bWindowChanged)
+ 		} else { // SWAPEFFECT_Discard or Windows 7
+ 			desc1.BufferCount = 1;
+ 			desc1.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
++             if(vrp::cfg().flip){
++                desc1.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD;
++                desc1.BufferCount=std::clamp(vrp::cfg().buffers,2,4);
++             }else if(vrp::cfg().buffers) desc1.BufferCount=std::clamp(vrp::cfg().buffers,1,3);
+ 		}
+ 		desc1.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+ 
+@@ -1538,6 +1551,10 @@ HRESULT CDX11VideoProcessor::InitSwapChain(bool bWindowChanged)
+ 		} else { // SWAPEFFECT_Discard or Windows 7
+ 			desc1.BufferCount = 1;
+ 			desc1.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
++             if(vrp::cfg().flip){
++                desc1.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD;
++                desc1.BufferCount=std::clamp(vrp::cfg().buffers,2,4);
++             }else if(vrp::cfg().buffers) desc1.BufferCount=std::clamp(vrp::cfg().buffers,1,3);
+ 		}
+ 		desc1.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+ 
+@@ -2192,7 +2209,23 @@ HRESULT CDX11VideoProcessor::ProcessSample(IMediaSample* pSample)
+ 	m_rtStart = rtStart;
+ 	CRefTime rtClock(rtStart);
+ 
+-	HRESULT hr = CopySample(pSample);
++	if(vrp::active&&m_pDXGISwapChain1&&vrp::logger().stats){
++        CComQIPtr<IDXGIDevice1> dxgi(m_pDevice);
++        DXGI_SWAP_CHAIN_DESC1 desc{};
++        if(SUCCEEDED(m_pDXGISwapChain1->GetDesc1(&desc)))VRP_SET(flipActual,desc.SwapEffect);
++        UINT l=0;INT pr=0;
++        if(dxgi){dxgi->GetMaximumFrameLatency(&l);dxgi->GetGPUThreadPriority(&pr);}
++        VRP_SET(priority,pr);VRP_SET(latency,l);
++    }
++    VRP_SET(videoW,m_videoRect.Width()); VRP_SET(videoH,m_videoRect.Height());
++    VRP_SET(winW,m_windowRect.Width()); VRP_SET(winH,m_windowRect.Height());
++    VRP_SET(renderPts,rtStart);
++    m_lab.begin(m_pDevice,m_pDeviceContext);
++    auto copyStart=vrp::now();
++    HRESULT hr = CopySample(pSample);
++    if(vrp::high() && vrp::cfg().flush==2) VRP_TIMED(fence,m_pDeviceContext->Flush());
++    m_lab.mark(m_pDeviceContext,1);
++    VRP_SET(copy,vrp::micros(vrp::now()-copyStart));VRP_SET(half,m_uHalfRefreshPeriodMs);VRP_SET(hw,m_D3D11VP.IsReady());
+ 	if (FAILED(hr)) {
+ 		m_RenderStats.failed++;
+ 		return hr;
+@@ -2200,12 +2233,14 @@ HRESULT CDX11VideoProcessor::ProcessSample(IMediaSample* pSample)
+ 
+ 	// always Render(1) a frame after CopySample()
+ 	hr = Render(1, rtStart);
++    m_lab.end(m_pDeviceContext);
+ 	m_pFilter->m_DrawStats.Add(GetPreciseTick());
+ 	if (m_pFilter->m_filterState == State_Running) {
+ 		m_pFilter->StreamTime(rtClock);
+ 	}
+ 
+ 	m_RenderStats.syncoffset = rtClock - rtStart;
++    VRP_SET(sync,m_RenderStats.syncoffset);
+ 
+ 	int so = (int)std::clamp(m_RenderStats.syncoffset, -UNITS, UNITS);
+ #if SYNC_OFFSET_EX
+@@ -2228,6 +2263,7 @@ HRESULT CDX11VideoProcessor::ProcessSample(IMediaSample* pSample)
+ 		}
+ 
+ 		m_RenderStats.syncoffset = rtClock - rtStart;
++    VRP_SET(sync,m_RenderStats.syncoffset);
+ 
+ 		so = (int)std::clamp(m_RenderStats.syncoffset, -UNITS, UNITS);
+ #if SYNC_OFFSET_EX
+@@ -2628,10 +2664,42 @@ HRESULT CDX11VideoProcessor::CopySample(IMediaSample* pSample)
+ 		if (size >= abs(m_srcPitch) * (int)m_srcLines && S_OK == pSample->GetPointer(&data)) {
+ 			// do not use UpdateSubresource for D3D11 VP here
+ 			// because it can cause green screens and freezes on some configurations
+-			hr = MemCopyToTexSrcVideo(data, m_srcPitch);
++			const int slots=vrp::active ? std::clamp(vrp::cfg().ring,0,4) : 0;
++            if (slots && m_D3D11VP.IsReady() && (m_srcDXGIFormat==DXGI_FORMAT_NV12||m_srcDXGIFormat==DXGI_FORMAT_P010)&&m_srcPitch>0) {
++                auto& item=m_labUpload[(m_labIdx++)%slots];
++                D3D11_TEXTURE2D_DESC td{};
++                m_TexSrcVideo.pTexture->GetDesc(&td);
++                const bool staging=vrp::cfg().staging!=0;
++                if(staging){
++                    td.Usage=D3D11_USAGE_STAGING;
++                    td.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;
++                    td.BindFlags=td.MiscFlags=0;
++                }
++                if(item){
++                    D3D11_TEXTURE2D_DESC info{};
++                    item->GetDesc(&info);
++                    if(info.Width!=td.Width||info.Height!=td.Height||info.Format!=td.Format)item.Release();
++                }
++                if(!item)hr=m_pDevice->CreateTexture2D(&td,nullptr,&item);
++                if(item){
++                    D3D11_MAPPED_SUBRESOURCE view{};
++                    VRP_TIMED(map,hr=m_pDeviceContext->Map(item,0,staging?D3D11_MAP_WRITE:D3D11_MAP_WRITE_DISCARD,staging?D3D11_MAP_FLAG_DO_NOT_WAIT:0,&view));
++                    if(SUCCEEDED(hr)){
++                        VRP_TIMED(write,m_pCopyPlaneFn(m_srcLines,(BYTE*)view.pData,view.RowPitch,data,m_srcPitch));
++                        VRP_TIMED(unmap,m_pDeviceContext->Unmap(item,0));
++                        VRP_TIMED(cpVP,m_pDeviceContext->CopyResource(m_D3D11VP.GetNextInputTexture(m_SampleFormat),item));
++                        VRP_SET(reserved,slots);
++                        VRP_SET(upl,1);
++                    }
++                }
++            }
++            if(!vrp::active||!vrp::active->reserved){
++            VRP_TIMED(memcp, hr = MemCopyToTexSrcVideo(data, m_srcPitch));
++                VRP_SET(upl,2);
+ 			if (m_D3D11VP.IsReady()) {
+ 				// ID3D11VideoProcessor does not use textures with D3D11_CPU_ACCESS_WRITE flag
+-				m_pDeviceContext->CopyResource(m_D3D11VP.GetNextInputTexture(m_SampleFormat), m_TexSrcVideo.pTexture);
++				VRP_TIMED(cpVP, m_pDeviceContext->CopyResource(m_D3D11VP.GetNextInputTexture(m_SampleFormat), m_TexSrcVideo.pTexture));
++            }
+ 			}
+ 		}
+ 	}
+@@ -2655,13 +2723,16 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
+ 	}
+ 
+ 	CComPtr<ID3D11Texture2D> pBackBuffer;
+-	HRESULT hr = m_pDXGISwapChain1->GetBuffer(0, IID_PPV_ARGS(&pBackBuffer));
++	auto backStart=vrp::now();
++    HRESULT hr = m_pDXGISwapChain1->GetBuffer(0, IID_PPV_ARGS(&pBackBuffer));
+ 	if (FAILED(hr)) {
+ 		DLog(L"CDX11VideoProcessor::Render() : GetBuffer() failed with error {}", HR2Str(hr));
+ 		return hr;
+ 	}
+ 
+-	uint64_t tick1 = GetPreciseTick();
++	VRP_SET(getBack,vrp::micros(vrp::now()-backStart));
++    const auto paintStart=vrp::now();
++    uint64_t tick1 = GetPreciseTick();
+ 
+ 	if (!m_windowRect.IsRectEmpty()) {
+ 		// fill the BackBuffer with black
+@@ -2776,7 +2847,7 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
+ 	}
+ 
+ 	if (!m_renderRect.IsRectEmpty()) {
+-		hr = Process(pBackBuffer, m_srcRect, m_videoRect, m_FieldDrawn == 2);
++		VRP_TIMED(process, hr = Process(pBackBuffer, m_srcRect, m_videoRect, m_FieldDrawn == 2));
+ 	}
+ 
+ 	if (!m_pPSHalfOUtoInterlace) {
+@@ -2837,6 +2908,9 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
+ 
+ 	uint64_t tick3 = GetPreciseTick();
+ 	m_RenderStats.paintticks = tick3 - tick1;
++    VRP_SET(paint,vrp::micros(vrp::now()-paintStart));
++    if(vrp::high() && vrp::cfg().flush==3)VRP_TIMED(fence,m_pDeviceContext->Flush());
++    m_lab.mark(m_pDeviceContext,2); m_lab.end(m_pDeviceContext);
+ 
+ 	if (m_bVBlankBeforePresent && m_pDXGIOutput) {
+ 		hr = m_pDXGIOutput->WaitForVBlank();
+@@ -2844,11 +2918,14 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
+ 	}
+ 
+ 	if (m_bAdjustPresentTime) {
+-		SyncFrameToStreamTime(frameStartTime);
++		if(vrp::high() && vrp::cfg().flush==1) VRP_TIMED(fence,m_pDeviceContext->Flush());
++        VRP_TIMED(adjust, SyncFrameToStreamTime(frameStartTime));
+ 	}
+ 
+ 	g_bPresent = true;
+-	hr = m_pDXGISwapChain1->Present(1, 0);
++	VRP_SET(presentStart,vrp::now());
++    hr = m_pDXGISwapChain1->Present(vrp::high() && !vrp::cfg().vsync ? 0:1, 0);
++    vrp::stats(m_pDXGISwapChain1,hr);
+ 	g_bPresent = false;
+ 	DLogIf(FAILED(hr), L"CDX11VideoProcessor::Render() : Present() failed with error {}", HR2Str(hr));
+ 
+@@ -2904,7 +2981,9 @@ HRESULT CDX11VideoProcessor::FillBlack()
+ 	}
+ 
+ 	g_bPresent = true;
+-	hr = m_pDXGISwapChain1->Present(1, 0);
++	VRP_SET(presentStart,vrp::now());
++    hr = m_pDXGISwapChain1->Present(vrp::high() && !vrp::cfg().vsync ? 0:1, 0);
++    vrp::stats(m_pDXGISwapChain1,hr);
+ 	g_bPresent = false;
+ 	DLogIf(FAILED(hr), L"CDX11VideoProcessor::FillBlack() : Present() failed with error {}", HR2Str(hr));
+ 
+@@ -3086,7 +3165,7 @@ HRESULT CDX11VideoProcessor::D3D11VPPass(ID3D11Texture2D* pRenderTarget, const C
+ {
+ 	HRESULT hr = m_D3D11VP.SetRectangles(srcRect, dstRect);
+ 
+-	hr = m_D3D11VP.Process(pRenderTarget, m_SampleFormat, second);
++	VRP_TIMED(vp, hr = m_D3D11VP.Process(pRenderTarget, m_SampleFormat, second));
+ 	if (FAILED(hr)) {
+ 		DLog(L"CDX11VideoProcessor::ProcessD3D11() : m_D3D11VP.Process() failed with error {}", HR2Str(hr));
+ 	}
+@@ -3896,6 +3975,7 @@ void CDX11VideoProcessor::Configure(const Settings_t& config)
+ 		changeVP = config.VPFmts.bOther != m_VPFormats.bOther;
+ 	}
+ 	m_VPFormats = config.VPFmts;
++    if(vrp::cfg().sh)m_VPFormats.bNV12=m_VPFormats.bP01x=false;
+ 
+ 	if (config.iVPDeinterlacing != m_iVPDeinterlacing) {
+ 		m_iVPDeinterlacing = config.iVPDeinterlacing;
+diff --git a/Source/DX11VideoProcessor.h b/Source/DX11VideoProcessor.h
+index 6cf5426..f558433 100644
+--- a/Source/DX11VideoProcessor.h
++++ b/Source/DX11VideoProcessor.h
+@@ -31,6 +31,7 @@
+ #include "D3DUtil/D3D11Font.h"
+ #include "D3DUtil/D3D11Geometry.h"
+ #include "VideoProcessor.h"
++#include "GpuTimes.h"
+ #include "SubPic/DX11SubPic.h"
+ 
+ #include <atomic>
+@@ -48,6 +49,9 @@ private:
+ 	// Direct3D 11
+ 	CComPtr<ID3D11Device1>        m_pDevice;
+ 	CComPtr<ID3D11DeviceContext1> m_pDeviceContext;
++    vrp::GpuTimes m_lab;
++    CComPtr<ID3D11Texture2D> m_labUpload[4];
++    unsigned m_labIdx=0;
+ 	CComPtr<ID3D11SamplerState>   m_pSamplerPoint;
+ 	CComPtr<ID3D11SamplerState>   m_pSamplerLinear;
+ 	CComPtr<ID3D11SamplerState>   m_pSamplerDither;
+diff --git a/Source/FrelioLab.h b/Source/FrelioLab.h
+new file mode 100644
+index 0000000..d574165
+--- /dev/null
++++ b/Source/FrelioLab.h
+@@ -0,0 +1,118 @@
++// Frelio research only. No changes to counters, samples or quality handling.
++#pragma once
++#include <cstdio>
++#include <cstdint>
++#include <cstring>
++#include <dxgi1_2.h>
++namespace vrp {
++using tick = long long;
++inline tick now(){ LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
++inline tick freq(){ static tick f=[](){LARGE_INTEGER n; QueryPerformanceFrequency(&n);return n.QuadPart;}(); return f; }
++inline tick micros(tick dt){return dt*1000000LL/freq();}
++inline int env(const wchar_t* key,int def=0) {
++    wchar_t value[24]{};
++    const auto n=GetEnvironmentVariableW(key,value,24);
++    return n && n<24 ? _wtoi(value) : def;
++}
++#define VRP_FIELDS(X) X(start) X(end) X(freq) X(tid) X(pts) X(duration) X(reftime) X(trLate) X(renderAvg) X(frameAvg) X(waitAvg) X(quality) X(qualityLate) X(qualityType) X(prop) X(scheduled) X(recvHr) X(draw) X(drop) X(prepare) X(wait) X(lock) X(copy) X(memcp) X(map) X(write) X(unmap) X(cpVP) X(paint) X(process) X(vp) X(getBack) X(adjust) X(present) X(presentStart) X(presentEnd) X(presentHr) X(calls) X(sync) X(half) X(refreshNum) X(refreshDen) X(hw) X(tex) X(flip) X(stHr) X(stId) X(stRefresh) X(stSyncRefresh) X(stSyncTime) X(lastId) X(reserved) X(gpuId) X(gpuStart) X(gpuCopy) X(gpuProcess) X(gpuEnd) X(gpuHz) X(gpuValid) X(cost) X(bias) X(fence) X(waitSlack) X(qSink) X(qSet) X(qSrc) X(qCall) X(qOut) X(qHr) X(qPeer) X(priority) X(latency) X(flipActual) X(renderPts) X(motion) X(flight) X(videoW) X(videoH) X(winW) X(winH) X(submit) X(prep) X(proc) X(clock) X(slot) X(timer) X(resync) X(when) X(upl) X(missed)
++struct Trace {
++#define VRP_MEMBER(k) tick k{};
++    VRP_FIELDS(VRP_MEMBER)
++#undef VRP_MEMBER
++};
++inline thread_local Trace* active=nullptr;
++struct Log {
++    FILE* fp{};
++    int stats=env(L"FRELIO_MPC_STATS");
++    unsigned count=0;
++    Log(){
++        wchar_t path[4096]{};
++        auto len=GetEnvironmentVariableW(L"FRELIO_MPC_TRACE",path,4096);
++        if(len>0 && len<4096 && !_wfopen_s(&fp,path,L"wb")){
++            setvbuf(fp,nullptr,_IOFBF,1024*128);
++#define VRP_NAME(k) #k ","
++            fputs(VRP_FIELDS(VRP_NAME) "seq\n",fp);
++#undef VRP_NAME
++        }
++    }
++    ~Log(){if(fp) fclose(fp);}
++    void submit(const Trace& t){
++        if(!fp)return;
++#define VRP_FMT(k) "%lld,"
++#define VRP_VAL(k) t.k,
++        fprintf(fp, VRP_FIELDS(VRP_FMT) "%u\n",VRP_FIELDS(VRP_VAL) ++count);
++#undef VRP_FMT
++#undef VRP_VAL
++        if(count%120==0)fflush(fp);
++    }
++};
++inline Log& logger(){static Log log;return log;}
++struct Settings {
++    int prep=env(L"FRELIO_MPC_PREP",-1); // us
++    int bias=env(L"FRELIO_MPC_BIAS",-1);
++    int adjust=env(L"FRELIO_MPC_ADJUST",-1);
++    int flush=env(L"FRELIO_MPC_FLUSH");
++    int priority=env(L"FRELIO_MPC_PRIORITY");
++    int latency=env(L"FRELIO_MPC_LATENCY");
++    int buffers=env(L"FRELIO_MPC_BUFFERS");
++    int flip=env(L"FRELIO_MPC_FLIP");
++    int gpu=env(L"FRELIO_MPC_GPU");
++    int ring=env(L"FRELIO_MPC_RING");
++    int vps=env(L"FRELIO_MPC_VPS");
++    int staging=env(L"FRELIO_MPC_STAGING");
++    int sh=env(L"FRELIO_MPC_SH");
++    int forcedRate=env(L"FRELIO_MPC_RATE");
++    int tight=env(L"FRELIO_MPC_TIGHT");
++    int clock=env(L"FRELIO_MPC_CLOCK");
++    int fifo=env(L"FRELIO_MPC_FIFO");
++    int vsync=env(L"FRELIO_MPC_VSYNC",1);
++    int pulse=env(L"FRELIO_MPC_PULSE");
++    int promote=env(L"FRELIO_MPC_PROMOTE");
++    int interval=env(L"FRELIO_MPC_INTERVAL");
++    int signal=env(L"FRELIO_MPC_SIGNAL");
++    int lead=env(L"FRELIO_MPC_LEAD");
++
++
++};
++inline const Settings& cfg(){static Settings val;return val;}
++inline int period(){
++    const auto *t=active;
++    return t && t->refreshNum>0&&t->refreshDen>0 ? int(10000000ll*t->refreshDen/t->refreshNum) : 0;
++}
++inline bool high(){
++    const auto p=period();
++    return p>0 && p<=100000 && active->duration>0 && active->duration<125000;
++}
++inline int offset(int val){
++    return val<0 ? 80000 : val==0 ? (std::min)(80000,period()/2) : val*10;
++}
++
++struct Scope {
++    Trace t;
++    Trace* prev=active;
++    Scope(IMediaSample* s){
++        active=&t;
++        t.start=now();t.freq=freq();t.tid=GetCurrentThreadId();
++        t.scheduled=t.stHr=-1;
++        REFERENCE_TIME start=0,stop=0;
++        if(s&&SUCCEEDED(s->GetTime(&start,&stop))){t.pts=start;t.duration=stop-start;}
++    }
++    ~Scope(){t.end=now();active=prev;logger().submit(t);}
++};
++inline void stats(IDXGISwapChain1* swap, HRESULT hr) {
++    const tick end=now();
++    if(!active)return;
++    auto& t=*active;
++    ++t.calls;t.presentEnd=end;t.present=micros(end-t.presentStart);t.presentHr=hr;
++    if(!logger().stats)return;
++    DXGI_FRAME_STATISTICS st{};
++    UINT id{};
++    if(SUCCEEDED(swap->GetLastPresentCount(&id))) t.lastId=id;
++    t.stHr=swap->GetFrameStatistics(&st);
++    t.stId=st.PresentCount;t.stRefresh=st.PresentRefreshCount;
++    t.stSyncRefresh=st.SyncRefreshCount;t.stSyncTime=st.SyncQPCTime.QuadPart;
++}
++#define VRP_SET(key,val) do {if(vrp::active)vrp::active->key=(val);} while(0)
++#define VRP_TIMED(key,code) do{auto mark=vrp::now();code; if(vrp::active)vrp::active->key+=vrp::micros(vrp::now()-mark);}while(0)
++}
++
+diff --git a/Source/GpuTimes.h b/Source/GpuTimes.h
+new file mode 100644
+index 0000000..20f1497
+--- /dev/null
++++ b/Source/GpuTimes.h
+@@ -0,0 +1,64 @@
++#pragma once
++#include <d3d11.h>
++#include "FrelioLab.h"
++namespace vrp {
++class GpuTimes {
++    struct Slot {
++        CComPtr<ID3D11Query> disjoint;
++        CComPtr<ID3D11Query> times[4];
++        tick id=0;
++        bool issued=false;
++    };
++    Slot ring[12];
++    unsigned next=0;
++    bool engaged=false;
++public:
++    void clear(){
++        for(auto& item:ring){
++            item.disjoint.Release();for(auto& t:item.times)t.Release();
++            item.issued=false;
++        }
++        next=0;
++        engaged=false;
++    }
++    void begin(ID3D11Device* d,ID3D11DeviceContext* ctx){
++        if(!cfg().gpu||!active||!d||!ctx)return;
++        auto& item=ring[next];
++        engaged=false;
++        if(!item.disjoint){
++            D3D11_QUERY_DESC desc{D3D11_QUERY_TIMESTAMP_DISJOINT,0};
++            if(FAILED(d->CreateQuery(&desc,&item.disjoint)))return;
++            desc.Query=D3D11_QUERY_TIMESTAMP;
++            for(auto& t:item.times)if(FAILED(d->CreateQuery(&desc,&t))){clear();return;}
++        }
++        if(item.issued){
++            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT info{};
++            constexpr UINT flags=D3D11_ASYNC_GETDATA_DONOTFLUSH;
++            auto code=ctx->GetData(item.disjoint,&info,sizeof(info),flags);
++            if(code==S_FALSE){VRP_SET(gpuValid,-2);return;}
++            bool ok=code==S_OK&&!info.Disjoint&&info.Frequency;
++            UINT64 ts[4]{};
++            for(int i=0;i<4&&ok;i++)ok=ctx->GetData(item.times[i],&ts[i],sizeof(ts[i]),flags)==S_OK;
++            VRP_SET(gpuId,item.id);VRP_SET(gpuHz,info.Frequency);VRP_SET(gpuValid,ok?1:-1);
++            VRP_SET(gpuStart,ts[0]);VRP_SET(gpuCopy,ts[1]);VRP_SET(gpuProcess,ts[2]);VRP_SET(gpuEnd,ts[3]);
++        }
++        item.id=active->start;
++        engaged=true;
++        ctx->Begin(item.disjoint);
++        ctx->End(item.times[0]);
++    }
++    void mark(ID3D11DeviceContext* ctx, int i){
++        if(engaged)ctx->End(ring[next].times[i]);
++    }
++    void end(ID3D11DeviceContext* ctx){
++        if(!engaged)return;
++        auto& item=ring[next];
++        ctx->End(item.times[3]);
++        ctx->End(item.disjoint);
++        item.issued=true;
++        next=(next+1)%12;
++        engaged=false;
++    }
++};
++}
++
+diff --git a/Source/VideoProcessor.cpp b/Source/VideoProcessor.cpp
+index 7393947..bac2058 100644
+--- a/Source/VideoProcessor.cpp
++++ b/Source/VideoProcessor.cpp
+@@ -19,6 +19,7 @@
+  */
+ 
+ #include "stdafx.h"
++#include "FrelioLab.h"
+ 
+ #include <Mferror.h>
+ #include "Helper.h"
+@@ -259,7 +260,9 @@ void CVideoProcessor::SyncFrameToStreamTime(const REFERENCE_TIME frameStartTime)
+ {
+ 	if (m_pFilter->m_filterState == State_Running && frameStartTime != INVALID_TIME) {
+ 		if (SUCCEEDED(m_pFilter->StreamTime(m_streamTime)) && frameStartTime > m_streamTime) {
+-			const auto sleepTime = (frameStartTime - m_streamTime) / 10000LL - m_uHalfRefreshPeriodMs;
++			const auto lead=vrp::high() && vrp::cfg().adjust>=0 ? vrp::cfg().adjust : int(m_uHalfRefreshPeriodMs);
++            const auto sleepTime = (frameStartTime - m_streamTime) / 10000LL - lead;
++            VRP_SET(waitSlack,frameStartTime-m_streamTime);
+ 			if (sleepTime > 0 && sleepTime < 42) {
+ 				// We are waiting for Preset to display the frame at the required display refresh interval.
+ 				// This is relevant for displays with high frame rates (for example 144 Hz).
+diff --git a/Source/VideoRenderer.cpp b/Source/VideoRenderer.cpp
+index 787e1c2..a3c0e2a 100644
+--- a/Source/VideoRenderer.cpp
++++ b/Source/VideoRenderer.cpp
+@@ -18,7 +18,8 @@
+  *
+  */
+ 
+-#include "stdafx.h"
++#include "stdafx.h"
++#include "FrelioLab.h"
+ #include <atomic>
+ #include <optional>
+ #include <evr.h> // for MR_VIDEO_ACCELERATION_SERVICE, because the <mfapi.h> does not contain it
+@@ -326,7 +327,8 @@ CMpcVideoRenderer::CMpcVideoRenderer(LPUNKNOWN pUnk, HRESULT* phr)
+ 
+ CMpcVideoRenderer::~CMpcVideoRenderer()
+ {
+-	DLog(L"CMpcVideoRenderer::~CMpcVideoRenderer()");
++	DLog(L"CMpcVideoRenderer::~CMpcVideoRenderer()");
++    if (vrp::logger().fp)fflush(vrp::logger().fp);
+ 
+ 	UnregisterClassW(g_szClassName, g_hInst);
+ 
+@@ -544,7 +546,15 @@ HRESULT CMpcVideoRenderer::Receive(IMediaSample* pSample)
+ 
+ 	// It may return VFW_E_SAMPLE_REJECTED code to say don't bother
+ 
+-	HRESULT hr = PrepareReceive(pSample);
++	vrp::Scope trace(pSample);
++    trace.t.refreshNum=m_DisplayConfig.refreshRate.Numerator;
++    trace.t.refreshDen=m_DisplayConfig.refreshRate.Denominator;
++    if(vrp::cfg().forcedRate){trace.t.refreshNum=vrp::cfg().forcedRate;trace.t.refreshDen=1;}
++    trace.t.flip=m_Sets.iSwapEffect;
++    trace.t.tex=m_Sets.iTexFormat;
++    HRESULT hr = PrepareReceive(pSample);
++    trace.t.prepare=vrp::micros(vrp::now()-trace.t.start);
++    trace.t.recvHr=hr;trace.t.drop=m_DrawStats.m_dropped;trace.t.draw=m_DrawStats.GetFrames();
+ 	ASSERT(m_bInReceive == SUCCEEDED(hr));
+ 	if (FAILED(hr)) {
+ 		if (hr == VFW_E_SAMPLE_REJECTED) {
+@@ -580,7 +590,8 @@ HRESULT CMpcVideoRenderer::Receive(IMediaSample* pSample)
+ 	// awoken by the clock firing or by a state change. The rendering call
+ 	// will lock the critical section and check we can still render the data
+ 
+-	hr = WaitForRenderTime();
++	VRP_TIMED(wait, hr = WaitForRenderTime());
++    const auto waitingLock=vrp::now();
+ 	if (FAILED(hr)) {
+ 		m_bInReceive = FALSE;
+ 		return NOERROR;
+@@ -605,7 +616,8 @@ HRESULT CMpcVideoRenderer::Receive(IMediaSample* pSample)
+ 	// Deal with this sample
+ 
+ 	if (m_State == State_Running) {
+-		Render(m_pMediaSample);
++		trace.t.lock=vrp::micros(vrp::now()-waitingLock);
++        Render(m_pMediaSample);
+ 	}
+ 
+ 	ClearPendingSample();
+diff --git a/Source/renbase2.cpp b/Source/renbase2.cpp
+index 6aff6d2..317a5af 100644
+--- a/Source/renbase2.cpp
++++ b/Source/renbase2.cpp
+@@ -1,6 +1,7 @@
+ // based on CBaseVideoRenderer from DirectShow base classes
+ 
+ #include "stdafx.h"
++#include "FrelioLab.h"
+ #include "renbase2.h"
+ 
+ //  Helper function for clamping time differences
+@@ -448,6 +449,7 @@ HRESULT CBaseVideoRenderer2::SendQuality(REFERENCE_TIME trLate,
+     // In direct draw mode the RenderAvg will be zero.
+ 
+     q.Late = trLate + m_trRenderAvg/2;
++    VRP_SET(qualityLate, q.Late);VRP_SET(qualityType,q.Type);VRP_SET(prop,q.Proportion);
+ 
+     // A specific sink interface may be set through IPin
+ 
+@@ -463,12 +465,25 @@ HRESULT CBaseVideoRenderer2::SendQuality(REFERENCE_TIME trLate,
+         // And get an AddRef'd quality control interface
+ 
+         hr = pOutputPin->QueryInterface(IID_IQualityControl,(void**) &pQC);
++        VRP_SET(qOut,hr);
++        if(vrp::active && !m_pQSink){
++            PIN_INFO info{};
++            if(SUCCEEDED(pOutputPin->QueryPinInfo(&info))&&info.pFilter){
++                CLSID id{};
++                info.pFilter->GetClassID(&id);
++                VRP_SET(qPeer,id.Data1);
++                info.pFilter->Release();
++            }
++        }
+         if (SUCCEEDED(hr)) {
+             m_pQSink = pQC;
+         }
+     }
+     if (m_pQSink) {
+-        return m_pQSink->Notify(this,q);
++        VRP_SET(qCall,1);
++        hr=m_pQSink->Notify(this,q);
++        VRP_SET(qHr,hr);
++        return hr;
+     }
+ 
+     return S_FALSE;
+@@ -499,10 +514,14 @@ HRESULT CBaseVideoRenderer2::ShouldDrawSampleNow(IMediaSample *pMediaSample,
+     // later than we think when the picture appears.  To compensate a bit
+     // we bias the media samples by -8mSec i.e. 80000 UNITs.
+     // We don't ever make a stream time negative (call it paranoia)
+-    if (*ptrStart>=80000) {
+-        *ptrStart -= 80000;
+-        *ptrEnd -= 80000;       // bias stop to to retain valid frame duration
+-    }
++    const auto high=vrp::high();
++    int prep=high?vrp::offset(vrp::cfg().prep):80000;
++    if (*ptrStart<prep) prep=0;
++    *ptrStart-=prep;
++    *ptrEnd-=prep;
++    const int bias= high && vrp::cfg().bias!=-1 && prep>0 ? vrp::offset(vrp::cfg().bias) : prep;
++    VRP_SET(bias,bias);
++    VRP_SET(prep,prep);
+ 
+     // Cache the time stamp now.  We will want to compare what we did with what
+     // we started with (after making the monitor allowance).
+@@ -522,12 +541,17 @@ HRESULT CBaseVideoRenderer2::ShouldDrawSampleNow(IMediaSample *pMediaSample,
+     // may actually be late (or more likely early if there is a big time
+     // gap) by a very long time.
+     const int trTrueLate = TimeDiff(trRealStream - *ptrStart);
+-    const int trLate = trTrueLate;
++    const int trLate = trTrueLate-prep+bias;
++    const bool precise = high && vrp::cfg().tight;
++    const int delta = trTrueLate - prep;
+ 
+     // Send quality control messages upstream, measured against target
+     HRESULT hr = SendQuality(trLate, trRealStream);
+     // Note: the filter upstream is allowed to this FAIL meaning "you do it".
+     m_bSupplierHandlingQuality = (hr==S_OK);
++    VRP_SET(qSink,(m_pQSink!=nullptr));
++    VRP_SET(quality,hr);VRP_SET(reftime,trRealStream);VRP_SET(trLate,trLate);
++    VRP_SET(renderAvg,m_trRenderAvg);VRP_SET(frameAvg,m_trFrameAvg);VRP_SET(waitAvg,m_trWaitAvg);
+ 
+     // Decision time!  Do we drop, draw when ready or draw immediately?
+ 
+@@ -597,19 +621,20 @@ HRESULT CBaseVideoRenderer2::ShouldDrawSampleNow(IMediaSample *pMediaSample,
+     if (
+           // ...the time we are spending drawing is a small fraction of the total
+           // observed inter-frame time so that dropping it won't help much.
+-          (3*m_trRenderAvg <= m_trFrameAvg)
++          (!precise && 3*m_trRenderAvg <= m_trFrameAvg)
+ 
+          // ...or our supplier is NOT handling things and the next frame would
+          // be less timely than this one or our supplier CLAIMS to be handling
+          // things, and is now less than a full FOUR frames late.
+-       || ( m_bSupplierHandlingQuality
++       || ( precise ? delta<=(trDuration*vrp::cfg().tight/100) :
++           m_bSupplierHandlingQuality
+           ? (trLate <= trDuration*4)
+           : (trLate+trLate < trDuration)
+           )
+ 
+           // ...or we are on average waiting for over eight milliseconds then
+           // this may be just a glitch.  Draw it and we'll hope to catch up.
+-       || (m_trWaitAvg > 80000)
++       || (!precise && m_trWaitAvg > 80000)
+ 
+           // ...or we haven't drawn an image for over a second.  We will update
+           // the display, which stops the video looking hung.
+@@ -776,6 +801,7 @@ BOOL CBaseVideoRenderer2::ScheduleSample(IMediaSample *pMediaSample)
+ 	m_FrameStats.Add(StartTime); // do it for every input frame
+ 
+     BOOL bDrawImage = CBaseRenderer::ScheduleSample(pMediaSample);
++    VRP_SET(scheduled,bDrawImage);
+     if (bDrawImage == FALSE) {
+ 		//++m_cFramesDropped;
+ 		m_DrawStats.m_dropped++;

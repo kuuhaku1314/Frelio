@@ -73,6 +73,33 @@ class DesktopBridgeTest(unittest.TestCase):
             self.assertTrue(reloaded["ok"])
             self.assertEqual(reloaded["doc"]["pipelines"][0]["name"], "外部编辑器改名")
 
+    def test_registration_only_accepts_the_application_components(self):
+        with TemporaryDirectory() as tmp, patch.object(desktop_bridge, "change_system_filter_registration", return_value=True) as launch:
+            state, _, settings = self._make_state(Path(tmp))
+            request = {"method": "change_filter_registration", "params": {"hwnd": 42}}
+            self.assertTrue(desktop_bridge.handle_request(state, request)["launched"])
+            launch.assert_called_once_with(42, unregister=False)
+            request["params"]["component"] = "third-party.ax"
+            self.assertFalse(desktop_bridge.handle_request(state, request)["ok"])
+            launch.assert_called_once()
+            self.assertTrue(state.update_setting("gpu_delivery", False)["ok"])
+            self.assertFalse(json.loads(settings.read_bytes())["gpu_delivery"])
+
+    def test_vfg_parallel_preference_is_validated_and_persisted(self):
+        with TemporaryDirectory() as tmp:
+            state, _, settings = self._make_state(Path(tmp))
+            with patch.object(config, "SETTINGS_FILE", settings):
+                self.assertEqual(config.read_settings()["vfg_parallel"], "auto")
+                for value in ["dual", "single", "auto"]:
+                    self.assertTrue(state.update_setting("vfg_parallel", value)["ok"])
+                    self.assertEqual(config.read_settings()["vfg_parallel"], value)
+                for value in [True, 1, "invalid"]:
+                    saved = settings.read_bytes()
+                    self.assertFalse(state.update_setting("vfg_parallel", value)["ok"])
+                    self.assertEqual(settings.read_bytes(), saved)
+                    settings.write_text(json.dumps({"vfg_parallel": value}), encoding="utf8")
+                    self.assertEqual(config.read_settings()["vfg_parallel"], "auto")
+
     def test_quick_toggles_and_settings(self):
         with TemporaryDirectory() as tmp:
             state, _, settings_file = self._make_state(Path(tmp))

@@ -21,10 +21,24 @@ try {
     }
 
     Push-Location $tauri
+    $previousRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
     try {
+        # Avoid embedding user names and registry mirror IDs in Rust panic locations.
+        # Preserve custom compiler flags when the builder already supplies them.
+        if (-not $previousRustFlags -and -not $env:RUSTFLAGS) {
+            $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+            $sysroot = & rustc --print sysroot
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot locate the Rust toolchain.' }
+            $remaps = @("--remap-path-prefix=$PSScriptRoot=Frelio", "--remap-path-prefix=$sysroot=rust")
+            foreach ($registry in Get-ChildItem -LiteralPath "$cargoHome/registry/src" -Directory -ErrorAction SilentlyContinue) {
+                $remaps += "--remap-path-prefix=$($registry.FullName)=cargo"
+            }
+            $env:CARGO_ENCODED_RUSTFLAGS = $remaps -join [char]31
+        }
         cargo build --release --features custom-protocol
         if ($LASTEXITCODE -ne 0) { throw "cargo build --release exited with $LASTEXITCODE" }
     } finally {
+        $env:CARGO_ENCODED_RUSTFLAGS = $previousRustFlags
         Pop-Location
     }
 

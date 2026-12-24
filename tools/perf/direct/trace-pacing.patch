@@ -1,0 +1,199 @@
+diff --git a/Source/DX11VideoProcessor.cpp b/Source/DX11VideoProcessor.cpp
+index af56c97..d144130 100644
+--- a/Source/DX11VideoProcessor.cpp
++++ b/Source/DX11VideoProcessor.cpp
+@@ -2283,7 +2283,9 @@ HRESULT CDX11VideoProcessor::ProcessSample(IMediaSample* pSample)
+ 	m_fastUpload = false;
+ 	m_useStaging = m_pFilter->m_filterState == State_Running && m_pFilter->HighRefresh(rtFrameDur)
+ 		&& m_bAdjustPresentTime && !m_bVBlankBeforePresent && !m_bInterlaced;
++	pacing::mark(pacing::PreCopy);
+ 	HRESULT hr = CopySample(pSample);
++	pacing::mark(pacing::Copy);
+ 	if (FAILED(hr)) {
+ 		m_RenderStats.failed++;
+ 		return hr;
+@@ -2788,7 +2790,10 @@ bool CDX11VideoProcessor::WaitForPresent(REFERENCE_TIME start)
+ 	LARGE_INTEGER delay;
+ 	delay.QuadPart = -remaining;
+ 	if (!SetWaitableTimer(m_presentTimer, &delay, 0, nullptr, nullptr, FALSE)) return false;
+-	return WaitForSingleObject(m_presentTimer, 24) == WAIT_OBJECT_0;
++	if (pacing::current) pacing::current->requested=remaining;
++	const auto status=WaitForSingleObject(m_presentTimer, 24);
++	if (pacing::current) pacing::current->timeout=status;
++	return status==WAIT_OBJECT_0;
+ }
+ 
+ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTime)
+@@ -2983,6 +2988,7 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
+ 
+ 	uint64_t tick3 = GetPreciseTick();
+ 	m_RenderStats.paintticks = tick3 - tick1;
++	pacing::mark(pacing::Paint);
+ 
+ 	if (m_bVBlankBeforePresent && m_pDXGIOutput) {
+ 		hr = m_pDXGIOutput->WaitForVBlank();
+@@ -2995,11 +3001,24 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
+ 		if (m_fastUpload && field == 1 && m_pFilter->m_filterState == State_Running) {
+ 			m_pDeviceContext->Flush();
+ 		}
++		pacing::mark(pacing::Submit);
+ 		if (!WaitForPresent(frameStartTime)) SyncFrameToStreamTime(frameStartTime);
+ 	}
+ 
+ 	g_bPresent = true;
++	pacing::mark(pacing::Target);
+ 	hr = m_pDXGISwapChain1->Present(1, 0);
++	pacing::mark(pacing::Flip);
++	if (auto* e=pacing::current) {
++		DXGI_FRAME_STATISTICS st{};
++		m_pDXGISwapChain1->GetLastPresentCount(&e->id);
++		e->hr=m_pDXGISwapChain1->GetFrameStatistics(&st);
++		if (SUCCEEDED(e->hr)) {
++			e->seen=st.PresentCount; e->refresh=st.PresentRefreshCount;
++			e->sync=st.SyncRefreshCount; e->syncQpc=st.SyncQPCTime.QuadPart;
++		}
++	}
++	pacing::mark(pacing::Stats);
+ 	g_bPresent = false;
+ 	DLogIf(FAILED(hr), L"CDX11VideoProcessor::Render() : Present() failed with error {}", HR2Str(hr));
+ 
+diff --git a/Source/FrelioPacing.h b/Source/FrelioPacing.h
+new file mode 100644
+index 0000000..ca538ca
+--- /dev/null
++++ b/Source/FrelioPacing.h
+@@ -0,0 +1,65 @@
++#pragma once
++#include <atomic>
++#include <memory>
++
++namespace pacing {
++// Instrument the single Receive invocation, not repaints by other threads.
++// Only the renderer destructor writes to disk. No frame data are recorded.
++enum Mark { Enter, Accepted, Prepare, Clock, Locks, PreCopy, Transfer, Copy, Paint, Submit, Target, Flip, Stats, Exit, N };
++struct Entry {
++    LONGLONG ticks[N]{};
++    LONGLONG pts=0, requested=0, syncQpc=0;
++    UINT id=0, seen=0, refresh=0, sync=0, timeout=0;
++    int priority=0, hr=0;
++};
++inline thread_local Entry* current=nullptr;
++inline void mark(Mark i) {
++    if (current) {
++        LARGE_INTEGER v; QueryPerformanceCounter(&v); current->ticks[i]=v.QuadPart;
++    }
++}
++struct Buffer {
++    static constexpr UINT capacity=16384;
++    std::unique_ptr<Entry[]> entries;
++    std::atomic<UINT> count{0};
++    wchar_t path[1024]{};
++    Buffer() {
++        auto n=GetEnvironmentVariableW(L"FRELIO_MPC_TRACE",path,1000);
++        if (n && n<1000) {
++            wcscat_s(path,L".pace");
++            entries.reset(new (std::nothrow) Entry[capacity]());
++        }
++    }
++    ~Buffer() {
++        if (!entries || !count.load()) return;
++        FILE *f=nullptr;
++        if (_wfopen_s(&f,path,L"ab") || !f) return;
++        LARGE_INTEGER hz;
++        QueryPerformanceFrequency(&hz);
++        fprintf(f,"hz,pts,requested,id,seen,refresh,sync,syncq,timeout,priority,hr,enter,accepted,prepare,clock,locks,precopy,transfer,copy,paint,submit,target,flip,stats,exit\n");
++        for (UINT i=0;i<count.load() && i<capacity;++i) {
++            const auto& e=entries[i];
++            fprintf(f,"%lld,%lld,%lld,%u,%u,%u,%u,%lld,%u,%d,%d",hz.QuadPart,e.pts,e.requested,
++                e.id,e.seen,e.refresh,e.sync,e.syncQpc,e.timeout,e.priority,e.hr);
++            for (auto v : e.ticks) fprintf(f,",%lld",v);
++            fputc('\n',f);
++        }
++        fclose(f);
++    }
++};
++struct Trace {
++    Entry* prior=current;
++    explicit Trace(Buffer& b, IMediaSample* sample) {
++        current=nullptr;
++        if (!b.entries) return;
++        auto n=b.count.fetch_add(1);
++        if (n>=Buffer::capacity) return;
++        current=b.entries.get()+n;
++        mark(Enter);
++        REFERENCE_TIME stop;
++        sample->GetTime(&current->pts,&stop);
++        current->priority=GetThreadPriority(GetCurrentThread());
++    }
++    ~Trace() { mark(Exit);current=prior; }
++};
++} // namespace pacing
+diff --git a/Source/GpuInput.h b/Source/GpuInput.h
+index 5e7cb5d..65e6f9f 100644
+--- a/Source/GpuInput.h
++++ b/Source/GpuInput.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ #include "SurfaceAbi.h"
++#include "FrelioPacing.h"
+ #include <d3dcompiler.h>
+ #include <d3d11_4.h>
+ #include <cuda.h>
+@@ -356,6 +357,7 @@ public:
+             if (context.status != CUDA_SUCCESS || cuEventSynchronize(slot.copied)) return fail(6);
+             slot.owner.Release();
+         }
++        pacing::mark(pacing::Transfer);
+         if (enabled(L"FRELIO_TEST_FALLBACK")) return false;
+         auto *dst = directTarget(device, target, fmt);
+         direct_ = dst != nullptr;
+diff --git a/Source/VideoRenderer.cpp b/Source/VideoRenderer.cpp
+index 3151628..cb1b933 100644
+--- a/Source/VideoRenderer.cpp
++++ b/Source/VideoRenderer.cpp
+@@ -537,6 +537,7 @@ BOOL CMpcVideoRenderer::ScheduleSample(IMediaSample* pSample)
+ 	// *after* PrepareReceive can deadlock BeginFlush, which holds that lock
+ 	// while waiting for Receive to complete. Never overrule a rejected frame.
+ 	const BOOL accepted = CBaseVideoRenderer2::ScheduleSample(pSample);
++	pacing::mark(pacing::Accepted);
+ 	if (accepted && m_State == State_Running && m_filterState == State_Running && !m_bFlushing
+ 			&& m_VideoProcessor->Type() == VP_DX11 && frelio::enabled(L"FRELIO_GPU_EARLY")) {
+ 		static_cast<CDX11VideoProcessor*>(m_VideoProcessor.get())->PrimeGpu(pSample);
+@@ -557,7 +558,9 @@ HRESULT CMpcVideoRenderer::Receive(IMediaSample* pSample)
+ 
+ 	// It may return VFW_E_SAMPLE_REJECTED code to say don't bother
+ 
++	pacing::Trace trace(m_pacing, pSample);
+ 	HRESULT hr = PrepareReceive(pSample);
++	pacing::mark(pacing::Prepare);
+ 	ASSERT(m_bInReceive == SUCCEEDED(hr));
+ 	if (FAILED(hr)) {
+ 		if (hr == VFW_E_SAMPLE_REJECTED) {
+@@ -594,6 +597,7 @@ HRESULT CMpcVideoRenderer::Receive(IMediaSample* pSample)
+ 	// will lock the critical section and check we can still render the data
+ 
+ 	hr = WaitForRenderTime();
++	pacing::mark(pacing::Clock);
+ 	if (FAILED(hr)) {
+ 		m_bInReceive = FALSE;
+ 		return NOERROR;
+@@ -618,6 +622,7 @@ HRESULT CMpcVideoRenderer::Receive(IMediaSample* pSample)
+ 	// Deal with this sample
+ 
+ 	if (m_State == State_Running) {
++		pacing::mark(pacing::Locks);
+ 		Render(m_pMediaSample);
+ 	}
+ 
+diff --git a/Source/VideoRenderer.h b/Source/VideoRenderer.h
+index c740069..8b23935 100644
+--- a/Source/VideoRenderer.h
++++ b/Source/VideoRenderer.h
+@@ -97,6 +97,7 @@ private:
+ 
+ 	// Options
+ 	Settings_t m_Sets;
++	pacing::Buffer m_pacing;
+ 
+ 	FILTER_STATE m_filterState = State_Stopped;
+ 	bool m_bFlushing = false;

@@ -1,0 +1,193 @@
+diff --git a/Source/DX11VideoProcessor.cpp b/Source/DX11VideoProcessor.cpp
+index 8fa10be..5ab7731 100644
+--- a/Source/DX11VideoProcessor.cpp
++++ b/Source/DX11VideoProcessor.cpp
+@@ -2285,14 +2285,23 @@ HRESULT CDX11VideoProcessor::ProcessSample(IMediaSample* pSample)
+ 	m_fastUpload = false;
+ 	m_useStaging = m_pFilter->m_filterState == State_Running && m_pFilter->HighRefresh(rtFrameDur)
+ 		&& m_bAdjustPresentTime && !m_bVBlankBeforePresent && !m_bInterlaced;
+-	HRESULT hr = CopySample(pSample);
++	// Keep the pulse local to this invocation. Repaints, second fields and
++	// samples without an attached GPU ticket never notify the bridge.
++	bool gpuOutput = false;
++	CComPtr<frelio::IPulse> pulse;
++	if (m_trialFlipActive && m_privateDevice && m_useStaging && std::abs(m_pFilter->HalfRefreshTicks() - 33333) <= 334
++			&& m_pFilter->m_filterState == State_Running && m_D3D11VP.IsReady()
++			&& frelio::pulseEnabled() && SUCCEEDED(pSample->QueryInterface(IID_PPV_ARGS(&pulse)))) {
++		pulse->Notify(1);
++	}
++	HRESULT hr = CopySample(pSample, gpuOutput);
+ 	if (FAILED(hr)) {
+ 		m_RenderStats.failed++;
+ 		return hr;
+ 	}
+ 
+ 	// always Render(1) a frame after CopySample()
+-	hr = Render(1, rtStart);
++	hr = RenderFrame(1, rtStart, gpuOutput && m_trialFlipActive ? pulse.p : nullptr);
+ 	m_pFilter->m_DrawStats.Add(GetPreciseTick());
+ 	if (m_pFilter->m_filterState == State_Running) {
+ 		m_pFilter->StreamTime(rtClock);
+@@ -2332,7 +2341,7 @@ HRESULT CDX11VideoProcessor::ProcessSample(IMediaSample* pSample)
+ 	return hr;
+ }
+ 
+-HRESULT CDX11VideoProcessor::CopySample(IMediaSample* pSample)
++HRESULT CDX11VideoProcessor::CopySample(IMediaSample* pSample, bool& gpuOutput)
+ {
+ 	CheckPointer(m_pDXGISwapChain1, E_FAIL);
+ 
+@@ -2725,6 +2734,7 @@ HRESULT CDX11VideoProcessor::CopySample(IMediaSample* pSample)
+ 					auto *dst = m_D3D11VP.GetNextInputTexture(m_SampleFormat);
+ 					if (!dst) return E_FAIL;
+ 					if (!m_cuda.direct()) m_pDeviceContext->CopyResource(dst, m_cuda.output);
++					gpuOutput = true;
+ 					m_fastUpload = true;
+ 					if (updateStats) UpdateStatsStatic();
+ 					m_RenderStats.copyticks = GetPreciseTick() - tick;
+@@ -2794,6 +2804,11 @@ bool CDX11VideoProcessor::WaitForPresent(REFERENCE_TIME start)
+ }
+ 
+ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTime)
++{
++	return RenderFrame(field, frameStartTime, nullptr);
++}
++
++HRESULT CDX11VideoProcessor::RenderFrame(int field, REFERENCE_TIME frameStartTime, frelio::IPulse* pulse)
+ {
+ 	CheckPointer(m_TexSrcVideo.pTexture, E_FAIL);
+ 	CheckPointer(m_pDXGISwapChain1, E_FAIL);
+@@ -2996,6 +3011,7 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
+ 		// Flush does not wait for completion. Keep the normal vblank interval.
+ 		if (m_fastUpload && field == 1 && m_pFilter->m_filterState == State_Running) {
+ 			m_pDeviceContext->Flush();
++			if (pulse) pulse->Notify(2);
+ 		}
+ 		if (!WaitForPresent(frameStartTime)) SyncFrameToStreamTime(frameStartTime);
+ 	}
+@@ -3003,6 +3019,7 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
+ 	g_bPresent = true;
+ 	hr = m_pDXGISwapChain1->Present(1, 0);
+ 	g_bPresent = false;
++	if (pulse) pulse->Notify(3);
+ 	DLogIf(FAILED(hr), L"CDX11VideoProcessor::Render() : Present() failed with error {}", HR2Str(hr));
+ 
+ 	m_RenderStats.presentticks = GetPreciseTick() - tick3;
+diff --git a/Source/DX11VideoProcessor.h b/Source/DX11VideoProcessor.h
+index f6b7256..ea13bde 100644
+--- a/Source/DX11VideoProcessor.h
++++ b/Source/DX11VideoProcessor.h
+@@ -35,6 +35,7 @@
+ 
+ #include <atomic>
+ #include "GpuInput.h"
++#include "GpuPulse.h"
+ 
+ #define TEST_SHADER 0
+ 
+@@ -55,6 +56,8 @@ private:
+ 	bool m_timerUnavailable = false;
+ 	const bool m_precisePresent = frelio::enabled(L"FRELIO_MPC_PRECISE");
+ 	bool WaitForPresent(REFERENCE_TIME start);
++	HRESULT RenderFrame(int field, REFERENCE_TIME frameStartTime, frelio::IPulse* pulse);
++	HRESULT CopySample(IMediaSample* pSample, bool& gpuOutput);
+ 	CComPtr<ID3D11DeviceContext1> m_pDeviceContext;
+ 	CComPtr<ID3D11SamplerState>   m_pSamplerPoint;
+ 	CComPtr<ID3D11SamplerState>   m_pSamplerLinear;
+@@ -325,7 +328,6 @@ public:
+ 	BOOL GetAlignmentSize(const CMediaType& mt, SIZE& Size) override;
+ 
+ 	HRESULT ProcessSample(IMediaSample* pSample) override;
+-	HRESULT CopySample(IMediaSample* pSample);
+ 	// Render: 1 - render first fied or progressive frame, 2 - render second fied, 0 or other - forced repeat of render.
+ 	HRESULT Render(int field, const REFERENCE_TIME frameStartTime) override;
+ 	HRESULT FillBlack() override;
+diff --git a/Source/GpuPulse.h b/Source/GpuPulse.h
+new file mode 100644
+index 0000000..6edd2f9
+--- /dev/null
++++ b/Source/GpuPulse.h
+@@ -0,0 +1,14 @@
++#pragma once
++#include "SurfaceAbi.h"
++
++namespace frelio {
++// Private to MPCVR. The AX continues to use the original ISample and IFrame.
++struct __declspec(uuid("7a617410-5cbe-4760-8ad4-06340c165b98")) IPulse : IUnknown {
++    virtual void STDMETHODCALLTYPE Notify(int stage) noexcept = 0;
++};
++using PulseFn = int (__stdcall *)(INT64, int) noexcept;
++inline bool pulseEnabled() {
++    static const bool value = enabled(L"FRELIO_MPC_PULSE");
++    return value;
++}
++} // namespace frelio
+diff --git a/Source/MediaSampleSideData.cpp b/Source/MediaSampleSideData.cpp
+index daf088f..b2267d5 100644
+--- a/Source/MediaSampleSideData.cpp
++++ b/Source/MediaSampleSideData.cpp
+@@ -35,6 +35,8 @@ STDMETHODIMP CMediaSampleSideData::QueryInterface(REFIID riid, __deref_out void
+   CheckPointer(ppv, E_POINTER);
+   ValidateReadWritePtr(ppv, sizeof(PVOID));
+ 
++  if (riid == __uuidof(frelio::IPulse))
++    return GetInterface(static_cast<frelio::IPulse*>(this), ppv);
+   if (riid == __uuidof(frelio::ISample))
+     return GetInterface(static_cast<frelio::ISample*>(this), ppv);
+   if (riid == __uuidof(IMediaSideData)) {
+@@ -70,6 +72,8 @@ STDMETHODIMP_(ULONG) CMediaSampleSideData::Release()
+     m_dwStreamId = AM_STREAM_MEDIA;
+ 
+     m_hostReady = false;
++    m_pulse = nullptr;
++    m_ticket = 0;
+     m_frame.Release();
+     ReleaseSideData();
+ 
+@@ -163,6 +167,12 @@ STDMETHODIMP CMediaSampleSideData::Attach(HMODULE bridge, INT64 ticket, int w, i
+     return E_FAIL;
+   }
+   m_frame.Attach(frame);
++  // The lease pins this exact module until the sample releases the callback.
++  // Resolve the optional export on delivery, never in the Present path.
++  if (frelio::pulseEnabled()) {
++    m_pulse = reinterpret_cast<frelio::PulseFn>(GetProcAddress(bridge, "FrelioGpuPulse"));
++    m_ticket = ticket;
++  }
+   return S_OK;
+ }
+ 
+diff --git a/Source/MediaSampleSideData.h b/Source/MediaSampleSideData.h
+index 3c1c6de..b340a66 100644
+--- a/Source/MediaSampleSideData.h
++++ b/Source/MediaSampleSideData.h
+@@ -21,7 +21,7 @@
+ 
+ #include <IMediaSideData.h>
+ #include <map>
+-#include "SurfaceAbi.h"
++#include "GpuPulse.h"
+ 
+ struct SideDataGUIDComparer
+ {
+@@ -32,7 +32,7 @@ struct SideDataGUIDComparer
+   }
+ };
+ 
+-class CMediaSampleSideData : public CMediaSample, public IMediaSideData, public frelio::ISample
++class CMediaSampleSideData : public CMediaSample, public IMediaSideData, public frelio::ISample, public frelio::IPulse
+ {
+ public:
+   CMediaSampleSideData(LPCTSTR pName, CBaseAllocator *pAllocator, HRESULT *phr, LPBYTE pBuffer, LONG length);
+@@ -47,6 +47,11 @@ public:
+ 
+ private:
+   CComPtr<frelio::IFrame> m_frame;
++  frelio::PulseFn m_pulse = nullptr;
++  INT64 m_ticket = 0;
++  void STDMETHODCALLTYPE Notify(int stage) noexcept override {
++    if (m_pulse) m_pulse(m_ticket, stage);
++  }
+   bool m_hostReady = false;
+   STDMETHODIMP Attach(HMODULE bridge, INT64 ticket, int w, int h, int bits, int pitch) override;
+   STDMETHODIMP Frame(frelio::IFrame **out) override;

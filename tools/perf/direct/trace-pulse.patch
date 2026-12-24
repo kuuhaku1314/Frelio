@@ -1,0 +1,59 @@
+diff --git a/Source/DX11VideoProcessor.cpp b/Source/DX11VideoProcessor.cpp
+--- a/Source/DX11VideoProcessor.cpp
++++ b/Source/DX11VideoProcessor.cpp
+@@ -2295,6 +2295,8 @@
+ 		pulse->Notify(1);
+ 	}
++	pacing::mark(pacing::PreCopy);
+ 	HRESULT hr = CopySample(pSample, gpuOutput);
++	pacing::mark(pacing::Copy);
+ 	if (FAILED(hr)) {
+ 		m_RenderStats.failed++;
+ 		return hr;
+@@ -2800,7 +2802,10 @@
+ 	LARGE_INTEGER delay;
+ 	delay.QuadPart = -remaining;
+ 	if (!SetWaitableTimer(m_presentTimer, &delay, 0, nullptr, nullptr, FALSE)) return false;
+-	return WaitForSingleObject(m_presentTimer, 24) == WAIT_OBJECT_0;
++	if (pacing::current) pacing::current->requested=remaining;
++	const auto status=WaitForSingleObject(m_presentTimer, 24);
++	if (pacing::current) pacing::current->timeout=status;
++	return status==WAIT_OBJECT_0;
+ }
+ 
+ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTime)
+@@ -3000,6 +3005,7 @@
+ 
+ 	uint64_t tick3 = GetPreciseTick();
+ 	m_RenderStats.paintticks = tick3 - tick1;
++	pacing::mark(pacing::Paint);
+ 
+ 	if (m_bVBlankBeforePresent && m_pDXGIOutput) {
+ 		hr = m_pDXGIOutput->WaitForVBlank();
+@@ -3013,13 +3019,26 @@
+ 			m_pDeviceContext->Flush();
+ 			if (pulse) pulse->Notify(2);
+ 		}
++		pacing::mark(pacing::Submit);
+ 		if (!WaitForPresent(frameStartTime)) SyncFrameToStreamTime(frameStartTime);
+ 	}
+ 
+ 	g_bPresent = true;
++	pacing::mark(pacing::Target);
+ 	hr = m_pDXGISwapChain1->Present(1, 0);
++	pacing::mark(pacing::Flip);
+ 	g_bPresent = false;
+ 	if (pulse) pulse->Notify(3);
++	if (auto* e=pacing::current) {
++		DXGI_FRAME_STATISTICS st{};
++		m_pDXGISwapChain1->GetLastPresentCount(&e->id);
++		e->hr=m_pDXGISwapChain1->GetFrameStatistics(&st);
++		if (SUCCEEDED(e->hr)) {
++			e->seen=st.PresentCount; e->refresh=st.PresentRefreshCount;
++			e->sync=st.SyncRefreshCount; e->syncQpc=st.SyncQPCTime.QuadPart;
++		}
++	}
++	pacing::mark(pacing::Stats);
+ 	DLogIf(FAILED(hr), L"CDX11VideoProcessor::Render() : Present() failed with error {}", HR2Str(hr));
+ 
+ 	m_RenderStats.presentticks = GetPreciseTick() - tick3;

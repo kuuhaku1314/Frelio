@@ -89,6 +89,8 @@ export interface FrelioSettings {
   rife: string;
   upscale: string;
   reuse_duplicates: boolean;
+  gpu_delivery: boolean;
+  vfg_parallel: "auto" | "single" | "dual";
   [key: string]: unknown;
 }
 
@@ -127,12 +129,17 @@ export interface PlayerSnapshot {
   pass_through?: boolean;
   stages?: TelemetryStage[];
   backend_summary?: string;
+  renderer_name?: string;
+  fvr_active?: boolean;
+  delivery?: "gpu" | "mixed" | "cpu" | "pending";
+  delivery_note?: string;
   backend_tone?: "accent" | "cyan" | "amber" | "rose" | "muted" | string;
   gpu?: string;
   error?: string;
 }
 
 export interface TelemetryPayload {
+  renderer?: { ready: boolean; owned: boolean; note: string } | null;
   potplayer: PlayerSnapshot;
   mpv: PlayerSnapshot;
   filter_ready: boolean;
@@ -148,6 +155,8 @@ export interface PerformanceGroup {
 }
 
 export interface PerformanceSection {
+  conditions?: string;
+  summary?: string;
   note: string;
   groups: PerformanceGroup[];
 }
@@ -158,6 +167,7 @@ export interface PerformanceData {
   native4k: PerformanceSection;
   models: PerformanceSection;
   playback: PerformanceSection;
+  scheduling?: PerformanceSection;
 }
 
 export interface CatalogMeta {
@@ -186,6 +196,7 @@ export interface CatalogMeta {
 }
 
 export interface BootstrapPayload {
+  renderer?: TelemetryPayload["renderer"];
   doc: FrelioDocument;
   config_error: string;
   settings: FrelioSettings;

@@ -1,0 +1,225 @@
+diff --git a/Source/DX11VideoProcessor.cpp b/Source/DX11VideoProcessor.cpp
+index 6a13773..cc5bd1b 100644
+--- a/Source/DX11VideoProcessor.cpp
++++ b/Source/DX11VideoProcessor.cpp
+@@ -663,6 +663,11 @@ bool CDX11VideoProcessor::Initialized()
+ void CDX11VideoProcessor::ReleaseVP()
+ {
+ 	DLog(L"CDX11VideoProcessor::ReleaseVP()");
++	for (auto& texture : m_cpuUpload) {
++		texture.Release();
++	}
++	m_uploadIndex = 0;
++	m_stagingFailed = m_useStaging = m_fastUpload = false;
+ 
+ 	m_pFilter->ResetStreamingTimes2();
+ 	m_RenderStats.Reset();
+@@ -1221,6 +1226,43 @@ void CDX11VideoProcessor::CalcStatsParams()
+ 	}
+ }
+ 
++// A DYNAMIC texture can stall VP work behind CUDA. Allow a busy staging
++// slot to fall back to the original path without waiting or reusing pixels.
++bool CDX11VideoProcessor::TryStagedUpload(const BYTE* data)
++{
++	if (!m_useStaging || m_stagingFailed || !m_D3D11VP.IsReady() || !m_TexSrcVideo.pTexture
++			|| m_SampleFormat != D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE
++			|| (m_srcDXGIFormat != DXGI_FORMAT_NV12 && m_srcDXGIFormat != DXGI_FORMAT_P010)
++			|| m_srcPitch <= 0 || m_srcLines != m_srcHeight * 3 / 2) {
++		return false;
++	}
++
++	auto& texture = m_cpuUpload[m_uploadIndex++ % 2];
++	if (!texture) {
++		D3D11_TEXTURE2D_DESC desc{};
++		m_TexSrcVideo.pTexture->GetDesc(&desc);
++		desc.Usage = D3D11_USAGE_STAGING;
++		desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
++		desc.BindFlags = desc.MiscFlags = 0;
++		if (desc.Width != m_srcWidth || desc.Height != m_srcHeight || desc.Format != m_srcDXGIFormat
++				|| FAILED(m_pDevice->CreateTexture2D(&desc, nullptr, &texture))) {
++			m_stagingFailed = true;
++			return false;
++		}
++	}
++
++	D3D11_MAPPED_SUBRESOURCE mapped{};
++	const HRESULT hr = m_pDeviceContext->Map(texture, 0, D3D11_MAP_WRITE, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
++	if (FAILED(hr)) {
++		m_stagingFailed = hr != DXGI_ERROR_WAS_STILL_DRAWING;
++		return false;
++	}
++	m_pCopyPlaneFn(m_srcLines, (BYTE*)mapped.pData, mapped.RowPitch, data, m_srcPitch);
++	m_pDeviceContext->Unmap(texture, 0);
++	m_pDeviceContext->CopyResource(m_D3D11VP.GetNextInputTexture(m_SampleFormat), texture);
++	return true;
++}
++
+ HRESULT CDX11VideoProcessor::MemCopyToTexSrcVideo(const BYTE* srcData, const int srcPitch)
+ {
+ 	HRESULT hr = S_FALSE;
+@@ -1996,6 +2038,10 @@ BOOL CDX11VideoProcessor::InitMediaType(const CMediaType* pmt)
+ 
+ HRESULT CDX11VideoProcessor::InitializeD3D11VP(const FmtConvParams_t& params, const UINT width, const UINT height, const CMediaType* pmt)
+ {
++	for (auto& texture : m_cpuUpload) {
++		texture.Release();
++	}
++	m_stagingFailed = false;
+ 	if (!m_D3D11VP.IsVideoDeviceOk()) {
+ 		return E_ABORT;
+ 	}
+@@ -2192,6 +2238,9 @@ HRESULT CDX11VideoProcessor::ProcessSample(IMediaSample* pSample)
+ 	m_rtStart = rtStart;
+ 	CRefTime rtClock(rtStart);
+ 
++	m_fastUpload = false;
++	m_useStaging = m_pFilter->m_filterState == State_Running && m_pFilter->HighRefresh(rtFrameDur)
++		&& m_bAdjustPresentTime && !m_bVBlankBeforePresent && !m_bInterlaced;
+ 	HRESULT hr = CopySample(pSample);
+ 	if (FAILED(hr)) {
+ 		m_RenderStats.failed++;
+@@ -2628,10 +2677,14 @@ HRESULT CDX11VideoProcessor::CopySample(IMediaSample* pSample)
+ 		if (size >= abs(m_srcPitch) * (int)m_srcLines && S_OK == pSample->GetPointer(&data)) {
+ 			// do not use UpdateSubresource for D3D11 VP here
+ 			// because it can cause green screens and freezes on some configurations
+-			hr = MemCopyToTexSrcVideo(data, m_srcPitch);
+-			if (m_D3D11VP.IsReady()) {
+-				// ID3D11VideoProcessor does not use textures with D3D11_CPU_ACCESS_WRITE flag
+-				m_pDeviceContext->CopyResource(m_D3D11VP.GetNextInputTexture(m_SampleFormat), m_TexSrcVideo.pTexture);
++			if (TryStagedUpload(data)) {
++				m_fastUpload = true;
++				hr = S_OK;
++			} else {
++				hr = MemCopyToTexSrcVideo(data, m_srcPitch);
++				if (SUCCEEDED(hr) && m_D3D11VP.IsReady()) {
++					m_pDeviceContext->CopyResource(m_D3D11VP.GetNextInputTexture(m_SampleFormat), m_TexSrcVideo.pTexture);
++				}
+ 			}
+ 		}
+ 	}
+@@ -2844,6 +2897,11 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
+ 	}
+ 
+ 	if (m_bAdjustPresentTime) {
++		// Submit while the reference clock still leaves time before Present.
++		// Flush does not wait for completion. Keep the normal vblank interval.
++		if (m_fastUpload && field == 1 && m_pFilter->m_filterState == State_Running) {
++			m_pDeviceContext->Flush();
++		}
+ 		SyncFrameToStreamTime(frameStartTime);
+ 	}
+ 
+diff --git a/Source/DX11VideoProcessor.h b/Source/DX11VideoProcessor.h
+index 6cf5426..c96fa6c 100644
+--- a/Source/DX11VideoProcessor.h
++++ b/Source/DX11VideoProcessor.h
+@@ -68,6 +68,12 @@ private:
+ #endif
+ 
+ 	Tex11Video_t m_TexSrcVideo; // for copy of frame
++	// Frelio: two CPU-writable surfaces, not a queue of presentation samples.
++	CComPtr<ID3D11Texture2D> m_cpuUpload[2];
++	unsigned m_uploadIndex = 0;
++	bool m_useStaging = false;
++	bool m_stagingFailed = false;
++	bool m_fastUpload = false;
+ 	Tex2D_t m_TexConvertOutput;
+ 	Tex2D_t m_TexResize;        // for intermediate result of two-pass resize
+ 	CTex2DRing m_TexsPostScale;
+@@ -285,6 +291,7 @@ private:
+ 
+ 	void CalcStatsParams() override;
+ 
++	bool TryStagedUpload(const BYTE* data);
+ 	HRESULT MemCopyToTexSrcVideo(const BYTE* srcData, const int srcPitch);
+ 
+ 	bool Preferred10BitOutput() {
+diff --git a/Source/MpcVideoRenderer.def b/Source/MpcVideoRenderer.def
+index da0864e..b560200 100644
+--- a/Source/MpcVideoRenderer.def
++++ b/Source/MpcVideoRenderer.def
+@@ -1,6 +1,4 @@
+ EXPORTS
+ 	DllCanUnloadNow			PRIVATE
+ 	DllGetClassObject		PRIVATE
+-	DllRegisterServer		PRIVATE
+-	DllUnregisterServer		PRIVATE
+ 	OpenConfiguration		PRIVATE
+diff --git a/Source/MpcVideoRenderer.vcxproj b/Source/MpcVideoRenderer.vcxproj
+index 07a3be8..a302346 100644
+--- a/Source/MpcVideoRenderer.vcxproj
++++ b/Source/MpcVideoRenderer.vcxproj
+@@ -47,6 +47,8 @@
+   </PropertyGroup>
+   <ItemDefinitionGroup>
+     <Link>
++      <!-- Prefer the DirectShow IID_IQualityControl over the homonym in uuid.lib. -->
++      <AdditionalDependencies>strmiids.lib;%(AdditionalDependencies)</AdditionalDependencies>
+       <ModuleDefinitionFile>MpcVideoRenderer.def</ModuleDefinitionFile>
+       <ImageHasSafeExceptionHandlers>false</ImageHasSafeExceptionHandlers>
+       <DelayLoadDLLs>d3d9.dll;dxva2.dll;dxgi.dll;d3d11.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
+diff --git a/Source/VideoRenderer.cpp b/Source/VideoRenderer.cpp
+index 787e1c2..911983e 100644
+--- a/Source/VideoRenderer.cpp
++++ b/Source/VideoRenderer.cpp
+@@ -628,6 +628,13 @@ void CMpcVideoRenderer::UpdateDisplayInfo()
+ 		m_bPrimaryDisplay = false;
+ 	}
+ 
++	const auto& rate = m_DisplayConfig.refreshRate;
++	wchar_t original[2]{};
++	const bool optOut = GetEnvironmentVariableW(L"FRELIO_MPCVR_STOCK", original, 2) == 1 && original[0] == L'1';
++	const bool fast = ret && !optOut && m_VideoProcessor->Type() == VP_DX11 && rate.Denominator
++		&& rate.Numerator >= 100ull * rate.Denominator;
++	m_highRefresh.store(fast, std::memory_order_relaxed);
++
+ 	m_VideoProcessor->SetDisplayInfo(m_DisplayConfig, m_bPrimaryDisplay, m_bExclusiveScreen);
+ }
+ 
+diff --git a/Source/renbase2.h b/Source/renbase2.h
+index 1d26210..a971d4c 100644
+--- a/Source/renbase2.h
++++ b/Source/renbase2.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "FrameStats.h"
++#include <atomic>
+ 
+ // based on CBaseVideoRenderer from DirectShow base classes
+ 
+@@ -144,6 +145,9 @@ protected:
+                                     // else time of last streaming session
+                                     // used for property page statistics
+ 
++	// Frelio experimental upload path. Published by the window thread.
++	std::atomic<bool> m_highRefresh{false};
++
+ 	CFrameStats m_FrameStats; // Used to measure the frame rate of the input video
+ 	CDrawStats  m_DrawStats;  // Used to measure the frame rate of the input video
+ 
+@@ -155,6 +159,10 @@ public:
+ 
+     ~CBaseVideoRenderer2();
+ 
++	bool HighRefresh(REFERENCE_TIME duration) const {
++		return duration > 0 && duration < 125000 && m_highRefresh.load(std::memory_order_relaxed);
++	}
++
+     // IQualityControl methods - Notify allows audio-video throttling
+ 
+     STDMETHODIMP SetSink( IQualityControl * piqc);
+diff --git a/Source/res/MpcVideoRenderer.rc2 b/Source/res/MpcVideoRenderer.rc2
+index a30bf23..bb631c4 100644
+--- a/Source/res/MpcVideoRenderer.rc2
++++ b/Source/res/MpcVideoRenderer.rc2
+@@ -126,7 +126,7 @@ BEGIN
+         BLOCK "040904b0"
+         BEGIN
+             VALUE "CompanyName", "MPC-BE Team"
+-            VALUE "FileDescription", "MPC Video Renderer"
++            VALUE "FileDescription", "MPC Video Renderer (Frelio experimental, external file)"
+             VALUE "FileVersion", VERSION_STR
+             VALUE "InternalName", "MpcVideoRenderer"
+             VALUE "LegalCopyright", "Copyright 2018-2026"

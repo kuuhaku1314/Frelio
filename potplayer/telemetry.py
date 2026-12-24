@@ -9,7 +9,7 @@ import re
 from animejanai import native_kernels
 from engine import DATA
 from policy import VSR_NODE_LABELS, VSR_SOURCE_LABELS
-from potplayer.setup import filter_status, is_potplayer_alive
+from potplayer.setup import RENDERER_CLSID, filter_status, is_potplayer_alive
 
 
 STATE_DIR = DATA / "potplayer"
@@ -24,6 +24,39 @@ def _native_log(stage):
         return (STATE_DIR / "logs" / name).read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
         return ""
+
+
+def _renderer_info(raw, stages):
+    clsid = str(raw.get("renderer_clsid") or "").strip().upper()
+    name = str(raw.get("renderer") or "").strip()
+    if name.lower() == "unknown":
+        name = ""
+    fvr = clsid == RENDERER_CLSID
+    if fvr:
+        name = "Frelio Video Renderer"
+    elif name.lower() == "frelio video renderer":
+        name = ""
+    last = stages[-1] if stages else {}
+    delivery = last.get("delivery", "cpu")
+    if last.get("terminal_depth") and "delivery" not in last:
+        delivery = "pending"
+    return {"renderer_name": name, "fvr_active": fvr, "delivery": delivery}
+
+
+def _delivery_note(raw, stages):
+    if stages and stages[-1].get("terminal_depth") and stages[-1].get("delivery") == "cpu":
+        return "已协商直连，当前使用 CPU 回传。请检查可用显存和渲染队列。"
+    if not stages or not stages[-1].get("gpu_delivery") or stages[-1].get("terminal_depth"):
+        return ""
+    downstream = str(raw.get("downstream") or "")
+    subtype = raw.get("subtype") or "unknown"
+    if "directvobsub" in downstream.lower():
+        return f"{downstream} 位于视频链路中，GPU 直连未启用。可改用播放器内置字幕，使用 PGS 图形字幕时请先确认显示正常。"
+    if "frelio video renderer" in downstream.lower():
+        if subtype not in ("NV12", "P010", "unknown"):
+            return f"普通交付 · 下游协商格式为 {subtype}。GPU 直连支持 NV12 和 P010。"
+        return "普通交付 · 未协商到 GPU 直连。请检查渲染器的 D3D11 设置。"
+    return ""
 
 
 def _native_failure(log):
@@ -183,6 +216,20 @@ def _playback_status(raw, modified):
             if models and models[0]["kind"] in {"rife", "vfg"}:
                 labels[0] += f"（{entry.get('factor', 1):.3g}×）"
             entry["display_title"] = " → ".join(labels) or "AnimeJaNai"
+            if entry.get("terminal_depth") in (8, 10):
+                # Producer allocations alone cannot confirm Direct3D consumption.
+                delivery = re.search(r"(?m)^GPU terminal (\d+) CPU fallback (\d+).*", log)
+                reader = re.search(r"(?m)^Renderer input GPU (\d+) CPU (\d+)", log)
+                gpu_used = bool(reader and int(reader[1]))
+                cpu_used = bool((delivery and int(delivery[2])) or (reader and int(reader[2])))
+                if gpu_used:
+                    entry["delivery"] = "mixed" if cpu_used else "gpu"
+                    if delivery and re.search(r"\bpulse [1-9]\d*\b", delivery[0]):
+                        entry["display_title"] += " · 渲染反馈"
+                elif cpu_used:
+                    entry["delivery"] = "cpu"
+            if "native layout 3" in log and "rife" in entry:
+                entry["display_title"] += " · 优化内核"
             runtime_error = log if log.startswith("Native CUDA failed: ") else ""
             issue = entry.get("error")
             # A custom model name can include spaces or parentheses. Each use
@@ -194,6 +241,12 @@ def _playback_status(raw, modified):
                 if confirmed_mode:
                     active_backends.append(f"NVIDIA VFG {confirmed_mode[1]}")
                     entry["active_vfg_mode"] = confirmed_mode[1].lower()
+                    workers = re.search(r"(?m)^VFG workers ([12]) predicted \d+ used \d+ secondary (\d+)", log)
+                    if workers:
+                        if workers[1] == "2" and int(workers[2]) > 0:
+                            entry["display_title"] += " · 双实例"
+                        elif workers[1] == "1":
+                            entry["display_title"] += " · 单实例"
             if issue or runtime_error:
                 entry["state"] = "unavailable"
                 entry["display_title"] += " · 未启用" if issue else " · 失败"
@@ -262,6 +315,8 @@ def _playback_status(raw, modified):
         "backend_summary": summary,
         "backend_tone": tone,
         "native_confirmed": confirmed,
+        **_renderer_info(raw, stages),
+        "delivery_note": _delivery_note(raw, stages),
         "gpu": gpu,
         "libaji_log": "\n\n".join(logs),
         "raw_status": raw,

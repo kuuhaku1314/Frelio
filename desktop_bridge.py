@@ -40,6 +40,7 @@ from policy import (
     DEFAULT_REPAIR_MODELS,
     DEFAULT_TARGET_FPS,
     DEFAULT_VFG_MODE,
+    VFG_PARALLEL_MODES,
     DEFAULT_VSR_QUALITY,
     DEFAULT_VSR_SOURCE,
     INTERPOLATION_FACTORS,
@@ -61,7 +62,7 @@ from policy import (
     registered_filename,
 )
 from potplayer.config import SETTINGS_FILE, UNIFIED_CONFIG as RULES, config_path, read_settings
-from potplayer.setup import change_system_filter_registration, filter_status
+from potplayer.setup import change_system_filter_registration, filter_status, renderer_status
 from potplayer.telemetry import read_snapshot as read_potplayer_snapshot
 
 
@@ -215,6 +216,7 @@ class BridgeState:
             "settings": self.settings,
             "filter_ready": ready,
             "filter_note": note,
+            "renderer": renderer_status(),
             "hardware": self._hardware_info(),
             "models": self._installed_models(),
             "performance": self._performance_data(),
@@ -261,6 +263,7 @@ class BridgeState:
             "mpv": mpv,
             "filter_ready": pot.get("filter_ready", False),
             "filter_note": pot.get("filter_note", ""),
+            "renderer": renderer_status(),
         }
 
     def save_rules(self, doc):
@@ -314,6 +317,8 @@ class BridgeState:
             return {"ok": False, "error": f"未知设置项：{key}"}
         if type(value) is not type(DEFAULTS[key]):
             return {"ok": False, "error": f"设置值类型无效：{key}"}
+        if key == "vfg_parallel" and value not in VFG_PARALLEL_MODES:
+            return {"ok": False, "error": "请选择可用的 VFG 并行模式"}
         if key in ("upscale", "rife") and value not in self.doc["models"][key]:
             return {"ok": False, "error": "请选择已登记的模型"}
         updated = {**self.settings, key: value}
@@ -334,8 +339,10 @@ class BridgeState:
         self.settings = updated
         return {"ok": True, "settings": self.settings}
 
-    def change_filter_registration(self, unregister=False, hwnd=0):
+    def change_filter_registration(self, unregister=False, hwnd=0, component="filter"):
         try:
+            if component != "filter":
+                return {"ok": False, "error": "未知的播放器组件"}
             launched = change_system_filter_registration(hwnd or 0, unregister=bool(unregister))
             ready, note = filter_status()
             return {"ok": True, "launched": bool(launched), "filter_ready": ready, "filter_note": note}
@@ -347,6 +354,9 @@ class BridgeState:
         mpv = read_mpv_snapshot()
         ready, note = filter_status()
         lines = [f"外部滤镜状态: {note}（就绪: {ready}）"]
+        renderer = renderer_status()
+        if renderer:
+            lines.append(f"Frelio Video Renderer: {renderer['note']}")
         if self.error:
             lines.append(self.error)
         hardware = self._hardware_info()
@@ -358,6 +368,8 @@ class BridgeState:
         for kind, title in (("animejanai", "RIFE / AnimeJaNai"), ("vfg", "NVIDIA VFG"), ("vsr", "NVIDIA VSR")):
             lines.append(f"{title}: {hardware['backends'][kind]['label']}")
         lines.append(f"统一配置文件: {RULES}")
+        if pot.get("delivery_note"):
+            lines.append(f"视频交付: {pot['delivery_note']}")
         if pot.get("error"):
             lines.append(f"\nPotPlayer 异常: {pot['error']}")
         if pot.get("libaji_log"):
@@ -400,6 +412,7 @@ def handle_request(state, request):
         return state.change_filter_registration(
             unregister=params.get("unregister", False),
             hwnd=params.get("hwnd", 0),
+            component=params.get("component", "filter"),
         )
     if method == "get_diagnostics":
         return state.get_diagnostics()

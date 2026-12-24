@@ -1,0 +1,92 @@
+diff --git a/Source/DX11VideoProcessor.cpp b/Source/DX11VideoProcessor.cpp
+--- a/Source/DX11VideoProcessor.cpp
++++ b/Source/DX11VideoProcessor.cpp
+@@ -637,7 +637,7 @@
+ 
+ 	DLog(L"CDX11VideoProcessor::Init() : D3D11CreateDevice() successfully with feature level {}.{}", (featurelevel >> 12), (featurelevel >> 8) & 0xF);
+ 
+-	hr = SetDevice(pDevice, nullptr);
++	hr = SetDevice(pDevice, nullptr, true);
+ 	pDevice->Release();
+ 
+ 	if (S_OK == hr) {
+@@ -783,6 +783,11 @@
+ 
+ void CDX11VideoProcessor::ReleaseSwapChain()
+ {
++	if (m_savedFrameLatency) {
++		CComQIPtr<IDXGIDevice1> device(m_pDevice);
++		if (device) device->SetMaximumFrameLatency(m_savedFrameLatency);
++		m_savedFrameLatency = 0;
++	}
+ 	if (m_pDXGISwapChain1) {
+ 		m_pDXGISwapChain1->SetFullscreenState(FALSE, nullptr);
+ 	}
+@@ -1305,7 +1310,7 @@
+ 	return hr;
+ }
+ 
+-HRESULT CDX11VideoProcessor::SetDevice(ID3D11Device *pDevice, ID3D11DeviceContext *pContext)
++HRESULT CDX11VideoProcessor::SetDevice(ID3D11Device *pDevice, ID3D11DeviceContext *pContext, bool privateDevice)
+ {
+ 	DLog(L"CDX11VideoProcessor::SetDevice()");
+ 
+@@ -1316,6 +1321,7 @@
+ 	CheckPointer(pDevice, E_POINTER);
+ 
+ 	HRESULT hr = pDevice->QueryInterface(IID_PPV_ARGS(&m_pDevice));
++	m_privateDevice = privateDevice;
+ 	if (FAILED(hr)) {
+ 		return hr;
+ 	}
+@@ -1588,7 +1594,28 @@
+ 			L"CDX11VideoProcessor::InitSwapChain() : Invalid window size {}x{}, use {}x{}",
+ 			m_windowRect.Width(), m_windowRect.Height(), desc1.Width, desc1.Height);
+ 
+-		hr = m_pDXGIFactory2->CreateSwapChainForHwnd(m_pDevice, m_hWnd, &desc1, nullptr, nullptr, &m_pDXGISwapChain1);
++		// Only override the legacy windowed SDR path on our own D3D11 device.
++		const bool trial = m_privateDevice && desc1.SwapEffect == DXGI_SWAP_EFFECT_DISCARD
++			&& IsWindows10OrGreater() && frelio::enabled(L"FRELIO_MPC_FLIP") && !frelio::enabled(L"FRELIO_MPCVR_STOCK");
++		if (trial) {
++			const auto legacy = desc1;
++			desc1.BufferCount = 2;
++			desc1.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
++			hr = m_pDXGIFactory2->CreateSwapChainForHwnd(m_pDevice, m_hWnd, &desc1, nullptr, nullptr, &m_pDXGISwapChain1);
++			if (SUCCEEDED(hr)) {
++				CComQIPtr<IDXGIDevice1> device(m_pDevice);
++				UINT previous = 0;
++				if (device && SUCCEEDED(device->GetMaximumFrameLatency(&previous)) && previous > 1
++						&& SUCCEEDED(device->SetMaximumFrameLatency(1))) {
++					m_savedFrameLatency = previous;
++				}
++			} else {
++				desc1 = legacy;
++			}
++		}
++		if (!m_pDXGISwapChain1) {
++			hr = m_pDXGIFactory2->CreateSwapChainForHwnd(m_pDevice, m_hWnd, &desc1, nullptr, nullptr, &m_pDXGISwapChain1);
++		}
+ 		DLogIf(FAILED(hr), L"CDX11VideoProcessor::InitSwapChain() : CreateSwapChainForHwnd() failed with error {}", HR2Str(hr));
+ 
+ 		m_lastFullscreenHMonitor = nullptr;
+diff --git a/Source/DX11VideoProcessor.h b/Source/DX11VideoProcessor.h
+--- a/Source/DX11VideoProcessor.h
++++ b/Source/DX11VideoProcessor.h
+@@ -48,6 +48,8 @@
+ 
+ 	// Direct3D 11
+ 	CComPtr<ID3D11Device1>        m_pDevice;
++	bool m_privateDevice = false;
++	UINT m_savedFrameLatency = 0;
+ 	CComPtr<ID3D11DeviceContext1> m_pDeviceContext;
+ 	CComPtr<ID3D11SamplerState>   m_pSamplerPoint;
+ 	CComPtr<ID3D11SamplerState>   m_pSamplerLinear;
+@@ -305,7 +307,7 @@
+ 	bool ToggleHDR(const DisplayConfig_t& displayConfig, const bool bEnableAdvancedColor);
+ 
+ public:
+-	HRESULT SetDevice(ID3D11Device *pDevice, ID3D11DeviceContext *pContext);
++	HRESULT SetDevice(ID3D11Device *pDevice, ID3D11DeviceContext *pContext, bool privateDevice = false);
+ 	HRESULT InitSwapChain(bool bWindowChanged);
+ 
+ 	BOOL VerifyMediaType(const CMediaType* pmt) override;

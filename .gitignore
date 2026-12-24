@@ -18,3 +18,5 @@ __pycache__/
 /desktop/dist/
 /desktop/src-tauri/target/
 /desktop/src-tauri/gen/
+/.codex-attachments/
+/frelio-showreel/

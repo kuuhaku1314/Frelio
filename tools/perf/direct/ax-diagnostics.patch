@@ -1,0 +1,105 @@
+diff --git a/vapoursynth_filter/src/frameserver.cpp b/vapoursynth_filter/src/frameserver.cpp
+--- a/vapoursynth_filter/src/frameserver.cpp
++++ b/vapoursynth_filter/src/frameserver.cpp
+@@ -15,6 +15,81 @@
+ constexpr const char *VPS_VAR_NAME_SOURCE_NODE = "VpsFilterSource";
+ constexpr const char *VPS_VAR_NAME_DISCONNECT  = "VpsFilterDisconnect";
+ constexpr const char *VPS_VAR_NAME_SOURCE_PATH = "VpsFilterSourcePath";
++
++// A diagnostic snapshot of this video path only. Do not take graph-wide
++// locks, ask the Filter Graph Manager, or follow the first pin of a tee.
++struct VideoRoute {
++    FILTER_INFO adjacent{};
++    FILTER_INFO renderer{};
++    wchar_t clsid[40]{};
++};
++
++void ReadVideoRoute(IPin *output, VideoRoute &route) {
++    if (!output) return;
++    ATL::CComPtr<IPin> input;
++    if (output->ConnectedTo(&input) != S_OK || !input) return;
++    CMediaType first;
++    if (output->ConnectionMediaType(&first) != S_OK || *first.Type() != MEDIATYPE_Video) return;
++
++    std::array<ATL::CComPtr<IUnknown>, 12> seen;
++    for (size_t depth = 0; depth < seen.size(); ++depth) {
++        PIN_INFO pin{};
++        if (input->QueryPinInfo(&pin) != S_OK || !pin.pFilter) return;
++        ATL::CComPtr<IBaseFilter> current;
++        current.Attach(pin.pFilter);
++        if (pin.dir != PINDIR_INPUT || FAILED(current->QueryInterface(IID_PPV_ARGS(&seen[depth])))) return;
++        for (size_t i = 0; i < depth; ++i)
++            if (seen[i].p == seen[depth].p) return;
++
++        auto name = [&](FILTER_INFO &info) {
++            if (current->QueryFilterInfo(&info) == S_OK) {
++                QueryFilterInfoReleaseGraph(info);
++                info.pGraph = nullptr;
++                info.achName[std::size(info.achName) - 1] = L'\0';
++            } else {
++                info.achName[0] = L'\0';
++            }
++        };
++        if (!depth) name(route.adjacent);
++
++        ATL::CComPtr<IEnumPins> pins;
++        if (current->EnumPins(&pins) != S_OK || !pins) return;
++        ATL::CComPtr<IPin> next;
++        for (unsigned count = 0; ; ++count) {
++            ATL::CComPtr<IPin> candidate;
++            const HRESULT hr = pins->Next(1, &candidate, nullptr);
++            if (hr == S_FALSE) break;
++            if (hr != S_OK || !candidate || count >= 64) return;
++            PIN_DIRECTION direction{};
++            if (candidate->QueryDirection(&direction) != S_OK) return;
++            if (direction != PINDIR_OUTPUT) continue;
++            ATL::CComPtr<IPin> connected;
++            const HRESULT link = candidate->ConnectedTo(&connected);
++            if (link == VFW_E_NOT_CONNECTED) continue;
++            if (link != S_OK || !connected) return;
++            CMediaType type;
++            if (candidate->ConnectionMediaType(&type) != S_OK) return;
++            if (*type.Type() != MEDIATYPE_Video) continue;
++            if (next) return; // More than one connected video output.
++            next = connected;
++        }
++        if (next) {
++            input = next;
++            continue;
++        }
++
++        // Never label a disconnected transform or an unidentifiable sink as a renderer.
++        ATL::CComQIPtr<IAMFilterMiscFlags> flags(current);
++        if (!(flags && (flags->GetMiscFlags() & AM_FILTER_MISC_FLAGS_IS_RENDERER))
++                && !ATL::CComQIPtr<IQualProp, &IID_IQualProp>(current)) return;
++        CLSID id{};
++        if (current->GetClassID(&id) == S_OK && id != CLSID_NULL)
++            StringFromGUID2(id, route.clsid, static_cast<int>(std::size(route.clsid)));
++        if (!depth) route.renderer = route.adjacent;
++        else name(route.renderer);
++        return;
++    }
++}
+ 
+ auto VS_CC SourceGetFrame(int n, int activationReason, void *instanceData, void **frameData, VSFrameContext *frameCtx, VSCore *core, const VSAPI *vsapi) -> const VSFrame * {
+     const CSynthFilter *filter = reinterpret_cast<const CSynthFilter *>(instanceData);
+@@ -151,6 +226,19 @@
+     if (filter == nullptr) {
+         AVSF_VPS_API->mapSetData(sourceInputs, VPS_VAR_NAME_SOURCE_PATH, nullptr, 0, dtUtf8, 0);
+     } else {
++        // Query once per playback script load, including ordinary CPU delivery.
++        auto publish = [&](const char *key, const WCHAR *value) {
++            const auto text = ConvertWideToUtf8(value && *value ? value : L"unknown");
++            AVSF_VPS_API->mapSetData(sourceInputs, key, text.data(), static_cast<int>(text.size()), dtUtf8, maReplace);
++        };
++        const auto fmt = filter->GetOutputFormat();
++        publish("VpsFilterOutputSubtype", fmt.pixelFormat ? fmt.pixelFormat->name : nullptr);
++        VideoRoute route;
++        ReadVideoRoute(filter->TerminalPin(), route);
++        publish("VpsFilterDownstream", route.adjacent.achName);
++        publish("VpsFilterRenderer", route.renderer.achName);
++        publish("VpsFilterRendererClsid", route.clsid);
++
+         const std::string sourcePathStr = ConvertWideToUtf8(filter->GetVideoSourcePath().native());
+         AVSF_VPS_API->mapSetData(sourceInputs, VPS_VAR_NAME_SOURCE_PATH, sourcePathStr.data(), static_cast<int>(sourcePathStr.size()), dtUtf8, 0);
+     }

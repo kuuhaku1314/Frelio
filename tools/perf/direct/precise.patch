@@ -1,0 +1,99 @@
+diff --git a/Source/DX11VideoProcessor.cpp b/Source/DX11VideoProcessor.cpp
+index 37f54f2..af56c97 100644
+--- a/Source/DX11VideoProcessor.cpp
++++ b/Source/DX11VideoProcessor.cpp
+@@ -453,6 +453,7 @@ CDX11VideoProcessor::CDX11VideoProcessor(CMpcVideoRenderer* pFilter, const Setti
+ 
+ CDX11VideoProcessor::~CDX11VideoProcessor()
+ {
++	if (m_presentTimer) CloseHandle(m_presentTimer);
+ 	for (const auto& [displayName, state] : m_hdrModeSavedState) {
+ 		DisplayConfig_t displayConfig = {};
+ 		if (GetDisplayConfig(displayName.c_str(), displayConfig)) {
+@@ -2761,6 +2762,35 @@ HRESULT CDX11VideoProcessor::CopySample(IMediaSample* pSample)
+ 	return hr;
+ }
+ 
++bool CDX11VideoProcessor::WaitForPresent(REFERENCE_TIME start)
++{
++	// The audio reference clock remains authoritative. Never accumulate a
++	// relative sleep error across frames. Limit this to progressive playback.
++	const int half = m_pFilter->HalfRefreshTicks();
++	if (!m_precisePresent || !half || !m_useStaging || !m_fastUpload || m_timerUnavailable
++			|| m_UsedSwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD || !m_privateDevice
++			|| start == INVALID_TIME || m_pFilter->m_filterState != State_Running) return false;
++	if (!m_presentTimer) {
++		m_presentTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
++			TIMER_MODIFY_STATE | SYNCHRONIZE);
++		if (!m_presentTimer) {
++			m_timerUnavailable = true;
++			return false;
++		}
++	}
++	CRefTime now;
++	if (FAILED(m_pFilter->StreamTime(now))) return false;
++	// The previous 150 Hz ETW run placed the median scan-out 1.16 ms after
++	// PTS. Reserve 1 ms of submission time in addition to half a refresh.
++	const auto remaining = start - REFERENCE_TIME(now) - half - 10000;
++	if (remaining <= 0) return true;
++	if (remaining > 200000) return false;
++	LARGE_INTEGER delay;
++	delay.QuadPart = -remaining;
++	if (!SetWaitableTimer(m_presentTimer, &delay, 0, nullptr, nullptr, FALSE)) return false;
++	return WaitForSingleObject(m_presentTimer, 24) == WAIT_OBJECT_0;
++}
++
+ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTime)
+ {
+ 	CheckPointer(m_TexSrcVideo.pTexture, E_FAIL);
+@@ -2965,7 +2995,7 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
+ 		if (m_fastUpload && field == 1 && m_pFilter->m_filterState == State_Running) {
+ 			m_pDeviceContext->Flush();
+ 		}
+-		SyncFrameToStreamTime(frameStartTime);
++		if (!WaitForPresent(frameStartTime)) SyncFrameToStreamTime(frameStartTime);
+ 	}
+ 
+ 	g_bPresent = true;
+diff --git a/Source/DX11VideoProcessor.h b/Source/DX11VideoProcessor.h
+index b870958..81ba9f0 100644
+--- a/Source/DX11VideoProcessor.h
++++ b/Source/DX11VideoProcessor.h
+@@ -50,6 +50,10 @@ private:
+ 	CComPtr<ID3D11Device1>        m_pDevice;
+ 	bool m_privateDevice = false;
+ 	UINT m_savedFrameLatency = 0;
++	HANDLE m_presentTimer = nullptr;
++	bool m_timerUnavailable = false;
++	const bool m_precisePresent = frelio::enabled(L"FRELIO_MPC_PRECISE");
++	bool WaitForPresent(REFERENCE_TIME start);
+ 	CComPtr<ID3D11DeviceContext1> m_pDeviceContext;
+ 	CComPtr<ID3D11SamplerState>   m_pSamplerPoint;
+ 	CComPtr<ID3D11SamplerState>   m_pSamplerLinear;
+diff --git a/Source/renbase2.cpp b/Source/renbase2.cpp
+index 8bec936..ffce52f 100644
+--- a/Source/renbase2.cpp
++++ b/Source/renbase2.cpp
+@@ -583,7 +583,8 @@ HRESULT CBaseVideoRenderer2::ShouldDrawSampleNow(IMediaSample *pMediaSample,
+     {
+         // We never mix in a negative wait.  This causes us to believe in fast machines
+         // slightly more.
+-        int trL = trLate<0 ? -trLate : 0;
++        // Use actual preparation slack, not a prediction of scan-out.
++        int trL = trTrueLate < 0 ? -trTrueLate : 0;
+         trWaitAvg = (trL + m_trWaitAvg*(AVGPERIOD-1))/AVGPERIOD;
+     }
+ 
+diff --git a/Source/renbase2.h b/Source/renbase2.h
+index 913ec65..86a8c4f 100644
+--- a/Source/renbase2.h
++++ b/Source/renbase2.h
+@@ -160,6 +160,8 @@ public:
+ 
+     ~CBaseVideoRenderer2();
+ 
++	int HalfRefreshTicks() const { return m_halfRefreshTicks.load(std::memory_order_relaxed); }
++
+ 	bool HighRefresh(REFERENCE_TIME duration) const {
+ 		return duration > 0 && duration < 125000 && m_highRefresh.load(std::memory_order_relaxed);
+ 	}

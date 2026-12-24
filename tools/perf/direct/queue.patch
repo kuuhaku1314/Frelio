@@ -1,0 +1,247 @@
+diff --git a/Source/GpuInput.h b/Source/GpuInput.h
+--- a/Source/GpuInput.h
++++ b/Source/GpuInput.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ #include "SurfaceAbi.h"
+ #include <d3dcompiler.h>
++#include <d3d11_4.h>
+ #include <cuda.h>
+ #include <cudaD3D11.h>
+ #pragma comment(lib, "d3dcompiler.lib")
+@@ -30,7 +31,63 @@
+         bool pending = false;
+         CComPtr<IFrame> owner;
+         CUevent copied = nullptr;
++        UINT64 serial = 0;
+     };
++    CComPtr<ID3D11Fence> fence_;
++    CComPtr<ID3D11DeviceContext4> waitQueue_;
++    CUexternalSemaphore ready_ = nullptr;
++    UINT64 serial_ = 0;
++
++    bool createFence(ID3D11Device *device) {
++        CComQIPtr<ID3D11Device5> modern(device);
++        if (!modern) return false;
++        CComPtr<ID3D11DeviceContext> immediate;
++        modern->GetImmediateContext(&immediate);
++        if (FAILED(immediate->QueryInterface(IID_PPV_ARGS(&waitQueue_))) ||
++            FAILED(modern->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&fence_)))) return false;
++        HANDLE handle = nullptr;
++        if (FAILED(fence_->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &handle))) return false;
++        CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC sem{};
++        sem.type = CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D11_FENCE;
++        sem.handle.win32.handle = handle;
++        CUresult status = cuImportExternalSemaphore(&ready_, &sem);
++        CloseHandle(handle);
++        return status == CUDA_SUCCESS;
++    }
++
++    struct DirectTarget {
++        ID3D11Texture2D* image = nullptr; // retained by the unordered access views
++        CComPtr<ID3D11UnorderedAccessView> planes[2];
++    };
++    DirectTarget targets_[16];
++    bool direct_ = false;
++    unsigned uavCount_ = 0;
++    const bool wantDirect_ = enabled(L"FRELIO_GPU_UAV");
++
++    DirectTarget* directTarget(ID3D11Device *device, ID3D11Texture2D *image, DXGI_FORMAT fmt) {
++        if (!wantDirect_ || !image) return nullptr;
++        for (auto &target : targets_) {
++            if (target.image == image) return target.planes[0] && target.planes[1] ? &target : nullptr;
++            if (target.image) continue;
++            D3D11_TEXTURE2D_DESC desc{};
++            image->GetDesc(&desc);
++            if (desc.Format != fmt || desc.Width != w_ || desc.Height != h_ || !(desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS))
++                return nullptr;
++            const bool ten = fmt == DXGI_FORMAT_P010;
++            DirectTarget created{};
++            for (int uv : {0,1}) {
++                D3D11_UNORDERED_ACCESS_VIEW_DESC uav{};
++                uav.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
++                uav.Format = uv ? (ten ? DXGI_FORMAT_R16G16_UINT : DXGI_FORMAT_R8G8_UINT)
++                                : (ten ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R8_UINT);
++                if (FAILED(device->CreateUnorderedAccessView(image, &uav, &created.planes[uv]))) return nullptr;
++            }
++            created.image = image;
++            target = created;
++            return &target;
++        }
++        return nullptr;
++    }
+     Slot slots_[3];
+     Slot *prepared_ = nullptr;
+     CComPtr<ID3D11Texture2D> read_;
+@@ -53,7 +110,7 @@
+         wcscat_s(path, L".gpu");
+         FILE *fp = nullptr;
+         if (!_wfopen_s(&fp, path, L"ab")) {
+-            fprintf(fp, "id=%u verified=%u bad=%u code=%u fallback=%u\n", count_, matches_, bad_, code, misses_);
++            fprintf(fp, "id=%u verified=%u bad=%u code=%u fallback=%u fence=%llu uav=%u\n", count_, matches_, bad_, code, misses_, serial_, uavCount_);
+             fclose(fp);
+         }
+     }
+@@ -154,15 +211,19 @@
+                     D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, nullptr))) return false;
+             if (FAILED(device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &cs_[uv]))) return false;
+         }
++        if (enabled(L"FRELIO_GPU_FENCE") && !createFence(device)) {
++            ready_ = nullptr;
++            log(4001);
++        }
+         device_ = device;
+         return true;
+     }
+ 
+-    bool compare(ID3D11DeviceContext *dc, IMediaSample *sample, int pitch) {
++    bool compare(ID3D11DeviceContext *dc, IMediaSample *sample, int pitch, ID3D11Texture2D *actual) {
+         BYTE *host = nullptr;
+         if (pitch < int(pitch_) || int64_t(pitch) * rows_ > sample->GetSize() ||
+             sample->GetPointer(&host) != S_OK || !host) return false;
+-        dc->CopyResource(read_, output);
++        dc->CopyResource(read_, actual);
+         D3D11_MAPPED_SUBRESOURCE mapped{};
+         if (FAILED(dc->Map(read_, 0, D3D11_MAP_READ, 0, &mapped))) return false;
+         bool same = true;
+@@ -193,12 +254,20 @@
+                         if (slot.image) cuMipmappedArrayDestroy(slot.image);
+                         if (slot.memory) cuDestroyExternalMemory(slot.memory);
+                     }
++                    if (ready_) cuDestroyExternalSemaphore(ready_);
+                     if (stream_) cuStreamDestroy(stream_);
+                 }
+             }
+             cuDevicePrimaryCtxRelease(adapter_);
+         }
++        for (auto &target : targets_) target = DirectTarget{};
++        uavCount_ = 0;
++        direct_ = false;
+         for (auto &slot : slots_) slot = Slot{};
++        ready_ = nullptr;
++        fence_.Release();
++        waitQueue_.Release();
++        serial_ = 0;
+         held_ = nullptr;
+         stream_ = nullptr;
+         device_ = nullptr;
+@@ -271,14 +340,21 @@
+             cp.Height = rows_;
+             slot.owner = frame;
+             if (cuMemcpy2DAsync(&cp, stream_) || cuEventRecord(slot.copied, stream_)) return fail(5);
++            if (ready_) {
++                CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS signal{};
++                slot.serial = ++serial_;
++                signal.params.fence.value = slot.serial;
++                if (cuSignalExternalSemaphoresAsync(&ready_, &signal, 1, stream_)) return fail(7);
++            }
+             prepared_ = &slot;
+             return true;
+         }
+         return false;
+     }
+ 
++    bool direct() const { return direct_; }
+     bool send(ID3D11Device *device, ID3D11DeviceContext *dc, IFrame *frame, IMediaSample *sample,
+-              UINT width, UINT height, DXGI_FORMAT fmt, int stride) {
++              UINT width, UINT height, DXGI_FORMAT fmt, int stride, ID3D11Texture2D *target) {
+         // A retained COM identity makes a recycled pointer, flush or redisplay
+         // unable to consume a stale transfer from a different sample.
+         if (!prepared_ || prepared_->owner.p != frame || device != device_ || width != w_ || height != h_ ||
+@@ -287,16 +363,21 @@
+         }
+         auto &slot = *prepared_;
+         prepared_ = nullptr;
+-        {
++        if (ready_) {
++            if (FAILED(waitQueue_->Wait(fence_, slot.serial))) return fail(8);
++        } else {
+             Context context(held_);
+             if (context.status != CUDA_SUCCESS || cuEventSynchronize(slot.copied)) return fail(6);
+             slot.owner.Release();
+         }
+         if (enabled(L"FRELIO_TEST_FALLBACK")) return false;
++        auto *dst = directTarget(device, target, fmt);
++        direct_ = dst != nullptr;
++        if (direct_) ++uavCount_;
+         ID3D11ShaderResourceView *source = slot.source;
+         dc->CSSetShaderResources(0, 1, &source);
+         for (int uv : {0, 1}) {
+-            ID3D11UnorderedAccessView *view = planes_[uv];
++            ID3D11UnorderedAccessView *view = dst ? dst->planes[uv] : planes_[uv];
+             dc->CSSetShader(cs_[uv], nullptr, 0);
+             dc->CSSetUnorderedAccessViews(0, 1, &view, nullptr);
+             dc->Dispatch((pitch_ / 4 + 31) / 32, ((uv ? h_/2 : h_) + 7) / 8, 1);
+@@ -310,7 +391,7 @@
+         slot.pending = true;
+         ++count_;
+         if (verify_ && (count_ <= 12 || count_ % 37 == 0 || checkAll_)) {
+-            if (!compare(dc, sample, stride)) {
++            if (!compare(dc, sample, stride, dst ? target : output.p)) {
+                 ++bad_;
+                 return fail(1002);
+             }
+diff --git a/Source/DX11VideoProcessor.cpp b/Source/DX11VideoProcessor.cpp
+--- a/Source/DX11VideoProcessor.cpp
++++ b/Source/DX11VideoProcessor.cpp
+@@ -2691,8 +2691,10 @@
+ 			if (link->Frame(&frame) == S_OK) {
+ 				if (m_D3D11VP.IsReady() && !m_bInterlaced && m_SampleFormat == D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE &&
+ 						(m_srcDXGIFormat == DXGI_FORMAT_NV12 || m_srcDXGIFormat == DXGI_FORMAT_P010) &&
+-						m_cuda.send(m_pDevice, m_pDeviceContext, frame, pSample, m_srcWidth, m_srcHeight, m_srcDXGIFormat, m_srcPitch)) {
+-					m_pDeviceContext->CopyResource(m_D3D11VP.GetNextInputTexture(m_SampleFormat), m_cuda.output);
++						m_cuda.send(m_pDevice, m_pDeviceContext, frame, pSample, m_srcWidth, m_srcHeight, m_srcDXGIFormat, m_srcPitch, m_D3D11VP.PendingInputTexture())) {
++					auto *dst = m_D3D11VP.GetNextInputTexture(m_SampleFormat);
++					if (!dst) return E_FAIL;
++					if (!m_cuda.direct()) m_pDeviceContext->CopyResource(dst, m_cuda.output);
+ 					m_fastUpload = true;
+ 					if (updateStats) UpdateStatsStatic();
+ 					m_RenderStats.copyticks = GetPreciseTick() - tick;
+diff --git a/Source/D3D11VP.h b/Source/D3D11VP.h
+--- a/Source/D3D11VP.h
++++ b/Source/D3D11VP.h
+@@ -252,6 +252,10 @@
+ 	void GetVPParams(D3D11_VIDEO_PROCESSOR_CAPS& caps, UINT& rateConvIndex, D3D11_VIDEO_PROCESSOR_RATE_CONVERSION_CAPS& rateConvCaps);
+ 	BOOL IsPqSupported() { return m_bConvSupportedG2084; }
+ 
++	ID3D11Texture2D* PendingInputTexture() {
++		// Rotation always moves the oldest texture to the back.
++		return m_VideoTextures.Size() ? *m_VideoTextures.GetTexture(0) : nullptr;
++	}
+ 	ID3D11Texture2D* GetNextInputTexture(const D3D11_VIDEO_FRAME_FORMAT vframeFormat);
+ 	void SetInputVideoData(ID3D11Texture2D* pTexture, IMediaSample* pSample, UINT ArraySlice, const D3D11_VIDEO_FRAME_FORMAT vframeFormat);
+ 	void ResetFrameOrder();
+diff --git a/Source/D3D11VP.cpp b/Source/D3D11VP.cpp
+--- a/Source/D3D11VP.cpp
++++ b/Source/D3D11VP.cpp
+@@ -24,6 +24,7 @@
+ #include "DX11Helper.h"
+ #include "IVideoRenderer.h"
+ 
++#include "SurfaceAbi.h"
+ #include "D3D11VP.h"
+ 
+ int ValueDXVA2toD3D11(const DXVA2_Fixed32 fixed, const D3D11_VIDEO_PROCESSOR_FILTER_RANGE& range)
+@@ -424,6 +425,22 @@
+ 		ID3D11Texture2D** ppTexture = m_VideoTextures.GetTexture(i);
+ 		D3D11_TEXTURE2D_DESC texdesc = CreateTex2DDesc(m_srcFormat, m_srcWidth, m_srcHeight, Tex2D_Default);
+ 
++		if (frelio::enabled(L"FRELIO_GPU_UAV") && !frelio::enabled(L"FRELIO_MPCVR_STOCK") &&
++				(m_srcFormat == DXGI_FORMAT_NV12 || m_srcFormat == DXGI_FORMAT_P010)) {
++			auto writable = texdesc;
++			writable.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
++			CComPtr<ID3D11Texture2D> input;
++			if (SUCCEEDED(pDevice->CreateTexture2D(&writable, nullptr, &input))) {
++				D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC vd{};
++				vd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
++				hr = m_pVideoDevice->CreateVideoProcessorInputView(input, m_pVideoProcessorEnum, &vd, m_VideoTextures.GetInputView(i));
++				if (SUCCEEDED(hr)) {
++					*ppTexture = input.Detach();
++					continue;
++				}
++			}
++		}
++
+ 		hr = pDevice->CreateTexture2D(&texdesc, nullptr, ppTexture);
+ 		if (S_OK == hr) {
+ 			D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inputViewDesc = {};

@@ -20,6 +20,10 @@ FILTER_NAME = "Frelio VapourSynth Filter"
 FILTER_CONFIG = FILTER.with_name("frelio_vapoursynth_filter.ini")
 FILTER_SCRIPT = ROOT / "potplayer" / "frelio.vpy"
 FILTER_CLSID = "{B5955464-4567-4A2D-855D-E2A439354DA0}"
+RENDERER = DATA / "potplayer" / "renderer" / "FrelioVideoRenderer64.ax"
+PAIRED_BUILD = (ROOT / "data" / "potplayer" / "renderer").is_dir() or (ROOT / "sources" / "Frelio-DirectShow-sources.zip").is_file()
+RENDERER_CLSID = "{719B1B65-4E5C-4D9A-9436-36D172590B2B}"
+RENDERER_PAGES = ("{701EF6A6-7ACE-4820-820C-7E553EBB1DFE}", "{56837BB8-7DAA-4B24-BEE1-5487A7C744A3}")
 VIDEO_TYPE = "{73646976-0000-0010-8000-00AA00389B71}"
 VIDEO_SUBTYPES = ("NV12", "YV12", "I420", "IYUV", "P010", "P016", "P210", "P216", "YV24", "Y410", "Y416")
 
@@ -42,23 +46,36 @@ def prepare_filter():
 
 
 def change_system_filter_registration(owner, *, unregister=False):
-    """Use the project's DirectShow filter to register or unregister its classes."""
+    """The paired build registers both components in the same elevated process."""
+    paired = RENDERER.is_file()
+    if PAIRED_BUILD and not paired:
+        raise FileNotFoundError("缺少 Frelio Video Renderer，请重新完整解压发行包")
+    if paired and len(str(RENDERER).encode("utf-16-le")) >= 520:
+        raise OSError("渲染器路径过长，请解压到更短的目录后重新注册")
     if unregister:
         registered = _registered_filter()
-        if registered is None:
-            raise OSError("Windows 中没有已注册的 Frelio 滤镜")
-        if registered != FILTER and registered.is_file():
-            raise OSError(f"当前注册的滤镜位于 {registered}，请在对应的 Frelio 目录中注销")
+        renderer = _registered_filter(RENDERER_CLSID) if paired else None
+        if registered is None and renderer is None:
+            raise OSError("Windows 中没有已注册的 Frelio 播放组件")
+        if registered not in (None, FILTER) or renderer not in (None, RENDERER):
+            raise OSError("播放组件已指向其他位置，请在对应的 Frelio 目录中注销")
         if not FILTER.is_file():
             raise FileNotFoundError("缺少 Frelio 的外部滤镜")
     else:
         prepare_filter()
+    return _run_registration(owner, unregister, paired)
+
+
+def _run_registration(owner, unregister, paired):
     shell = win.WinDLL("shell32", use_last_error=True)
     execute = shell.ShellExecuteW
     execute.argtypes = [wt.HWND, wt.LPCWSTR, wt.LPCWSTR, wt.LPCWSTR, wt.LPCWSTR, win.c_int]
     execute.restype = wt.HINSTANCE
     regsvr32 = Path(os.environ["SystemRoot"]) / "System32" / "regsvr32.exe"
-    args = ["/u", str(FILTER)] if unregister else [str(FILTER)]
+    args = ["/u"] if unregister else []
+    if paired:
+        args.extend(["/n", "/i:FrelioPair"])
+    args.append(str(FILTER))
     result = execute(owner, "runas", str(regsvr32), list2cmdline(args), None, 1)
     if (result or 0) <= 32:
         error = win.get_last_error()
@@ -68,11 +85,48 @@ def change_system_filter_registration(owner, *, unregister=False):
     return True
 
 
-def _registered_filter():
+def _registered_filter(clsid=FILTER_CLSID):
     try:
-        return Path(winreg.QueryValue(winreg.HKEY_CLASSES_ROOT, rf"CLSID\{FILTER_CLSID}\InprocServer32"))
+        path = winreg.QueryValue(winreg.HKEY_CLASSES_ROOT, rf"CLSID\{clsid}\InprocServer32")
+        return Path(path) if path else None
     except FileNotFoundError:
         return None
+
+
+def _listed_filter(clsid, name):
+    category = r"CLSID\{083863F1-70DE-11D0-BD40-00A0C911CE86}\Instance"
+    try:
+        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, category + "\\" + clsid) as key:
+            identity = winreg.QueryValueEx(key, "CLSID")[0]
+            friendly = winreg.QueryValueEx(key, "FriendlyName")[0]
+            data, kind = winreg.QueryValueEx(key, "FilterData")
+            return (isinstance(identity, str) and identity.upper() == clsid and friendly == name
+                    and kind == winreg.REG_BINARY and len(data) >= 12)
+    except FileNotFoundError:
+        return False
+
+
+def renderer_status():
+    """Registration is independent of the renderer selected by the player."""
+    if not RENDERER.is_file():
+        if PAIRED_BUILD:
+            return dict(ready=False, owned=False, note="缺少 Frelio Video Renderer，请重新完整解压发行包")
+        return None
+    try:
+        registered = _registered_filter(RENDERER_CLSID)
+        if registered == RENDERER:
+            if (all(_registered_filter(page) == RENDERER for page in RENDERER_PAGES)
+                    and _listed_filter(RENDERER_CLSID, "Frelio Video Renderer")):
+                return dict(ready=True, owned=True, note="已注册。在 PotPlayer 中选用 Frelio Video Renderer")
+            return dict(ready=False, owned=True, note="渲染器注册不完整，请重新注册")
+        elif registered:
+            note = ("已注册到另一份 Frelio，注册可切换至本目录" if registered.is_file()
+                    else "原渲染器文件已移除，重新注册即可修复")
+        else:
+            note = "独立于 MPC Video Renderer，注册后需在 PotPlayer 中选用"
+    except OSError as error:
+        note = f"无法读取渲染器注册信息：{error}"
+    return dict(ready=False, owned=False, note=note)
 
 
 def filter_status():
@@ -81,6 +135,8 @@ def filter_status():
         return False, "缺少外部滤镜或 libaji 节点"
     try:
         registered = _registered_filter()
+        if registered == FILTER and not _listed_filter(FILTER_CLSID, FILTER_NAME):
+            return False, "系统滤镜列表缺少 Frelio，请重新注册"
     except OSError as error:
         return False, f"无法读取 Windows 滤镜注册信息：{error}"
     if registered == FILTER and FILTER_CONFIG.is_file():

@@ -104,6 +104,7 @@ export function App() {
           mpv: data.telemetry.mpv,
           filter_ready: data.filter_ready,
           filter_note: data.filter_note,
+          renderer: data.renderer,
         });
         setStartupState(startup);
       } catch (err) {
@@ -325,11 +326,12 @@ export function App() {
   };
 
   const handleRegisterFilter = async (unregister: boolean) => {
+    const label = telemetry.renderer ? "滤镜和渲染器" : "滤镜";
     try {
       const res = await changeFilterRegistration(unregister);
       if (res.ok) {
         if (res.launched) {
-          showToast(`等待 Windows 确认滤镜${unregister ? "注销" : "注册"}`);
+          showToast(`等待 Windows 确认${label}${unregister ? "注销" : "注册"}`);
         }
         if (res.filter_note !== undefined) {
           setTelemetry((prev) => ({
@@ -339,7 +341,7 @@ export function App() {
           }));
         }
       } else {
-        showToast(res.error || "滤镜操作失败", "error");
+        showToast(res.error || `${label}操作失败`, "error");
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), "error");
@@ -366,7 +368,7 @@ export function App() {
           onSelect={handleSelectPage}
           pipelinesDirty={isDirty}
           globalEnabled={boot?.doc.enabled !== false}
-          filterReady={telemetry.filter_ready}
+          filterReady={telemetry.filter_ready && telemetry.renderer?.ready !== false}
           livePlayer={livePlayer}
         />
 

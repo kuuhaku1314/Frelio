@@ -1,0 +1,55 @@
+diff --git a/filter_common/src/main.cpp b/filter_common/src/main.cpp
+--- a/filter_common/src/main.cpp
++++ b/filter_common/src/main.cpp
+@@ -109,12 +109,49 @@
+ };
+ int g_cTemplates = sizeof(g_Templates) / sizeof(g_Templates[0]);
+ 
++// Registering a newer copy may take over an older path. Never let an old
++// uninstall request (including one paused for UAC) remove the replacement.
++static auto UpdateRegistration(bool install) -> HRESULT {
++    ATL::CHandle mutex(CreateMutexW(nullptr, FALSE, L"Global\\FrelioVapourSynthFilter.B5955464.Registration"));
++    if (!mutex) return HRESULT_FROM_WIN32(GetLastError());
++    const DWORD locked = WaitForSingleObject(mutex, 10000);
++    if (locked == WAIT_FAILED) return HRESULT_FROM_WIN32(GetLastError());
++    if (locked != WAIT_OBJECT_0 && locked != WAIT_ABANDONED) return HRESULT_FROM_WIN32(ERROR_BUSY);
++    struct Unlock {
++        HANDLE mutex;
++        ~Unlock() { ReleaseMutex(mutex); }
++    } unlock{mutex};
++
++    if (install) return SynthFilter::RegisterFilter();
++
++    // Match the long-path support of Frelio's patched DirectShow BaseClasses.
++    wchar_t path[32768]{};
++    const DWORD length = GetModuleFileNameW(g_hInst, path, 32768);
++    if (!length) return HRESULT_FROM_WIN32(GetLastError());
++    if (length >= 32768) return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
++
++    bool found = false;
++    for (const auto &entry : g_Templates) {
++        wchar_t guid[40]{}, key[80]{}, owner[32768]{};
++        if (!StringFromGUID2(*entry.m_ClsID, guid, 40)) return E_FAIL;
++        swprintf_s(key, L"CLSID\\%s\\InprocServer32", guid);
++        DWORD size = sizeof(owner);
++        const auto error = RegGetValueW(HKEY_CLASSES_ROOT, key, nullptr, RRF_RT_REG_SZ, nullptr, owner, &size);
++        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) continue;
++        if (error != ERROR_SUCCESS) return HRESULT_FROM_WIN32(error);
++        if (CompareStringOrdinal(path, -1, owner, -1, TRUE) != CSTR_EQUAL)
++            return HRESULT_FROM_WIN32(ERROR_NOT_OWNER);
++        found = true;
++    }
++    return found ? AMovieDllRegisterServer2(FALSE) : S_OK;
++}
++
+ auto STDAPICALLTYPE DllRegisterServer() -> HRESULT {
+-    return SynthFilter::RegisterFilter();
++    return UpdateRegistration(true);
+ }
+ 
+ auto STDAPICALLTYPE DllUnregisterServer() -> HRESULT {
+-    return AMovieDllRegisterServer2(FALSE);
++    return UpdateRegistration(false);
+ }
+ 
+ extern "C" DECLSPEC_NOINLINE auto WINAPI DllEntryPoint(HINSTANCE hInstance, ULONG ulReason, __inout_opt LPVOID pv) -> BOOL;

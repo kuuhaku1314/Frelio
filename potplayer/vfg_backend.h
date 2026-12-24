@@ -1,6 +1,7 @@
 // Included after Surface in libaji_bridge.cpp. NvCVImage descriptors are allocated
 // by the VFX runtime so the bridge does not depend on the SDK's struct layout.
 struct NvCVImage;
+#include "vfg_graph.h"
 
 class NvidiaVideoEffect {
     using Effect = void *;
@@ -13,6 +14,7 @@ class NvidiaVideoEffect {
         CUdeviceptr pixels = 0;
         NvCVImage *image = nullptr;
         int64_t id = -1;
+        int matrix = 0, range = 0, siting = 0;
         int width = 0, height = 0, pitch = 0;
     };
 
@@ -30,6 +32,7 @@ class NvidiaVideoEffect {
     Rgb left_, right_, output_;
     bool tenBit_ = false;
     unsigned loadedMode_ = 1;
+    VfgGraphs graphs_;
 
     Status (*createImage_)(unsigned, unsigned, int, int, unsigned, unsigned, unsigned, NvCVImage **) = nullptr;
     void (*deallocImage_)(NvCVImage *) = nullptr;
@@ -74,13 +77,17 @@ class NvidiaVideoEffect {
               "Converting the NVIDIA VFX frame on CUDA");
     }
 
-    void convert(const Surface &input, Rgb &rgb, int64_t id, Color color, int siting) {
-        if (rgb.id == id)
+    void convert(const Surface &input, Rgb &rgb, int64_t id, int matrix, int range, int siting) {
+        if (id >= 0 && rgb.id == id && rgb.matrix == matrix && rgb.range == range && rgb.siting == siting)
             return;
+        auto color = colorParams(matrix, range);
         CUdeviceptr y = input.device, uv = y + input.lumaSize();
         void *args[] = {&y, &uv, &rgb.pixels, &rgb.pitch, &rgb.width, &rgb.height, &color, &siting};
         launch(toRgb_, rgb.width, rgb.height, args);
         rgb.id = id;
+        rgb.matrix = matrix;
+        rgb.range = range;
+        rgb.siting = siting;
     }
 
 public:
@@ -88,6 +95,7 @@ public:
 
     // Filter destroys this backend with its CUDA context current and stream drained.
     ~NvidiaVideoEffect() {
+        graphs_.clear();
         if (effect_) destroyEffect_(effect_);
         for (auto *rgb : {&left_, &right_, &output_}) {
             if (rgb->image) destroyImage_(rgb->image);
@@ -100,6 +108,8 @@ public:
         static constexpr const char *names[] = {"Low", "Medium", "High"};
         return names[loadedMode_];
     }
+
+    const char *vfgGraphStatus() const { return graphs_.status(); }
 
 private:
     void openRuntime(const std::filesystem::path &runtime, bool tenBit) {
@@ -135,7 +145,7 @@ private:
     }
 
 public:
-    void openVfg(const std::filesystem::path &runtime, CUdevice device, int width, int height, bool tenBit, unsigned mode) {
+    void openVfg(const std::filesystem::path &runtime, CUdevice device, int width, int height, bool tenBit, unsigned mode, bool paired) {
         int major = 0, minor = 0;
         check(cuda_.cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device),
               "Checking NVIDIA VFG GPU support");
@@ -158,6 +168,7 @@ public:
             throw std::runtime_error("NVIDIA VFG loaded a different model mode");
         verify(setImage_(effect_, "DstImage0", output_.image), "binding the output image");
         verify(setU32_(effect_, "FrameMultiplier", 0), "selecting explicit timesteps");
+        graphs_.open(cuda_.library, paired);
     }
 
     void openVsr(const std::filesystem::path &runtime, const Surface &input, const Surface &output, unsigned mode) {
@@ -208,24 +219,24 @@ private:
 public:
     void interpolate(const Surface &a, int64_t aId, const Surface &b, int64_t bId, const Surface &out,
                      float time, int matrix, int range, int siting) {
-        const auto color = colorParams(matrix, range);
-        if (right_.id == aId || left_.id == bId)
+        if (aId != bId && ((aId >= 0 && right_.id == aId) || (bId >= 0 && left_.id == bId)))
             std::swap(left_, right_);
-        convert(a, left_, aId, color, siting);
-        convert(b, right_, bId, color, siting);
+        convert(a, left_, aId, matrix, range, siting);
+        convert(b, right_, bId, matrix, range, siting);
         verify(setImage_(effect_, "SrcImage0", left_.image), "binding the previous image");
         verify(setImage_(effect_, "SrcImage1", right_.image), "binding the next image");
         verify(setF32_(effect_, "Timestep", time), "setting the interpolation time");
-        verify(runEffect_(effect_, 1), "generating the frame");
-        writeYuv(out, color);
+        const auto run = [&]() noexcept { return runEffect_(effect_, 1); };
+        if (!graphs_.submit(stream_, left_.pixels, right_.pixels, output_.pixels, time, run))
+            verify(run(), "generating the frame");
+        writeYuv(out, colorParams(matrix, range));
     }
 
     void runVsr(const Surface &input, int64_t id, const Surface &out, int matrix, int range, int siting) {
-        const auto color = colorParams(matrix, range);
-        convert(input, left_, id, color, siting);
+        convert(input, left_, id, matrix, range, siting);
         // On the tested SDK, a nonblocking custom stream can return the preceding VSR frame.
         check(cuda_.cuStreamSynchronize(nullptr), "Completing the VSR input conversion");
         verify(runEffect_(effect_, 0), "processing the current VSR frame"); // Synchronous SDK call.
-        writeYuv(out, color);
+        writeYuv(out, colorParams(matrix, range));
     }
 };

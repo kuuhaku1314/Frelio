@@ -174,28 +174,70 @@ export function SettingsPage({
         <div className="rounded-xl border border-white/[0.08] bg-[#1E1E1E] divide-y divide-white/[0.06]">
           <div className="flex items-center justify-between gap-4 px-5 py-3.5">
             <div className="min-w-0">
-              <div className="text-[13px] font-medium text-[#ECECEC]">PotPlayer 外部滤镜</div>
-              <div className="mt-0.5 truncate text-[12px] text-[#84848C]">
-                {telemetry.filter_note}
+              <div className="text-[13px] font-medium text-[#ECECEC]">
+                {telemetry.renderer ? "PotPlayer 滤镜与渲染器" : "PotPlayer 外部滤镜"}
               </div>
+              <div className="mt-0.5 text-[12px] text-[#A1A1AA]">
+                {telemetry.renderer
+                  ? "注册后，在 PotPlayer 的全局滤镜优先权中添加 Frelio VapourSynth Filter 和 Frelio Video Renderer。"
+                  : telemetry.filter_note}
+              </div>
+              {telemetry.renderer && (
+                <div className="mt-1 flex flex-wrap gap-x-3 text-[12px]">
+                  <span className={telemetry.filter_ready ? "text-[#6ACD94]" : "text-[#E4BC77]"} title={telemetry.filter_note}>
+                    滤镜{telemetry.filter_ready ? "已注册" : "待注册"}
+                  </span>
+                  <span className={telemetry.renderer.ready ? "text-[#6ACD94]" : "text-[#E4BC77]"} title={telemetry.renderer.note}>
+                    渲染器{telemetry.renderer.ready ? "已注册" : "待注册"}
+                  </span>
+                </div>
+              )}
             </div>
             <div className="flex shrink-0 items-center gap-2">
-              <button
-                type="button"
-                onClick={() => onRegisterFilter(false)}
-                className="rounded-lg bg-[#F4F4F5] px-3 py-1.5 text-[12px] font-medium text-[#111111] transition-colors hover:bg-white cursor-pointer"
-              >
-                注册
+              <button type="button" onClick={() => onRegisterFilter(false)}
+                className="rounded-lg bg-[#F4F4F5] px-3 py-1.5 text-[12px] font-medium text-[#111111] transition-colors hover:bg-white cursor-pointer">
+                {telemetry.renderer ? "一键注册" : "注册"}
               </button>
-              <button
-                type="button"
-                onClick={() => onRegisterFilter(true)}
-                className="rounded-lg border border-white/[0.1] bg-[#262626] px-3 py-1.5 text-[12px] font-medium text-[#DCDCE0] transition-colors hover:bg-[#303030] cursor-pointer"
-              >
-                注销
+              <button type="button" onClick={() => onRegisterFilter(true)}
+                className="rounded-lg border border-white/[0.1] bg-[#262626] px-3 py-1.5 text-[12px] font-medium text-[#DCDCE0] transition-colors hover:bg-[#303030] cursor-pointer">
+                {telemetry.renderer ? "一并注销" : "注销"}
               </button>
             </div>
           </div>
+
+          {telemetry.renderer && (
+            <div className="flex items-center justify-between gap-4 px-5 py-3.5">
+              <div>
+                <div className="text-[13px] font-medium text-[#ECECEC]">GPU 直连与调度 · 实验</div>
+                <div className="mt-0.5 text-[12px] text-[#84848C]">
+                  仅用于 Frelio Video Renderer。插帧放在最后时，优先通过显存交付画面。高帧率 VFG 可能占用更多显存。重新打开视频后生效。
+                </div>
+              </div>
+              <Switch checked={settings.gpu_delivery} onChange={(val) => onUpdateSetting("gpu_delivery", val)} />
+            </div>
+          )}
+
+          {telemetry.renderer && settings.gpu_delivery && hardware.backends.vfg?.ready && (
+            <div className="flex items-center justify-between gap-4 px-5 py-3.5">
+              <div>
+                <div className="text-[13px] font-medium text-[#ECECEC]">VFG 并行 · 实验</div>
+                <div className="mt-0.5 text-[12px] text-[#84848C]">
+                  显存直通且倍率超过 2× 时可用。自动模式在输出达到 100 fps 时尝试双实例。可用显存不足 5 GiB 时保持单实例。重新打开视频后生效。
+                </div>
+              </div>
+              <Select
+                value={settings.vfg_parallel}
+                options={[
+                  { value: "auto", label: "自动" },
+                  { value: "single", label: "仅单实例" },
+                  { value: "dual", label: "优先双实例", description: "低于 100 fps 也尝试，会多占显存" },
+                ]}
+                onChange={(val) => onUpdateSetting("vfg_parallel", val)}
+                align="right"
+                className="w-[210px] shrink-0"
+              />
+            </div>
+          )}
 
           <div className="flex items-center justify-between gap-4 px-5 py-3.5">
             <div className="min-w-0">
