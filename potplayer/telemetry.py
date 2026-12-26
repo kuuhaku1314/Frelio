@@ -247,6 +247,10 @@ def _playback_status(raw, modified):
                             entry["display_title"] += " · 双实例"
                         elif workers[1] == "1":
                             entry["display_title"] += " · 单实例"
+                            if "\nSingle VFG: insufficient free memory" in log:
+                                entry["display_title"] += "（显存余量不足）"
+                            elif "\nSingle VFG: memory budget unavailable" in log:
+                                entry["display_title"] += "（无法估算显存）"
             if issue or runtime_error:
                 entry["state"] = "unavailable"
                 entry["display_title"] += " · 未启用" if issue else " · 失败"

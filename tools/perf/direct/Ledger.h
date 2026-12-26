@@ -50,6 +50,7 @@ struct GpuRecord {
 struct DeviceQueue;
 struct Ticket {
     std::shared_ptr<GpuRecord> record;
+    uint64_t sequence; // Local to this terminal, unlike the process-wide ticket ID.
     const DeviceQueue *producer; // null after a delivery sample acquires this ticket
 };
 
@@ -59,6 +60,25 @@ static int64_t nextTicket = 1;
 
 // This C ABI is the entire bridge/filter boundary. Neither object pointers nor
 // C++ library types cross the MinGW / MSVC boundary.
+// Optional FVR extension. Older renderers can still report consumption,
+// but never trigger scheduling based on a guessed display period.
+extern "C" __declspec(dllexport) int __stdcall FrelioGpuTiming(
+        int64_t token, int frameUs, int refreshUs) noexcept {
+    std::unique_lock guard(ticketMutex, std::try_to_lock);
+    if (!guard.owns_lock()) return 0;
+    const auto it = tickets.find(token);
+    if (it == tickets.end() || it->second.producer) return 0;
+    const auto &state = it->second.record->progress;
+    return state && state->scheduler.begin(token, frameUs, refreshUs, it->second.sequence);
+}
+
+// The lease may forward a missed consumption report on final release.
+// Both paths are serialized by ticketMutex. Never wait in a timing callback.
+static void consumed(const GpuRecord &record, int64_t token, int stage) noexcept {
+    if (stage == 5 && record.progress) record.progress->scheduler.fallback(token);
+    (stage == 4 ? record.delivery->gpu : record.delivery->cpu).fetch_add(1, std::memory_order_relaxed);
+}
+
 extern "C" __declspec(dllexport) int __stdcall FrelioGpuPulse(int64_t token, int stage) noexcept {
     // Called under the DirectShow renderer locks. Lost feedback is harmless.
     std::unique_lock guard(ticketMutex, std::try_to_lock);
@@ -68,9 +88,7 @@ extern "C" __declspec(dllexport) int __stdcall FrelioGpuPulse(int64_t token, int
     // Report actual D3D11 consumption independently of presentation pacing.
     // No file I/O, waits or allocations on the renderer thread.
     if (stage == 4 || stage == 5) {
-        const auto &counts = it->second.record->delivery;
-        if (!counts) return 0;
-        (stage == 4 ? counts->gpu : counts->cpu).fetch_add(1, std::memory_order_relaxed);
+        consumed(*it->second.record, token, stage);
         return 1;
     }
     auto &state = it->second.record->progress;
@@ -97,6 +115,8 @@ extern "C" __declspec(dllexport) void __stdcall FrelioGpuRelease(int64_t token, 
         std::scoped_lock lock(ticketMutex);
         const auto it = tickets.find(token);
         if (it == tickets.end() || (it->second.producer == nullptr) != bool(acquired)) return;
+        // 0 = unused ticket, 1 = acquired, 4/5 = acquired with pending GPU/CPU report.
+        if (acquired == 4 || acquired == 5) consumed(*it->second.record, token, acquired);
         gone = std::move(it->second.record);
         tickets.erase(it);
     }
@@ -171,25 +191,38 @@ struct DeviceQueue {
         }
         sched.lastIndex = n;
         sched.breakPair = false;
-        if (!interpolated) { sched.lastLaunch = 0; return; }
+        if (!interpolated) { sched.lastLaunch = sched.workStart = 0; return; }
         unsigned queued = 0;
         Submission::Pulse snapshot;
         {
             std::scoped_lock lock(ticketMutex);
             snapshot = sched.pulse;
-            if (!snapshot.count) return;
+            if (sched.seenCutoff != sched.cutoff) {
+                sched.workUs = 0;
+                sched.seenCutoff = sched.cutoff;
+            }
+            if (!snapshot.count) {
+                sched.reset();
+                sched.lastIndex = n;
+                return;
+            }
             for (const auto &kv : tickets) if (kv.second.producer == this) ++queued;
             ResetEvent(sched.signal);
         }
+        if (std::abs(snapshot.frameUs - sched.frameUs) > snapshot.frameUs / 20)
+            sched.workUs = 0;
         sched.pulses = snapshot.count;
+        sched.frameUs = snapshot.frameUs;
+        sched.refreshUs = snapshot.refreshUs;
+        sched.pressure = snapshot.pressure;
         const auto t = Submission::now();
-        const auto plan = Submission::plan(sched.mode, snapshot, queued, t, sched.lastLaunch, first);
-        if (sched.mode == Submission::Mode::Split && plan.delay && queued >= 6 && first) {
+        const auto plan = Submission::plan(sched.mode, snapshot, queued, t, sched.lastLaunch, first, sched.workUs);
+        if (sched.mode == Submission::Mode::Split && plan.delay && queued > snapshot.reserve() && first) {
             sched.breakPair = true;
         } else {
             sched.wait(plan);
         }
-        sched.lastLaunch = Submission::now();
+        sched.workStart = sched.lastLaunch = Submission::now();
     }
 
     bool deferPrediction() noexcept {
@@ -218,7 +251,11 @@ struct DeviceQueue {
 
     // Exactly one unpublished frame per fmParallelRequests terminal. The AX
     // assumes responsibility only after getFrame returns the completed frame.
-    void publish() noexcept { reserved = 0; }
+    void publish() noexcept {
+        reserved = 0;
+        if (progress && progress->scheduler.workStart)
+            progress->scheduler.sampleWork(Submission::now());
+    }
 
     void cancel() noexcept {
         if (reserved) {
@@ -273,7 +310,7 @@ struct DeviceQueue {
                 std::scoped_lock lock(ticketMutex);
                 if (slot.use_count() != 1 || nextTicket == std::numeric_limits<int64_t>::max()) continue;
                 const int64_t token = nextTicket++;
-                tickets.emplace(token, Ticket{slot, this});
+                tickets.emplace(token, Ticket{slot, hits + 1, this});
                 if (vs->mapSetInt(props, "_FrelioGpuOutput", token, maReplace)) {
                     tickets.erase(token);
                     break;

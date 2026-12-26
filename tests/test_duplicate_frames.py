@@ -43,6 +43,20 @@ class DuplicateSettingsTest(unittest.TestCase):
                 self.assertEqual(snapshot["delivery"], expected)
                 self.assertEqual("渲染反馈" in snapshot["stages"][0]["display_title"], pulse)
 
+    def test_vfg_memory_fallback_is_visible_only_for_confirmed_single_instance(self):
+        stream = {"width": 3840, "height": 2160, "fps": 120}
+        stage = {"node": "libaji", "vfg_parallel": "auto", "terminal_depth": 8,
+                 "models": [{"kind": "vfg", "label": "VFG", "kernel": "nvidia_vfg"}]}
+        status = {"profile": "vfg", "stages": [stage], "input": stream, "output": stream}
+        base = "Native kernels: nvidia_vfg (NVIDIA VFX SDK, High, RGBA8)\n"
+        for reason, message in [("insufficient free memory", "显存余量不足"),
+                                ("memory budget unavailable", "无法估算显存")]:
+            for workers in (1, 2):
+                log = base + f"Single VFG: {reason}\nVFG workers {workers} predicted 10 used 8 secondary 0"
+                with patch.object(telemetry, "_native_log", return_value=log):
+                    title = telemetry._playback_status(status, 1)["stages"][0]["display_title"]
+                    self.assertEqual(message in title, workers == 1)
+
     def test_vfg_dual_label_requires_consumed_predictions(self):
         stream = {"width": 3840, "height": 2160, "fps": 60}
         stage = {"node": "libaji", "vfg_parallel": "dual", "terminal_depth": 8,

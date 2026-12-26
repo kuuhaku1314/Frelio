@@ -222,7 +222,7 @@ export function SettingsPage({
               <div>
                 <div className="text-[13px] font-medium text-[#ECECEC]">VFG 并行 · 实验</div>
                 <div className="mt-0.5 text-[12px] text-[#84848C]">
-                  显存直通且倍率超过 2× 时可用。自动模式在输出达到 100 fps 时尝试双实例。可用显存不足 5 GiB 时保持单实例。重新打开视频后生效。
+                  显存直通且倍率超过 2× 时可用。自动模式从 100 fps 起尝试双实例，在估算用量之外多留 1.5 GiB。显存不足时使用单实例。重新打开视频后生效。
                 </div>
               </div>
               <Select
@@ -230,7 +230,7 @@ export function SettingsPage({
                 options={[
                   { value: "auto", label: "自动" },
                   { value: "single", label: "仅单实例" },
-                  { value: "dual", label: "优先双实例", description: "低于 100 fps 也尝试，会多占显存" },
+                  { value: "dual", label: "优先双实例", description: "不限帧率，只检查基础显存预算" },
                 ]}
                 onChange={(val) => onUpdateSetting("vfg_parallel", val)}
                 align="right"

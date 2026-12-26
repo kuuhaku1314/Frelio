@@ -1,8 +1,35 @@
+diff --git a/Source/DX11VideoProcessor.h b/Source/DX11VideoProcessor.h
+--- a/Source/DX11VideoProcessor.h
++++ b/Source/DX11VideoProcessor.h
+@@ -35,6 +35,7 @@
+ 
+ #include <atomic>
+ #include "GpuInput.h"
++#include "GpuPulse.h"
+ 
+ #define TEST_SHADER 0
+ 
+@@ -55,6 +56,8 @@
+ 	bool m_timerUnavailable = false;
+ 	const bool m_precisePresent = frelio::enabled(L"FRELIO_MPC_PRECISE");
+ 	bool WaitForPresent(REFERENCE_TIME start);
++	HRESULT RenderFrame(int field, REFERENCE_TIME frameStartTime, frelio::IPulse* pulse);
++	HRESULT CopySample(IMediaSample* pSample, bool& gpuOutput);
+ 	CComPtr<ID3D11DeviceContext1> m_pDeviceContext;
+ 	CComPtr<ID3D11SamplerState>   m_pSamplerPoint;
+ 	CComPtr<ID3D11SamplerState>   m_pSamplerLinear;
+@@ -325,7 +328,6 @@
+ 	BOOL GetAlignmentSize(const CMediaType& mt, SIZE& Size) override;
+ 
+ 	HRESULT ProcessSample(IMediaSample* pSample) override;
+-	HRESULT CopySample(IMediaSample* pSample);
+ 	// Render: 1 - render first fied or progressive frame, 2 - render second fied, 0 or other - forced repeat of render.
+ 	HRESULT Render(int field, const REFERENCE_TIME frameStartTime) override;
+ 	HRESULT FillBlack() override;
 diff --git a/Source/DX11VideoProcessor.cpp b/Source/DX11VideoProcessor.cpp
-index 8fa10be..5ab7731 100644
 --- a/Source/DX11VideoProcessor.cpp
 +++ b/Source/DX11VideoProcessor.cpp
-@@ -2285,14 +2285,23 @@ HRESULT CDX11VideoProcessor::ProcessSample(IMediaSample* pSample)
+@@ -2285,14 +2285,23 @@
  	m_fastUpload = false;
  	m_useStaging = m_pFilter->m_filterState == State_Running && m_pFilter->HighRefresh(rtFrameDur)
  		&& m_bAdjustPresentTime && !m_bVBlankBeforePresent && !m_bInterlaced;
@@ -10,12 +37,12 @@ index 8fa10be..5ab7731 100644
 +	// Keep the pulse local to this invocation. Repaints, second fields and
 +	// samples without an attached GPU ticket never notify the bridge.
 +	bool gpuOutput = false;
-+	CComPtr<frelio::IPulse> pulse;
-+	if (m_trialFlipActive && m_privateDevice && m_useStaging && std::abs(m_pFilter->HalfRefreshTicks() - 33333) <= 334
++	CComQIPtr<frelio::IPulse> pulse(pSample);
++	const int refreshUs = m_pFilter->FeedbackRefreshUs();
++	const bool feedback = pulse && m_privateDevice && m_bAdjustPresentTime && !m_bVBlankBeforePresent
 +			&& m_pFilter->m_filterState == State_Running && m_D3D11VP.IsReady()
-+			&& frelio::pulseEnabled() && SUCCEEDED(pSample->QueryInterface(IID_PPV_ARGS(&pulse)))) {
-+		pulse->Notify(1);
-+	}
++			&& refreshUs > 0 && rtFrameDur > 0 && rtFrameDur <= 1000000
++			&& pulse->Begin(int((rtFrameDur + 5) / 10), refreshUs);
 +	HRESULT hr = CopySample(pSample, gpuOutput);
  	if (FAILED(hr)) {
  		m_RenderStats.failed++;
@@ -24,11 +51,11 @@ index 8fa10be..5ab7731 100644
  
  	// always Render(1) a frame after CopySample()
 -	hr = Render(1, rtStart);
-+	hr = RenderFrame(1, rtStart, gpuOutput && m_trialFlipActive ? pulse.p : nullptr);
++	hr = RenderFrame(1, rtStart, feedback && gpuOutput ? pulse.p : nullptr);
  	m_pFilter->m_DrawStats.Add(GetPreciseTick());
  	if (m_pFilter->m_filterState == State_Running) {
  		m_pFilter->StreamTime(rtClock);
-@@ -2332,7 +2341,7 @@ HRESULT CDX11VideoProcessor::ProcessSample(IMediaSample* pSample)
+@@ -2332,7 +2341,7 @@
  	return hr;
  }
  
@@ -37,7 +64,7 @@ index 8fa10be..5ab7731 100644
  {
  	CheckPointer(m_pDXGISwapChain1, E_FAIL);
  
-@@ -2725,6 +2734,7 @@ HRESULT CDX11VideoProcessor::CopySample(IMediaSample* pSample)
+@@ -2725,6 +2734,7 @@
  					auto *dst = m_D3D11VP.GetNextInputTexture(m_SampleFormat);
  					if (!dst) return E_FAIL;
  					if (!m_cuda.direct()) m_pDeviceContext->CopyResource(dst, m_cuda.output);
@@ -45,7 +72,7 @@ index 8fa10be..5ab7731 100644
  					m_fastUpload = true;
  					if (updateStats) UpdateStatsStatic();
  					m_RenderStats.copyticks = GetPreciseTick() - tick;
-@@ -2794,6 +2804,11 @@ bool CDX11VideoProcessor::WaitForPresent(REFERENCE_TIME start)
+@@ -2794,6 +2804,11 @@
  }
  
  HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTime)
@@ -57,7 +84,7 @@ index 8fa10be..5ab7731 100644
  {
  	CheckPointer(m_TexSrcVideo.pTexture, E_FAIL);
  	CheckPointer(m_pDXGISwapChain1, E_FAIL);
-@@ -2996,6 +3011,7 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
+@@ -2996,6 +3011,7 @@
  		// Flush does not wait for completion. Keep the normal vblank interval.
  		if (m_fastUpload && field == 1 && m_pFilter->m_filterState == State_Running) {
  			m_pDeviceContext->Flush();
@@ -65,68 +92,18 @@ index 8fa10be..5ab7731 100644
  		}
  		if (!WaitForPresent(frameStartTime)) SyncFrameToStreamTime(frameStartTime);
  	}
-@@ -3003,6 +3019,7 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
+@@ -3003,6 +3019,7 @@
  	g_bPresent = true;
  	hr = m_pDXGISwapChain1->Present(1, 0);
  	g_bPresent = false;
-+	if (pulse) pulse->Notify(3);
++	if (pulse && hr == S_OK) pulse->Notify(3);
  	DLogIf(FAILED(hr), L"CDX11VideoProcessor::Render() : Present() failed with error {}", HR2Str(hr));
  
  	m_RenderStats.presentticks = GetPreciseTick() - tick3;
-diff --git a/Source/DX11VideoProcessor.h b/Source/DX11VideoProcessor.h
-index f6b7256..ea13bde 100644
---- a/Source/DX11VideoProcessor.h
-+++ b/Source/DX11VideoProcessor.h
-@@ -35,6 +35,7 @@
- 
- #include <atomic>
- #include "GpuInput.h"
-+#include "GpuPulse.h"
- 
- #define TEST_SHADER 0
- 
-@@ -55,6 +56,8 @@ private:
- 	bool m_timerUnavailable = false;
- 	const bool m_precisePresent = frelio::enabled(L"FRELIO_MPC_PRECISE");
- 	bool WaitForPresent(REFERENCE_TIME start);
-+	HRESULT RenderFrame(int field, REFERENCE_TIME frameStartTime, frelio::IPulse* pulse);
-+	HRESULT CopySample(IMediaSample* pSample, bool& gpuOutput);
- 	CComPtr<ID3D11DeviceContext1> m_pDeviceContext;
- 	CComPtr<ID3D11SamplerState>   m_pSamplerPoint;
- 	CComPtr<ID3D11SamplerState>   m_pSamplerLinear;
-@@ -325,7 +328,6 @@ public:
- 	BOOL GetAlignmentSize(const CMediaType& mt, SIZE& Size) override;
- 
- 	HRESULT ProcessSample(IMediaSample* pSample) override;
--	HRESULT CopySample(IMediaSample* pSample);
- 	// Render: 1 - render first fied or progressive frame, 2 - render second fied, 0 or other - forced repeat of render.
- 	HRESULT Render(int field, const REFERENCE_TIME frameStartTime) override;
- 	HRESULT FillBlack() override;
-diff --git a/Source/GpuPulse.h b/Source/GpuPulse.h
-new file mode 100644
-index 0000000..6edd2f9
---- /dev/null
-+++ b/Source/GpuPulse.h
-@@ -0,0 +1,14 @@
-+#pragma once
-+#include "SurfaceAbi.h"
-+
-+namespace frelio {
-+// Private to MPCVR. The AX continues to use the original ISample and IFrame.
-+struct __declspec(uuid("7a617410-5cbe-4760-8ad4-06340c165b98")) IPulse : IUnknown {
-+    virtual void STDMETHODCALLTYPE Notify(int stage) noexcept = 0;
-+};
-+using PulseFn = int (__stdcall *)(INT64, int) noexcept;
-+inline bool pulseEnabled() {
-+    static const bool value = enabled(L"FRELIO_MPC_PULSE");
-+    return value;
-+}
-+} // namespace frelio
 diff --git a/Source/MediaSampleSideData.cpp b/Source/MediaSampleSideData.cpp
-index daf088f..b2267d5 100644
 --- a/Source/MediaSampleSideData.cpp
 +++ b/Source/MediaSampleSideData.cpp
-@@ -35,6 +35,8 @@ STDMETHODIMP CMediaSampleSideData::QueryInterface(REFIID riid, __deref_out void
+@@ -35,6 +35,8 @@
    CheckPointer(ppv, E_POINTER);
    ValidateReadWritePtr(ppv, sizeof(PVOID));
  
@@ -135,30 +112,32 @@ index daf088f..b2267d5 100644
    if (riid == __uuidof(frelio::ISample))
      return GetInterface(static_cast<frelio::ISample*>(this), ppv);
    if (riid == __uuidof(IMediaSideData)) {
-@@ -70,6 +72,8 @@ STDMETHODIMP_(ULONG) CMediaSampleSideData::Release()
+@@ -70,6 +72,9 @@
      m_dwStreamId = AM_STREAM_MEDIA;
  
      m_hostReady = false;
 +    m_pulse = nullptr;
++    m_timing = nullptr;
 +    m_ticket = 0;
      m_frame.Release();
      ReleaseSideData();
  
-@@ -163,6 +167,12 @@ STDMETHODIMP CMediaSampleSideData::Attach(HMODULE bridge, INT64 ticket, int w, i
+@@ -163,6 +168,14 @@
      return E_FAIL;
    }
    m_frame.Attach(frame);
 +  // The lease pins this exact module until the sample releases the callback.
 +  // Resolve the optional export on delivery, never in the Present path.
++  // Only a matching bridge can opt in to the per-sample timing protocol.
 +  if (frelio::pulseEnabled()) {
-+    m_pulse = reinterpret_cast<frelio::PulseFn>(GetProcAddress(bridge, "FrelioGpuPulse"));
-+    m_ticket = ticket;
++    m_timing = reinterpret_cast<frelio::TimingFn>(GetProcAddress(bridge, "FrelioGpuTiming"));
 +  }
++  m_pulse = reinterpret_cast<frelio::PulseFn>(GetProcAddress(bridge, "FrelioGpuPulse"));
++  m_ticket = ticket;
    return S_OK;
  }
  
 diff --git a/Source/MediaSampleSideData.h b/Source/MediaSampleSideData.h
-index 3c1c6de..b340a66 100644
 --- a/Source/MediaSampleSideData.h
 +++ b/Source/MediaSampleSideData.h
 @@ -21,7 +21,7 @@
@@ -170,7 +149,7 @@ index 3c1c6de..b340a66 100644
  
  struct SideDataGUIDComparer
  {
-@@ -32,7 +32,7 @@ struct SideDataGUIDComparer
+@@ -32,7 +32,7 @@
    }
  };
  
@@ -179,15 +158,77 @@ index 3c1c6de..b340a66 100644
  {
  public:
    CMediaSampleSideData(LPCTSTR pName, CBaseAllocator *pAllocator, HRESULT *phr, LPBYTE pBuffer, LONG length);
-@@ -47,6 +47,11 @@ public:
+@@ -47,6 +47,19 @@
  
  private:
    CComPtr<frelio::IFrame> m_frame;
 +  frelio::PulseFn m_pulse = nullptr;
++  frelio::TimingFn m_timing = nullptr;
++  bool STDMETHODCALLTYPE Begin(int frameUs, int refreshUs) noexcept override {
++    return m_timing && m_timing(m_ticket, frameUs, refreshUs);
++  }
 +  INT64 m_ticket = 0;
 +  void STDMETHODCALLTYPE Notify(int stage) noexcept override {
-+    if (m_pulse) m_pulse(m_ticket, stage);
++    if (m_pulse && !m_pulse(m_ticket, stage) && (stage == 4 || stage == 5)) {
++      // Attach owns a local Lease. Its normal release can account for a
++      // missed consumption callback without making Present wait for a lock.
++      static_cast<frelio::Lease*>(m_frame.p)->deferConsumption(stage);
++    }
 +  }
    bool m_hostReady = false;
    STDMETHODIMP Attach(HMODULE bridge, INT64 ticket, int w, int h, int bits, int pitch) override;
    STDMETHODIMP Frame(frelio::IFrame **out) override;
+diff --git a/Source/VideoRenderer.cpp b/Source/VideoRenderer.cpp
+--- a/Source/VideoRenderer.cpp
++++ b/Source/VideoRenderer.cpp
+@@ -650,6 +650,10 @@
+ 	const auto half = fast && frelio::enabled(L"FRELIO_MPC_TIMING")
+ 		? int((5000000ull * rate.Denominator + rate.Numerator / 2) / rate.Numerator) : 0;
+ 	m_halfRefreshTicks.store(half, std::memory_order_relaxed);
++	// Display cadence is independent of the high-refresh clock adjustment.
++	const auto feedbackUs = ret && !optOut && rate.Numerator && rate.Denominator
++		? int((1000000ull * rate.Denominator + rate.Numerator / 2) / rate.Numerator) : 0;
++	m_feedbackRefreshUs.store(feedbackUs, std::memory_order_relaxed);
+ 
+ 	m_VideoProcessor->SetDisplayInfo(m_DisplayConfig, m_bPrimaryDisplay, m_bExclusiveScreen);
+ }
+diff --git a/Source/renbase2.h b/Source/renbase2.h
+--- a/Source/renbase2.h
++++ b/Source/renbase2.h
+@@ -148,6 +148,7 @@
+ 	// Frelio experimental upload path. Published by the window thread.
+ 	std::atomic<bool> m_highRefresh{false};
+ 	std::atomic<int> m_halfRefreshTicks{0};
++	std::atomic<int> m_feedbackRefreshUs{0};
+ 
+ 	CFrameStats m_FrameStats; // Used to measure the frame rate of the input video
+ 	CDrawStats  m_DrawStats;  // Used to measure the frame rate of the input video
+@@ -160,6 +161,7 @@
+ 
+     ~CBaseVideoRenderer2();
+ 
++	int FeedbackRefreshUs() const { return m_feedbackRefreshUs.load(std::memory_order_relaxed); }
+ 	int HalfRefreshTicks() const { return m_halfRefreshTicks.load(std::memory_order_relaxed); }
+ 
+ 	bool HighRefresh(REFERENCE_TIME duration) const {
+diff --git a/Source/GpuPulse.h b/Source/GpuPulse.h
+new file mode 100644
+--- /dev/null
++++ b/Source/GpuPulse.h
+@@ -0,0 +1,16 @@
++#pragma once
++#include "SurfaceAbi.h"
++
++namespace frelio {
++// Private to MPCVR. The AX continues to use the original ISample and IFrame.
++struct __declspec(uuid("3e7d80e0-20ab-4602-ac55-3e007462980c")) IPulse : IUnknown {
++    virtual void STDMETHODCALLTYPE Notify(int stage) noexcept = 0;
++    virtual bool STDMETHODCALLTYPE Begin(int frameUs, int refreshUs) noexcept = 0;
++};
++using TimingFn = int (__stdcall *)(INT64, int, int) noexcept;
++using PulseFn = int (__stdcall *)(INT64, int) noexcept;
++inline bool pulseEnabled() {
++    static const bool value = enabled(L"FRELIO_MPC_PULSE");
++    return value;
++}
++} // namespace frelio

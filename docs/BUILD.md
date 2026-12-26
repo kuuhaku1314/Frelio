@@ -21,7 +21,7 @@
 
 ### 配套的 DirectShow 构建
 
-上述两个单独构建命令用于普通交付路径。v0.4.0 打包脚本会单独编译包含 GPU 交付功能的桥接库、处理滤镜和 Frelio Video Renderer，保留原有工作区滤镜。它们需要 Git、MSVC v143、ATL、Windows SDK、CUDA Toolkit 12.9 或更高及带 VapourSynth 头文件的 Python。只构建这部分时可运行
+上述两个单独构建命令用于普通交付路径。发布打包脚本会单独编译包含 GPU 交付功能的桥接库、处理滤镜和 Frelio Video Renderer，保留原有工作区滤镜。它们需要 Git、MSVC v143、ATL、Windows SDK、CUDA Toolkit 12.9 或更高及带 VapourSynth 头文件的 Python。只构建这部分时可运行
 
 ~~~powershell
 ./tools/Build-LibAji.ps1 -Direct -Destination build/native/frelio-renderer
@@ -47,7 +47,7 @@
 
 ### 默认构建（上游推理库）
 
-直接运行下列命令，使用上游公开的 libaji v0.35.1。显式传入 `-UpstreamAji` 效果相同。输出为 `build/release/Frelio-0.4.0-Upstream-Windows-x64.zip`，保留已有的本地优化包。
+直接运行下列命令，使用上游公开的 libaji v0.35.1。显式传入 `-UpstreamAji` 效果相同。输出为 `build/release/Frelio-0.4.1-Upstream-Windows-x64.zip`，保留已有的本地优化包。
 
 ```powershell
 ./tools/Build-Release.ps1
@@ -61,7 +61,7 @@
 ./tools/Build-Release.ps1 -LibAjiBuild "D:/build/libaji-multi"
 ```
 
-脚本检查清单中的源码树标识、构建的 CUDA 架构和两个 DLL 的 SHA-256，输出为 `build/release/Frelio-0.4.0-Windows-x64.zip`。应用性能参考页的实测数据使用这套多架构优化库。默认上游构建的表现可能有所不同。`-LibAjiBuild` 与 `-UpstreamAji` 不能同时使用。
+脚本检查清单中的源码树标识、构建的 CUDA 架构和两个 DLL 的 SHA-256，输出为 `build/release/Frelio-0.4.1-Windows-x64.zip`。应用性能参考页的实测数据使用这套多架构优化库。默认上游构建的表现可能有所不同。`-LibAjiBuild` 与 `-UpstreamAji` 不能同时使用。
 
 ### 两种构建共用的资源
 

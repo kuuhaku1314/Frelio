@@ -1,6 +1,6 @@
 [package]
 name = "frelio"
-version = "0.4.0"
+version = "0.4.1"
 description = "Frelio — Local GPU Video Enhancement Studio"
 authors = ["Frelio"]
 edition = "2021"

@@ -50,6 +50,7 @@ class Lease final : public IFrame {
     ReleaseFn release_ = nullptr;
     ReadFn read_ = nullptr;
     const INT64 token_;
+    int releaseStatus_ = 1;
     UINT64 ctx_ = 0, ptr_ = 0;
     const int width_,height_,bits_,pitch_;
 public:
@@ -63,7 +64,10 @@ public:
         if (acquire && release_ && read_ && !acquire(token_, &ctx_, &ptr_, width, height, bits))
             ptr_ = 0;
     }
-    ~Lease() { if (ptr_) release_(token_, 1); }
+    // Only the sample owner writes this while holding a strong reference.
+    // A pending GPU (4) or CPU (5) report is delivered with the normal release.
+    void deferConsumption(int stage) noexcept { releaseStatus_ = stage; }
+    ~Lease() { if (ptr_) release_(token_, releaseStatus_); }
     bool valid() const { return ptr_ && ctx_; }
     STDMETHODIMP QueryInterface(REFIID iid, void **out) override {
         if (!out) return E_POINTER;

@@ -15,7 +15,7 @@ Windows x64 版 Frelio Video Renderer 基于 MPC Video Renderer。它使用独�
 私有版产物为 `FrelioVideoRenderer64.ax` 和 `frelio_vapoursynth_filter_64.ax`。前者的默认呈现模式为 Auto。在支持的窗口 SDR 配置中，先尝试双缓冲 Flip，失败后使用 Discard。用户选择 Flip 时保留上游逻辑。自建渲染器对以下六项默认开启，仍受设备、媒体、刷新率和交换链条件限制。设置对应环境变量为 `0` 可逐项关闭。
 
 - 显存上传使用 `FRELIO_GPU_EARLY` 和 `FRELIO_GPU_PRIO`。
-- 呈现与调度使用 `FRELIO_MPC_FLIP`、`FRELIO_MPC_TIMING`、`FRELIO_MPC_PRECISE`、`FRELIO_MPC_PULSE`。高精度等待只用于实际创建成功的实验交换链。推理反馈进一步限定在约 150 Hz 的逐行高帧率路径。
+- 呈现与调度使用 `FRELIO_MPC_FLIP`、`FRELIO_MPC_TIMING`、`FRELIO_MPC_PRECISE`、`FRELIO_MPC_PULSE`。高精度等待只用于实际创建成功的实验交换链。FVR 的推理反馈使用独立的帧周期与刷新周期，兼容普通刷新率。
 
 ## 注册身份和隔离检查
 
@@ -42,7 +42,9 @@ Windows x64 版 Frelio Video Renderer 基于 MPC Video Renderer。它使用独�
 
 只沿唯一的已连接视频输出继续查询。出现环路、多个视频输出、枚举失败、超过 12 个下游滤镜或单个滤镜超过 64 个引脚时，保留已知的相邻节点和格式，不推断末端。末端还须通过渲染器标志或 `IQualProp` 接口确认。安装路径与已加载模块均不参与判断。
 
-`private-delivery.patch` 在 FVR 成功处理一张带 GPU 票据的画面后报告交付方式。`Notify(4)` 表示 D3D11 处理器接收了 GPU 画面，`Notify(5)` 表示这张画面回读至 CPU 后交付。普通 CPU 样本没有票据，不发送这两个通知。它们与约 150 Hz 条件下的呈现反馈 `Notify(1..3)` 分开统计，均不能作为显示器实际扫描输出的证明。
+`private-delivery.patch` 在 FVR 成功处理一张带 GPU 票据的画面后报告交付方式。`Notify(4)` 表示 D3D11 处理器接收了 GPU 画面，`Notify(5)` 表示这张画面回读至 CPU 后交付。普通 CPU 样本没有票据，不发送这两个通知。回调取锁失败时，样本在释放票据时一并补报本次 GPU 或 CPU 交付，渲染线程无需重试或等待。它们与呈现反馈 `Begin`、`Notify(2)` 和 `Notify(3)` 分开统计，均不能作为显示器实际扫描输出的证明。
+
+对声明为隔行的媒体，预上传和 GPU 交付都要求当前样本标记为完整 WEAVE 且无单场或重复场标记。只有确认 GPU 交付的完整样本才会额外允许高刷精确等待，仍须满足交换链和时钟条件。
 
 在 Windows 11 x64 上对可信的本机构建运行下列检查。脚本在独立进程中把注册表根键映射到临时应用配置单元，核对重定向生效后才加载渲染器并调用注册导出。它检查类工厂、筛选器类别、低优先级、重复注册、从新目录接管和旧目录误注销。验证处理 AX 时还会从同一构建目录读取配套渲染器，检查一次注册、换目录接管、部分缺失修复及重复注销。无需管理员权限。此检查只隔离注册表访问，请勿用它加载来源不明的 DLL。
 
@@ -95,10 +97,13 @@ $env:FRELIO_GPU_PRIO = '1'
 
 在完整呈现实验的构建参数后加 `-Pulse`。同时需要分段记录时再加 `-Observer -PacingTrace`。后者沿用已有的 `.pace` 字段和计数。反馈接口只改动 MPCVR，现有实验 AX 和观察 AX 均可继续使用。
 
-使用 `FRELIO_MPC_FLIP=1`、`FRELIO_MPC_TIMING=1`、`FRELIO_MPC_PRECISE=1` 和 `FRELIO_MPC_PULSE=1`。保持前文的 GPU 交付设置。仅在自建 D3D11 设备已协商实验窗口 Flip、播放中且样本持有 GPU 票据的情况下，渲染器才调用该票据所属桥的可选导出 `FrelioGpuPulse(token, stage)`。没有导出的桥按原逻辑工作。
+使用 `FRELIO_MPC_FLIP=1`、`FRELIO_MPC_TIMING=1`、`FRELIO_MPC_PRECISE=1` 和 `FRELIO_MPC_PULSE=1`。保持前文的 GPU 交付设置。FVR 使用自建 D3D11 设备、启用呈现时间调整且关闭「呈现前等待垂直同步」时，通过样本的 GPU 票据调用可选导出 `FrelioGpuTiming(token, frameUs, refreshUs)`。关闭 `FRELIO_MPC_TIMING` 不会关闭周期测量或推理反馈。缺少时序导出时仍单独统计 GPU 和 CPU 交付。
 
-- 1 表示即将尝试 CopySample，2 表示本帧的 Flush 刚返回，3 表示 Present 刚返回。后两个阶段仅针对成功使用 GPU 交付的样本。Present 返回不能证明画面已在屏幕显示。
-- 反馈回调与当前样本同寿命，禁止阻塞。失败、跳转或设备变化可能中断阶段序列，桥端应设置失效时间。缺失反馈不可阻止播放。
+- FVR 在 CopySample 前用 `Begin` 传递两个周期。随后通过 `FrelioGpuPulse(token, stage)` 通知桥接层，2 表示本帧的 Flush 刚返回，3 表示 Present 成功返回。后两个阶段仅针对成功使用 GPU 交付的样本。Present 返回不能证明画面已在屏幕显示。
+- 反馈回调与当前样本同寿命，禁止阻塞。失败、跳转或设备变化可能中断阶段序列，桥端应设置失效时间。缺失反馈不可阻止播放。用 `FRELIO_SCHEDULE=0` 可停用双实例 VFG 的调度反馈进行对照。诊断中的 `pulse` 是反馈次数，`waits` 是实际等待次数，`deferred` 是延后预测的次数。
+- `frameUs` 和 `refreshUs` 分别是视频帧周期和显示刷新周期。渲染端用复制到 Flush 的耗时及相邻 Present 的间隔估计压力。非整倍刷新率下，相邻呈现间隔允许一个刷新周期的量化误差和四分之一周期的抖动。桥接端还统计最近的插帧处理耗时 `workUs`，排除主动让位和等待上游的时间。该值包含主机开销，不等同于 GPU 内核运行时间。
+- 双实例仅在至少积压约 40 ms 的未领取画面（3 至 10 帧）时才可能让位。单次请求最多 2.2 ms，等待超时参数 3 ms。跳转、CPU 回传及反馈超时均有保护。
+- Flush 到 Present 的回调接收窗口取两个视频帧周期与「8 ms 提前量 + 一个刷新周期 + 2 ms 余量」的较大值。调度决策只采纳两个视频帧周期内的反馈。缺失回调时跳过不连续的间隔，保留插帧耗时估计。
 
 ## 核验
 

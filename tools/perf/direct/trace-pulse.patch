@@ -1,10 +1,12 @@
 diff --git a/Source/DX11VideoProcessor.cpp b/Source/DX11VideoProcessor.cpp
 --- a/Source/DX11VideoProcessor.cpp
 +++ b/Source/DX11VideoProcessor.cpp
-@@ -2295,6 +2295,8 @@
- 		pulse->Notify(1);
- 	}
+@@ -2288,3 +2288,4 @@
+ 	// Keep the pulse local to this invocation. Repaints, second fields and
+ 	// samples without an attached GPU ticket never notify the bridge.
 +	pacing::mark(pacing::PreCopy);
+ 	bool gpuOutput = false;
+@@ -2297,4 +2298,5 @@
  	HRESULT hr = CopySample(pSample, gpuOutput);
 +	pacing::mark(pacing::Copy);
  	if (FAILED(hr)) {
@@ -43,7 +45,7 @@ diff --git a/Source/DX11VideoProcessor.cpp b/Source/DX11VideoProcessor.cpp
  	hr = m_pDXGISwapChain1->Present(1, 0);
 +	pacing::mark(pacing::Flip);
  	g_bPresent = false;
- 	if (pulse) pulse->Notify(3);
+ 	if (pulse && hr == S_OK) pulse->Notify(3);
 +	if (auto* e=pacing::current) {
 +		DXGI_FRAME_STATISTICS st{};
 +		m_pDXGISwapChain1->GetLastPresentCount(&e->id);

@@ -371,6 +371,7 @@ void unpackP010(const VSAPI *vs, const Surface &surface, VSFrame *frame) {
 }
 
 #include "vfg_backend.h"
+#include "vfg_budget.h"
 
 struct Upload {
     Surface image;
@@ -633,12 +634,22 @@ struct Filter {
                 size_t available = 0, total = 0;
                 const bool automatic = vfgParallel == Parallel::Auto &&
                     double(output.fpsNum) / output.fpsDen >= 100;
-                const bool requested = paired && vfg && (vfgParallel == Parallel::Dual || automatic);
-                const bool dual = requested && cuda.cuMemGetInfo(&available, &total) == CUDA_SUCCESS &&
-                    available >= (size_t(5) << 30);
-                if (requested && !dual) evidence += "\nSingle VFG: insufficient free memory or query failed";
+                const bool requested = vfg && flag(L"FRELIO_VFG_DUAL",
+                    paired && (vfgParallel == Parallel::Dual || automatic));
+                bool dual = false;
+                if (requested) {
+                    const auto budget = vfgBudgetMiB(midpoint.width, midpoint.height, vfgMode, tenBit, automatic);
+                    if (budget && cuda.cuMemGetInfo(&available, &total) == CUDA_SUCCESS) {
+                        dual = vfgFits(available, budget);
+                        evidence += "\nVFG memory: free " + std::to_string(available >> 20) +
+                                    " MiB, budget " + std::to_string(budget) + " MiB";
+                        if (!dual) evidence += "\nSingle VFG: insufficient free memory";
+                    } else {
+                        evidence += "\nSingle VFG: memory budget unavailable";
+                    }
+                }
                 phases.open(cuda, context, device, midpoint, flag(L"FRELIO_COPY_STREAM", paired),
-                            vfg && flag(L"FRELIO_VFG_DUAL", dual), flag(L"FRELIO_VFG_LAZY"), vfgPath, vfgMode, paired);
+                            dual, flag(L"FRELIO_VFG_LAZY"), vfgPath, vfgMode, paired);
                 evidence += "\nInterpolation: phase lookahead";
                 if (phases.copy) evidence += "\nAsync copy stream";
                 if (phases.second) evidence += "\nDual VFG";
@@ -653,9 +664,7 @@ struct Filter {
         if (packed) {
             exchangeOutput = flag(L"FRELIO_GPU_EXCHANGE", true);
             directOriginal = flag(L"FRELIO_GPU_ORIGINAL", paired);
-            if (directOriginal && phases.worker && vfgMode == 2 && pixelFormat == AJI_FMT_P010 &&
-                input.width == 3840 && input.height == 2160 &&
-                std::abs(double(output.fpsNum) / output.fpsDen - 120.) < .01) {
+            if (directOriginal && phases.worker && vfg) {
                 wchar_t choice[2]{};
                 using Mode = Submission::Mode;
                 const auto len = GetEnvironmentVariableW(L"FRELIO_SCHEDULE", choice, 2);
@@ -705,7 +714,7 @@ struct Filter {
                               (phases.secondaryUsed ? 16u : 0u);
         if (seen != deliveryNoted || (pulse && !pulseNoted) || (gpu.hits + gpu.misses) % 240 == 0) {
             deliveryNoted = seen;
-            pulseNoted |= pulse;
+            pulseNoted = pulse;
             writeStats(evidence);
         }
     }
@@ -922,6 +931,9 @@ struct Filter {
                     // Recompute its unpublished request normally on the next call.
                     if (!phases.onWorker || !phases.drain(cuda, stream)) throw;
                     phases.second.reset();
+#ifdef FRELIO_DIRECT
+                    if (gpu.progress) gpu.progress->scheduler.reset();
+#endif
                     phases.onWorker = false;
                     evidence += std::string("\nSingle VFG: worker disabled: ") + error.what();
                     writeStats(evidence);
@@ -1093,6 +1105,7 @@ const VSFrame *VS_CC getFrame(int n, int reason, void *data, void **, VSFrameCon
 #endif
         return out.release();
     } catch (const std::exception &error) {
+        std::string message = error.what();
 #ifdef FRELIO_DIRECT
         if (filter.packed && filter.ready) {
             // packOriginal can fail after reservation and setTiming can
@@ -1105,12 +1118,15 @@ const VSFrame *VS_CC getFrame(int n, int reason, void *data, void **, VSFrameCon
                 filter.cuda.cuCtxPopCurrent(&previous);
             }
             filter.gpu.cancel();
-            if (!drained) filter.startupError = "CUDA stream failed while reclaiming an output frame";
+            if (!drained && filter.startupError.empty()) {
+                message += "; CUDA stream failed while reclaiming an output frame";
+                filter.startupError = message;
+            }
         }
 #endif
         filter.heldSeen = 0; // Preserve the error log when this graph is destroyed.
-        filter.writeStats(std::string("Native CUDA failed: ") + error.what());
-        vs->setFilterError(error.what(), frame);
+        filter.writeStats("Native CUDA failed: " + message);
+        vs->setFilterError(message.c_str(), frame);
         return nullptr;
     }
 }

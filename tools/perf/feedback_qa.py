@@ -15,6 +15,7 @@ import random
 import re
 import subprocess
 import sys
+import time
 import vapoursynth as vs
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -62,6 +63,8 @@ def run(args):
     acquire.argtypes = [c.c_int64, c.POINTER(c.c_uint64), c.POINTER(c.c_uint64), c.c_int, c.c_int, c.c_int]
     release.argtypes = [c.c_int64, c.c_int]
     release.restype = None
+    timing = bridge.FrelioGpuTiming
+    timing.argtypes = [c.c_int64, c.c_int, c.c_int]
     pulse.argtypes = [c.c_int64, c.c_int]
     download.argtypes = [c.c_int64, c.c_void_p, c.c_int, c.c_int64]
 
@@ -124,9 +127,12 @@ def run(args):
                 gpu_frames += 1
                 digest = hashlib.sha256(host).hexdigest()
                 if args.mode:
-                    # Alternate a rendering-in-progress sample with a completed
-                    # one. Force both branches including the pair boundary.
-                    for stage in ((1,2) if i % 3 else (1,2,3)):
+                    # Emulate a busy renderer without changing the input
+                    # timeline. This is a byte-equality test, not a benchmark.
+                    if not timing(token, 8333, 6667) and linear:
+                        raise ValueError(f'No accepted timing for output {i}')
+                    time.sleep(.003)
+                    for stage in (2,3):
                         if not pulse(token, stage) and linear:
                             raise ValueError(f'No accepted pulse for output {i}')
             finally:
