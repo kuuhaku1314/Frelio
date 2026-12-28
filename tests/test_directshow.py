@@ -34,7 +34,7 @@ class DirectShowTest(unittest.TestCase):
                                 capture_output=True, text=True, errors="replace", timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def play(self, count, script, event=1):
+    def play(self, count, script, event=1, *, width=320):
         import winreg
 
         if not shutil.which("ffmpeg"):
@@ -45,7 +45,7 @@ class DirectShowTest(unittest.TestCase):
             except FileNotFoundError:
                 self.skipTest("Requires 64-bit LAV Filters")
         video = self.folder / "test.mp4"
-        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24",
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc2=size={width}x180:rate=24",
                         "-frames:v", str(count), "-c:v", "libx264", "-bf", "0", video], check=True)
         self.script.write_text(script, encoding="utf-8")
         self.log.unlink(missing_ok=True)
@@ -54,6 +54,28 @@ class DirectShowTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), f"event={event}")
         return self.log.read_text(encoding="utf-8", errors="replace")
+
+    def test_non_aligned_width_survives_decoder_padding(self):
+        # LAV can pad the input pitch to 1920. The visible width and the
+        # rightmost luma/chroma samples must still match the source.
+        width, count = 1908, 4
+        dump = self.folder / "decoded.yuv"
+        script = f"""import vapoursynth as vs
+src = VpsFilterSource
+assert src.width == {width} and src.height == 180
+def capture(n, f):
+    if n == 0:
+        with open({str(dump)!r}, "wb") as out:
+            for plane in range(3):
+                out.write(bytes(f[plane]))
+    return f
+vs.core.std.ModifyFrame(src, clips=src, selector=capture).set_output()
+"""
+        log = self.play(count, script, width=width)
+        self.assertEqual(log.count("Deliver output sample"), count)
+        reference = subprocess.check_output(["ffmpeg", "-v", "error", "-i", self.folder / "test.mp4",
+                                             "-frames:v", "1", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"])
+        self.assertTrue(dump.read_bytes() == reference, "Decoded pixels differ at non-aligned width")
 
     def test_short_streams_deliver_every_frame_before_eos(self):
         for count in (1, 3, 24):

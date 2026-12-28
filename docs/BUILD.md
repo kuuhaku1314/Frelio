@@ -28,7 +28,7 @@
 ./tools/perf/direct/Build.ps1 -Queue -Flip -Timing -Precise -Pulse -PrivateRenderer
 ~~~
 
-生成的两个 AX 与匹配源码位于命令输出的同一子目录。不要在正常打包时启用观察器或跟踪选项。[独立渲染器与隔离注册测试](../tools/perf/direct/README.md)
+生成的两个 AX 与匹配源码位于命令输出的同一子目录。不要在正常打包时启用观察器或跟踪选项。[独立渲染器与隔离注册测试](https://github.com/kuuhaku1314/Frelio/blob/v0.4.2/tools/perf/direct/README.md)
 
 ## 本地运行资源
 
@@ -47,7 +47,7 @@
 
 ### 默认构建（上游推理库）
 
-直接运行下列命令，使用上游公开的 libaji v0.35.1。显式传入 `-UpstreamAji` 效果相同。输出为 `build/release/Frelio-0.4.1-Upstream-Windows-x64.zip`，保留已有的本地优化包。
+直接运行下列命令，使用上游公开的 libaji v0.35.1。显式传入 `-UpstreamAji` 效果相同。输出为 `build/release/Frelio-0.4.2-Upstream-Windows-x64.zip`，保留已有的本地优化包。
 
 ```powershell
 ./tools/Build-Release.ps1
@@ -61,7 +61,7 @@
 ./tools/Build-Release.ps1 -LibAjiBuild "D:/build/libaji-multi"
 ```
 
-脚本检查清单中的源码树标识、构建的 CUDA 架构和两个 DLL 的 SHA-256，输出为 `build/release/Frelio-0.4.1-Windows-x64.zip`。应用性能参考页的实测数据使用这套多架构优化库。默认上游构建的表现可能有所不同。`-LibAjiBuild` 与 `-UpstreamAji` 不能同时使用。
+脚本检查清单中的源码树标识、构建的 CUDA 架构和两个 DLL 的 SHA-256，输出为 `build/release/Frelio-0.4.2-Windows-x64.zip`。应用性能参考页的实测数据使用这套多架构优化库。默认上游构建的表现可能有所不同。`-LibAjiBuild` 与 `-UpstreamAji` 不能同时使用。
 
 ### 两种构建共用的资源
 

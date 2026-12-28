@@ -105,4 +105,4 @@ script="D:/Apps/Frelio/mpv/frelio.lua"
 - **选择并行模式**　建议保留「自动」。如果已经能稳定达到目标帧率，双实例仍会增加显存和启动开销。遇到显存紧张可尝试「仅单实例」。
 - **比较模型**　「组合吞吐」和「单项吞吐」使用预解码视频，包含格式转换和普通交付，不含播放器渲染。高于目标帧率表示该测试有余量，实际播放还受解码、字幕、渲染和其他 GPU 负载影响。
 
-[v0.4.1 升级说明](releases/v0.4.1.md) · [v0.4.0 实播对比](https://github.com/kuuhaku1314/Frelio/releases/tag/v0.4.0)。构建和自备组件见 [从源码构建](BUILD.md)。
+[v0.4.2 升级说明](releases/v0.4.2.md) · [v0.4.0 实播对比](https://github.com/kuuhaku1314/Frelio/releases/tag/v0.4.0)。构建和自备组件见 [从源码构建](BUILD.md)。

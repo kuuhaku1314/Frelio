@@ -285,10 +285,87 @@ index 48535b3..4b6ce28 100644
      bool _isRemoteControlEnabled = false;
      int _initialSrcBuffer;
 diff --git a/filter_common/src/filter.cpp b/filter_common/src/filter.cpp
-index 50f2784..8018a00 100644
+index 50f2784..6522b37 100644
 --- a/filter_common/src/filter.cpp
 +++ b/filter_common/src/filter.cpp
-@@ -325,7 +325,15 @@ auto CSynthFilter::Receive(IMediaSample *pSample) -> HRESULT {
+@@ -68,6 +68,21 @@ auto CSynthFilter::GetPin(int n) -> CBasePin * {
+     return nullptr;
+ }
+ 
++// Only LAV requests the optional 32-pixel stride for its direct mode.
++// PotPlayer accepts ReconnectEx but can discard the filter before connecting
++// its output. Keep the negotiated layout for ordinary 4:2:0 decoders.
++static CLSID DecoderClass(IPin *pin) {
++    PIN_INFO info {};
++    if (!pin || FAILED(pin->QueryPinInfo(&info)) || !info.pFilter) return CLSID_NULL;
++    CLSID id {};
++    const auto hr = info.pFilter->GetClassID(&id);
++    info.pFilter->Release();
++    return SUCCEEDED(hr) ? id : CLSID_NULL;
++}
++
++static constexpr CLSID LavVideo = {0xee30215d,0x164f,0x4a92,{0xa4,0xeb,0x9d,0x4c,0x13,0x39,0x0f,0x9f}};
++static constexpr CLSID PotVideo = {0x1466e668,0x190b,0x4f7b,{0x93,0x5e,0x56,0x6c,0xd6,0xf7,0xf7,0x7c}};
++
+ auto CSynthFilter::CheckConnect(PIN_DIRECTION direction, IPin *pPin) -> HRESULT {
+     HRESULT hr;
+ 
+@@ -78,6 +93,7 @@ auto CSynthFilter::CheckConnect(PIN_DIRECTION direction, IPin *pPin) -> HRESULT
+     if (direction == PINDIR_INPUT) {
+         ATL::CComPtr<IEnumMediaTypes> enumTypes;
+         CheckHr(pPin->EnumMediaTypes(&enumTypes));
++        const bool potVideo = DecoderClass(pPin) == PotVideo;
+ 
+         AM_MEDIA_TYPE *nextType;
+         while (true) {
+@@ -104,6 +120,15 @@ auto CSynthFilter::CheckConnect(PIN_DIRECTION direction, IPin *pPin) -> HRESULT
+                         }
+                         Environment::GetInstance().Log(L"Add compatible formats: input %5ls output %5ls", optInputPixelFormat->name, frameServerPixelFormat.name);
+                     }
++
++                    // With P010 first, accepting a temporary NV12 input and
++                    // reconnecting it after output negotiation can stall the
++                    // built-in decoder. Keep the script's actual output types
++                    // (including explicit depth conversion) for this input.
++                    if (potVideo && !_compatibleMediaTypes.empty() &&
++                        _compatibleMediaTypes.front().inputPixelFormat->mediaSubtype == MEDIASUBTYPE_P010) {
++                        break;
++                    }
+                 }
+             } else if (hr == VFW_E_ENUM_OUT_OF_SYNC) {
+                 CheckHr(enumTypes->Reset());
+@@ -219,23 +244,22 @@ auto CSynthFilter::CompleteConnect(PIN_DIRECTION direction, IPin *pReceivePin) -
+ 
+     if (m_pInput->IsConnected()) {
+         if (!m_pOutput->IsConnected()) {
+-            /*
+-             * Before output pin is connected, we have a chance to check if input pin's current media type is correctly stride aligned.
+-             * If not, reconnect with an aligned media type.
+-             * By doing this, we can save the verbose negotiation via media sample's media type.
+-             */
++            const auto &input = m_pInput->CurrentMediaType();
++            const auto *pixel = MediaTypeToPixelFormat(&input);
++            BITMAPINFOHEADER *bmi = Format::GetBitmapInfo(input);
++            if (!pixel || !bmi) return VFW_E_TYPE_NOT_ACCEPTED;
+ 
+             const int strideAlignment = std::max(MEDIA_SAMPLE_STRIDE_ALGINMENT, Format::INPUT_MEDIA_SAMPLE_STRIDE_ALIGNMENT);
+-
+-            BITMAPINFOHEADER *bmi = Format::GetBitmapInfo(m_pInput->CurrentMediaType());
+             const int alignedStride = FFALIGN(bmi->biWidth, strideAlignment);
+-            if (bmi->biWidth != alignedStride) {
++            const bool yuv420 = pixel->subsampleWidthRatio == 2 && pixel->subsampleHeightRatio == 2;
++            if (bmi->biWidth != alignedStride && (!yuv420 || DecoderClass(m_pInput->GetConnected()) == LavVideo)) {
+                 AM_MEDIA_TYPE alignedMediaType;
+                 CheckHr(m_pInput->GetConnected()->ConnectionMediaType(&alignedMediaType));
+ 
+                 bmi = Format::GetBitmapInfo(alignedMediaType);
+                 bmi->biWidth = alignedStride;
+                 bmi->biSizeImage = GetBitmapSize(bmi);
++                alignedMediaType.lSampleSize = bmi->biSizeImage;
+ 
+                 if (m_pInput->QueryAccept(&alignedMediaType) == S_OK) {
+                     hr = reinterpret_cast<IFilterGraph2 *>(m_pGraph)->ReconnectEx(m_pInput->GetConnected(), &alignedMediaType);
+@@ -325,7 +349,15 @@ auto CSynthFilter::Receive(IMediaSample *pSample) -> HRESULT {
          _isInputMediaTypeChanged = true;
      }
  
@@ -305,7 +382,7 @@ index 50f2784..8018a00 100644
          m_bSampleSkipped = TRUE;
          return S_OK;
      }
-@@ -367,6 +375,12 @@ auto CSynthFilter::Receive(IMediaSample *pSample) -> HRESULT {
+@@ -367,6 +399,12 @@ auto CSynthFilter::Receive(IMediaSample *pSample) -> HRESULT {
      return hr;
  }
  
@@ -318,7 +395,7 @@ index 50f2784..8018a00 100644
  auto CSynthFilter::BeginFlush() -> HRESULT {
      if (IsActive()) {
          frameHandler->BeginFlush();
-@@ -378,6 +392,9 @@ auto CSynthFilter::BeginFlush() -> HRESULT {
+@@ -378,6 +416,9 @@ auto CSynthFilter::BeginFlush() -> HRESULT {
  auto CSynthFilter::EndFlush() -> HRESULT {
      if (IsActive()) {
          frameHandler->WaitForWorkerLatch();
@@ -328,7 +405,7 @@ index 50f2784..8018a00 100644
          MainFrameServer::GetInstance().StopScript();
          frameHandler->EndFlush();
      }
-@@ -388,6 +405,9 @@ auto CSynthFilter::EndFlush() -> HRESULT {
+@@ -388,6 +429,9 @@ auto CSynthFilter::EndFlush() -> HRESULT {
  auto CSynthFilter::StopStreaming() -> HRESULT {
      frameHandler->BeginFlush();
      frameHandler->WaitForWorkerLatch();
@@ -361,6 +438,161 @@ index 6e2cee8..5fd1dc0 100644
      auto BeginFlush() -> HRESULT override;
      auto EndFlush() -> HRESULT override;
      auto StopStreaming() -> HRESULT override;
+diff --git a/filter_common/src/format.h b/filter_common/src/format.h
+index c3e76d0..86d29d9 100644
+--- a/filter_common/src/format.h
++++ b/filter_common/src/format.h
+@@ -5,6 +5,8 @@
+ #include "environment.h"
+ #include "util.h"
+ 
++#include <cstring>
++
+ 
+ namespace SynthFilter {
+ 
+@@ -199,17 +201,20 @@ private:
+             }
+         }
+ 
+-        const int cycles = DivideRoundUp(rowSize, sizeof(Input));
++        // A decoder may supply tightly packed rows. Read only complete
++        // vectors and handle the last few pixels without touching padding.
++        const int cycles = rowSize / sizeof(Input);
++        const int tail = cycles * sizeof(Input);
+ 
+         for (int y = 0; y < height; ++y) {
+-            const Input *srcLine = reinterpret_cast<const Input *>(src);
+             std::array<Output *, dstNumComponents> dstsLine;
+             for (int p = 0; p < dstNumComponents; ++p) {
+                 dstsLine[p] = reinterpret_cast<Output *>(dsts[p]);
+             }
+ 
+             for (int i = 0; i < cycles; ++i) {
+-                const Input srcVec = *srcLine++;
++                Input srcVec;
++                std::memcpy(&srcVec, src + i * sizeof(Input), sizeof(Input));
+                 Input dataVec;
+ 
+                 if constexpr (intrinsicType == 1) {
+@@ -231,6 +236,11 @@ private:
+                 }
+             }
+ 
++            for (int x = tail; x < rowSize; x += componentSize * srcNumComponents) {
++                for (int p = 0; p < dstNumComponents; ++p) {
++                    std::memcpy(dsts[p] + x / srcNumComponents, src + x + p * componentSize, componentSize);
++                }
++            }
+             src += srcStride;
+             for (int p = 0; p < dstNumComponents; ++p) {
+                 dsts[p] += dstStrides[p];
+@@ -256,7 +266,11 @@ private:
+         for (int y = 0; y < height; ++y) {
+             const Vector *src1LineAsVector = reinterpret_cast<const Vector *>(src1);
+             const Vector *src2LineAsVector = reinterpret_cast<const Vector *>(src2);
+-            Vector *dstLineAsVector = reinterpret_cast<Vector *>(dst);
++            BYTE *out = dst;
++            auto store = [&out](Vector value) {
++                std::memcpy(out, &value, sizeof(value));
++                out += sizeof(value);
++            };
+ 
+             for (int i = 0; i < vectorCycles; ++i) {
+                 const Vector src1Vec = *src1LineAsVector++;
+@@ -264,32 +278,32 @@ private:
+ 
+                 if constexpr (intrinsicType == 1) {
+                     if constexpr (componentSize == 1) {
+-                        *dstLineAsVector++ = _mm_unpacklo_epi8(src1Vec, src2Vec);
+-                        *dstLineAsVector++ = _mm_unpackhi_epi8(src1Vec, src2Vec);
++                        store(_mm_unpacklo_epi8(src1Vec, src2Vec));
++                        store(_mm_unpackhi_epi8(src1Vec, src2Vec));
+                     } else if constexpr (componentSize == 2) {
+-                        *dstLineAsVector++ = _mm_unpacklo_epi16(src1Vec, src2Vec);
+-                        *dstLineAsVector++ = _mm_unpackhi_epi16(src1Vec, src2Vec);
++                        store(_mm_unpacklo_epi16(src1Vec, src2Vec));
++                        store(_mm_unpackhi_epi16(src1Vec, src2Vec));
+                     }
+                 } else if constexpr (intrinsicType == 2) {
+                     const Vector src1Permute = _mm256_permute4x64_epi64(src1Vec, _UV_PERMUTE_INDEX);
+                     const Vector src2Permute = _mm256_permute4x64_epi64(src2Vec, _UV_PERMUTE_INDEX);
+ 
+                     if constexpr (componentSize == 1) {
+-                        *dstLineAsVector++ = _mm256_unpacklo_epi8(src1Permute, src2Permute);
+-                        *dstLineAsVector++ = _mm256_unpackhi_epi8(src1Permute, src2Permute);
++                        store(_mm256_unpacklo_epi8(src1Permute, src2Permute));
++                        store(_mm256_unpackhi_epi8(src1Permute, src2Permute));
+                     } else if constexpr (componentSize == 2) {
+-                        *dstLineAsVector++ = _mm256_unpacklo_epi16(src1Permute, src2Permute);
+-                        *dstLineAsVector++ = _mm256_unpackhi_epi16(src1Permute, src2Permute);
++                        store(_mm256_unpacklo_epi16(src1Permute, src2Permute));
++                        store(_mm256_unpackhi_epi16(src1Permute, src2Permute));
+                     }
+                 } else {
+-                    *dstLineAsVector++ = src1Vec;
+-                    *dstLineAsVector++ = src2Vec;
++                    store(src1Vec);
++                    store(src2Vec);
+                 }
+             }
+ 
+             const Component *src1LineAsComponent = reinterpret_cast<const Component *>(src1LineAsVector);
+             const Component *src2LineAsComponent = reinterpret_cast<const Component *>(src2LineAsVector);
+-            Component *dstLineAsComponent = reinterpret_cast<Component *>(dstLineAsVector);
++            Component *dstLineAsComponent = reinterpret_cast<Component *>(out);
+ 
+             for (int i = 0; i < remainderCycles; ++i) {
+                 *dstLineAsComponent++ = *src1LineAsComponent++;
+@@ -354,34 +368,26 @@ private:
+                      , std::conditional_t<intrinsicType == 2, __m256i
+                      , uint16_t>>;
+ 
+-        const int cycles = DivideRoundUp(rowSize, sizeof(Vector));
+-
++        const int end = rowSize - rowSize % sizeof(Vector);
+         for (int y = 0; y < height; ++y) {
+-            Vector *srcLine = reinterpret_cast<Vector *>(src);
+-            Vector *dstLine = reinterpret_cast<Vector *>(dst);
+-
+-            for (int i = 0; i < cycles; ++i) {
++            for (int x = 0; x < end; x += sizeof(Vector)) {
++                Vector v;
++                std::memcpy(&v, src + x, sizeof(v));
+                 if constexpr (intrinsicType == 1) {
+-                    if constexpr (isRightShift) {
+-                        *dstLine++ = _mm_srli_epi16(*srcLine++, shiftSize);
+-                    } else {
+-                        *dstLine++ = _mm_slli_epi16(*srcLine++, shiftSize);
+-                    }
++                    v = isRightShift ? _mm_srli_epi16(v, shiftSize) : _mm_slli_epi16(v, shiftSize);
+                 } else if constexpr (intrinsicType == 2) {
+-                    if constexpr (isRightShift) {
+-                        *dstLine++ = _mm256_srli_epi16(*srcLine++, shiftSize);
+-                    } else {
+-                        *dstLine++ = _mm256_slli_epi16(*srcLine++, shiftSize);
+-                    }
++                    v = isRightShift ? _mm256_srli_epi16(v, shiftSize) : _mm256_slli_epi16(v, shiftSize);
+                 } else {
+-                    if constexpr (isRightShift) {
+-                        *dstLine++ = *srcLine++ >> shiftSize;
+-                    } else {
+-                        *dstLine++ = *srcLine++ << shiftSize;
+-                    }
++                    v = static_cast<uint16_t>(isRightShift ? v >> shiftSize : v << shiftSize);
+                 }
++                std::memcpy(dst + x, &v, sizeof(v));
++            }
++            for (int x = end; x < rowSize; x += 2) {
++                uint16_t v;
++                std::memcpy(&v, src + x, sizeof(v));
++                v = static_cast<uint16_t>(isRightShift ? v >> shiftSize : v << shiftSize);
++                std::memcpy(dst + x, &v, sizeof(v));
+             }
+-
+             src += stride;
+             dst += stride;
+         }
 diff --git a/filter_common/src/format_common.cpp b/filter_common/src/format_common.cpp
 index 7bbac57..94562d3 100644
 --- a/filter_common/src/format_common.cpp
@@ -723,7 +955,7 @@ index 1d2436d..41e636a 100644
  
  #define FILTER_NAME_WIDE          WIDEN(FILTER_NAME_BASE)
 diff --git a/vapoursynth_filter/src/frame_handler.cpp b/vapoursynth_filter/src/frame_handler.cpp
-index 1052e29..6098b82 100644
+index 1052e29..6d1e1ee 100644
 --- a/vapoursynth_filter/src/frame_handler.cpp
 +++ b/vapoursynth_filter/src/frame_handler.cpp
 @@ -8,11 +8,19 @@
@@ -780,7 +1012,30 @@ index 1052e29..6098b82 100644
      }
  
      {
-@@ -113,6 +125,12 @@ auto FrameHandler::AddInputSample(IMediaSample *inputSample) -> HRESULT {
+@@ -65,7 +77,21 @@ auto FrameHandler::AddInputSample(IMediaSample *inputSample) -> HRESULT {
+         return S_FALSE;
+     }
+ 
+-    VSFrame *frame = Format::CreateFrame(_filter._inputVideoFormat, sampleBuffer);
++    const auto &input = _filter._inputVideoFormat;
++    if (input.pixelFormat->subsampleWidthRatio == 2 && input.pixelFormat->subsampleHeightRatio == 2) {
++        const auto &vi = input.videoInfo;
++        // DIB sizes can contain extra bytes after the last row. Plane offsets
++        // use the negotiated pitch, never the buffer length divided by height.
++        const int64_t rows = int64_t(vi.height) + vi.height / 2;
++        const int64_t pitch = int64_t(input.bmi.biWidth) * vi.format.bytesPerSample;
++        if (vi.width <= 0 || vi.height <= 0 || input.bmi.biWidth < vi.width ||
++            ((vi.width | vi.height | input.bmi.biWidth) & 1) ||
++            pitch > std::min(inputSample->GetActualDataLength(), inputSample->GetSize()) / rows) {
++            Environment::GetInstance().Log(L"Invalid 4:2:0 input layout or short sample");
++            return E_FAIL;
++        }
++    }
++    VSFrame *frame = Format::CreateFrame(input, sampleBuffer);
+     VSMap *frameProps = AVSF_VPS_API->getFramePropertiesRW(frame);
+ 
+     AVSF_VPS_API->mapSetFloat(frameProps, FRAME_PROP_NAME_ABS_TIME, inputSampleStartTime / static_cast<double>(UNITS), maReplace);
+@@ -113,6 +139,12 @@ auto FrameHandler::AddInputSample(IMediaSample *inputSample) -> HRESULT {
      {
          const std::unique_lock uniqueSourceLock(_sourceMutex);
  
@@ -793,7 +1048,7 @@ index 1052e29..6098b82 100644
          _sourceFrames.emplace(std::piecewise_construct,
                                std::forward_as_tuple(_nextSourceFrameNb),
                                std::forward_as_tuple(frame, inputSampleStartTime, std::move(hdrSideData)));
-@@ -124,39 +142,9 @@ auto FrameHandler::AddInputSample(IMediaSample *inputSample) -> HRESULT {
+@@ -124,39 +156,9 @@ auto FrameHandler::AddInputSample(IMediaSample *inputSample) -> HRESULT {
                                         _lastUsedSourceFrameNb.load(),
                                         _extraSrcBuffer);
  
@@ -834,7 +1089,7 @@ index 1052e29..6098b82 100644
      _newSourceFrameCv.notify_all();
  
      // delay activating the main frameserver until we have enough pre-buffered frames in store
-@@ -166,31 +154,44 @@ auto FrameHandler::AddInputSample(IMediaSample *inputSample) -> HRESULT {
+@@ -166,31 +168,44 @@ auto FrameHandler::AddInputSample(IMediaSample *inputSample) -> HRESULT {
          MainFrameServer::GetInstance().ReloadScript(_filter.m_pInput->CurrentMediaType(), true);
      }
  
@@ -890,7 +1145,7 @@ index 1052e29..6098b82 100644
  
      decltype(_sourceFrames)::const_iterator iter;
      _newSourceFrameCv.wait(sharedSourceLock, [this, &iter, frameNb]() -> bool {
-@@ -201,7 +202,8 @@ auto FrameHandler::GetSourceFrame(int frameNb) -> const VSFrame * {
+@@ -201,7 +216,8 @@ auto FrameHandler::GetSourceFrame(int frameNb) -> const VSFrame * {
          // use map.lower_bound() in case the exact frame is removed by the script
          iter = _sourceFrames.lower_bound(frameNb);
          if (iter == _sourceFrames.end()) {
@@ -900,7 +1155,7 @@ index 1052e29..6098b82 100644
          }
  
          const VSMap *frameProps = AVSF_VPS_API->getFramePropertiesRO(iter->second.autoFrame.frame);
-@@ -224,7 +226,10 @@ auto FrameHandler::BeginFlush() -> void {
+@@ -224,7 +240,10 @@ auto FrameHandler::BeginFlush() -> void {
      // or else assumptions such as "_isFlushing stays true until end of EndFlush()" will no longer hold
  
      _isFlushing.wait(true);
@@ -912,7 +1167,7 @@ index 1052e29..6098b82 100644
  
      _addInputSampleCv.notify_all();
      _newSourceFrameCv.notify_all();
-@@ -233,19 +238,20 @@ auto FrameHandler::BeginFlush() -> void {
+@@ -233,19 +252,20 @@ auto FrameHandler::BeginFlush() -> void {
      Environment::GetInstance().Log(L"FrameHandler finish BeginFlush()");
  }
  
@@ -942,7 +1197,7 @@ index 1052e29..6098b82 100644
  
      ResetInput();
  
-@@ -261,42 +267,89 @@ auto VS_CC FrameHandler::VpsGetFrameCallback(void *userData, const VSFrame *f, i
+@@ -261,42 +281,89 @@ auto VS_CC FrameHandler::VpsGetFrameCallback(void *userData, const VSFrame *f, i
      }
  
      FrameHandler *frameHandler = static_cast<FrameHandler *>(userData);
@@ -1052,7 +1307,7 @@ index 1052e29..6098b82 100644
      _nextOutputFrameNb = 0;
      _lastUsedSourceFrameNb = 0;
      _notifyChangedOutputMediaType = false;
-@@ -305,7 +358,7 @@ auto FrameHandler::ResetInput() -> void {
+@@ -305,7 +372,7 @@ auto FrameHandler::ResetInput() -> void {
      _currentInputFrameRate = 0;
  }
  
@@ -1061,7 +1316,7 @@ index 1052e29..6098b82 100644
      const VSMap *frameProps = AVSF_VPS_API->getFramePropertiesRO(outputFrame);
      int propGetError = peSuccess;
      const int64_t frameDurationNum = AVSF_VPS_API->mapGetInt(frameProps, FRAME_PROP_NAME_DURATION_NUM, 0, &propGetError);
-@@ -324,9 +377,11 @@ auto FrameHandler::PrepareOutputSample(ATL::CComPtr<IMediaSample> &outSample, in
+@@ -324,9 +391,11 @@ auto FrameHandler::PrepareOutputSample(ATL::CComPtr<IMediaSample> &outSample, in
  
      REFERENCE_TIME frameStartTime = _nextOutputFrameStartTime;
      REFERENCE_TIME frameStopTime = frameStartTime + frameDuration;
@@ -1074,7 +1329,7 @@ index 1052e29..6098b82 100644
  
      if (FAILED(_filter.m_pOutput->GetDeliveryBuffer(&outSample, &frameStartTime, &frameStopTime, 0))) {
          // avoid releasing the invalid pointer in case the function change it to some random invalid address
-@@ -344,6 +399,27 @@ auto FrameHandler::PrepareOutputSample(ATL::CComPtr<IMediaSample> &outSample, in
+@@ -344,6 +413,27 @@ auto FrameHandler::PrepareOutputSample(ATL::CComPtr<IMediaSample> &outSample, in
          _notifyChangedOutputMediaType = true;
      }
  
@@ -1102,7 +1357,7 @@ index 1052e29..6098b82 100644
      if (_notifyChangedOutputMediaType) {
          outSample->SetMediaType(&_filter.m_pOutput->CurrentMediaType());
          _notifyChangedOutputMediaType = false;
-@@ -395,11 +471,10 @@ auto FrameHandler::PrepareOutputSample(ATL::CComPtr<IMediaSample> &outSample, in
+@@ -395,11 +485,10 @@ auto FrameHandler::PrepareOutputSample(ATL::CComPtr<IMediaSample> &outSample, in
  
      Format::WriteSample(_filter._outputVideoFormat, outputFrame, outputBuffer);
  
@@ -1117,7 +1372,7 @@ index 1052e29..6098b82 100644
      }
  
      RefreshOutputFrameRates(outputFrameNb);
-@@ -442,6 +517,7 @@ auto FrameHandler::WorkerProc() -> void {
+@@ -442,6 +531,7 @@ auto FrameHandler::WorkerProc() -> void {
          }
  
          decltype(_outputFrames)::iterator iter;
@@ -1125,7 +1380,7 @@ index 1052e29..6098b82 100644
          {
              std::shared_lock sharedOutputLock(_outputMutex);
  
-@@ -457,6 +533,8 @@ auto FrameHandler::WorkerProc() -> void {
+@@ -457,6 +547,8 @@ auto FrameHandler::WorkerProc() -> void {
  
                  return iter->second.frame != nullptr;
              });
@@ -1134,7 +1389,7 @@ index 1052e29..6098b82 100644
          }
  
          if (_isFlushing) {
-@@ -466,25 +544,36 @@ auto FrameHandler::WorkerProc() -> void {
+@@ -466,25 +558,36 @@ auto FrameHandler::WorkerProc() -> void {
          const VSMap *frameProps = AVSF_VPS_API->getFramePropertiesRO(iter->second.frame);
          int propGetError;
          const int sourceFrameNb = static_cast<int>(AVSF_VPS_API->mapGetInt(frameProps, FRAME_PROP_NAME_SOURCE_FRAME_NB, 0, &propGetError));
