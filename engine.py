@@ -22,7 +22,10 @@ AJI_LIBRARIES = ("aji.dll", "aji_cuda.dll")
 MODELS = RUNTIME / "animejanai" / "onnx"
 RIFE = RUNTIME / "animejanai" / "rife"
 NVIDIA_VFG = RUNTIME / "nvidia-vfg"
-BACKEND_LABELS = {"animejanai": "AnimeJaNai CUDA", "vfg": "NVIDIA VFG（PotPlayer）", "vsr": "NVIDIA VSR（PotPlayer）"}
+RIFECPP = RUNTIME / "rifecpp" / "rifecpp.dll"
+RIFECPP_MODEL = "rife-4.25.lite-exits.gguf"
+BACKEND_LABELS = {"animejanai": "AnimeJaNai CUDA", "vfg": "NVIDIA VFG（PotPlayer）", "vsr": "NVIDIA VSR（PotPlayer）",
+                  "rifecpp": "RIFE Vulkan（PotPlayer）"}
 
 
 @dataclass(frozen=True)
@@ -98,6 +101,12 @@ def vfx_runtime_available(kind):
 
 
 def backend_issue(kind, device=None):
+    if kind == "rifecpp":
+        # Vulkan needs no CUDA device. The plugin chooses the GPU itself.
+        for path in (RIFECPP, RIFECPP.parent / "models" / RIFECPP_MODEL):
+            if not path.is_file():
+                return f"缺少 {path.name}，请重新解压完整发行包"
+        return ""
     device = device or cuda_device(kind)
     if device is None and not cuda_devices():
         return "未检测到可用的 NVIDIA CUDA 设备"

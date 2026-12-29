@@ -59,6 +59,7 @@ export function SettingsPage({
     { key: "animejanai", title: "RIFE / AnimeJaNai" },
     { key: "vfg", title: "NVIDIA VFG" },
     { key: "vsr", title: "NVIDIA VSR" },
+    { key: "rifecpp", title: "RIFE Vulkan" },
   ];
 
   return (

@@ -26,6 +26,7 @@
 | --- | --- | --- |
 | 动画超分、时序稳定 | AnimeJaNai、TemporalFix | RTX 30 / 40 / 50 系 |
 | 插帧 | RIFE | RTX 30 / 40 / 50 系 |
+| 插帧 · PotPlayer | RIFE Vulkan | 支持 Vulkan 的显卡，无需 CUDA |
 | 插帧 · PotPlayer | NVIDIA VFG | RTX 40 / 50 系 |
 | 真人视频超分 · PotPlayer | NVIDIA VSR 标准超分 | RTX 20 / 30 / 40 / 50 系 |
 

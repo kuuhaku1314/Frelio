@@ -1,6 +1,7 @@
 """Compile the unified Frelio pipeline internally for PotPlayer's VapourSynth frontend."""
 
 from fractions import Fraction
+from functools import partial
 from hashlib import sha256
 import math
 import os
@@ -19,10 +20,11 @@ STATE = WORKSPACE / "data" / "potplayer"
 if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
 
+import engine
 from animejanai import render_slots
 from engine import INFERENCE, MODELS, NVIDIA_VFG, RIFE, USERDATA, atomic_text, backend_issue, cuda_device, model_path, native_model_dirs
 from policy import (
-    DEFAULTS, DEFAULT_VFG_MODE, DEFAULT_VSR_SOURCE, MAX_SLOT_MODELS, MODEL_NODES, RULE_BIT_DEPTHS,
+    DEFAULTS, DEFAULT_RIFECPP_LEVEL, DEFAULT_VFG_MODE, DEFAULT_VSR_SOURCE, MAX_SLOT_MODELS, MODEL_NODES, RULE_BIT_DEPTHS,
     VFG_PARALLEL_MODES, VSR_NODE_LABELS, Plan, Stage, nodes_for_player, resolve_model, resolve_rife, rife_filename, rife_ratio,
     select_pipeline, vsr_default_quality,
 )
@@ -107,6 +109,25 @@ class Runner:
             return clip, "pass-through"
         output_format = clip.format.replace(bits_per_sample=8)
         return self.core.resize.Point(clip, format=output_format.id, dither_type="ordered"), "VapourSynth / zimg"
+
+    def rifecpp(self, clip, spec, *, refresh, log):
+        ratio = rife_ratio(spec, float(clip.fps), refresh)
+        if ratio == 1:
+            return clip, "pass-through"
+        if issue := backend_issue("rifecpp"):
+            raise ValueError(issue)
+        backend = "rife.cpp"
+        if self.probe:
+            # Format negotiation needs the output rate, not a network for every candidate.
+            rate = clip.fps * ratio
+            return self.core.std.AssumeFPS(clip, fpsnum=rate.numerator, fpsden=rate.denominator), backend
+        if not hasattr(self.core, "rifecpp"):
+            self.core.std.LoadPlugin(str(engine.RIFECPP.resolve()))
+        # realtime: share of the playing time for the GPU. The plugin takes a faster level before it falls behind.
+        output = self.core.rifecpp.RIFE(clip, factor_num=ratio.numerator, factor_den=ratio.denominator,
+                                        level=spec.get("level", DEFAULT_RIFECPP_LEVEL), realtime=0.7,
+                                        status=str(log))
+        return output, backend
 
     def detect_cuts(self, clip, threshold):
         if threshold is None or clip.num_frames < 2:
@@ -377,8 +398,10 @@ class Runner:
                     stages.append(stage)
                 i = end - 1
             else:
+                log = self.log_path(kind, i) if kind == "rifecpp" else None
                 operation = {"depth8": self.depth8, "resize": self.resize, "crop": self.crop,
-                             "shader": self.shader, "vs": self.plugin}[kind]
+                             "shader": self.shader, "vs": self.plugin,
+                             "rifecpp": partial(self.rifecpp, refresh=refresh, log=log)}[kind]
                 try:
                     output, backend = operation(clip, spec)
                     if (not isinstance(output, vs.VideoNode) or not output.format or not output.width
@@ -391,6 +414,8 @@ class Runner:
                     if output is not clip:
                         clip = output
                         stages.append({"node": kind, "backend": backend, "input": before, "output": clip_info(clip)})
+                        if log:
+                            stages[-1]["log"] = log.name
             i += 1
 
         source_radius = 0

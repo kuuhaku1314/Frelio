@@ -264,6 +264,21 @@ export function NodeParamsForm({
         </>
       )}
 
+      {kind === "rifecpp" && (
+        <>
+          <div className="grid grid-cols-[104px_1fr] items-center gap-3">
+            <label className="text-[12px] text-[#8E8E96]">最高档位</label>
+            <Select
+              value={node.level || catalog.default_rifecpp_level}
+              options={Object.entries(catalog.rifecpp_level_labels).map(([value, label]) => ({ value, label }))}
+              onChange={(val) => onPatch({ level: val })}
+              className="w-[240px]"
+            />
+          </div>
+          {renderRateControls()}
+        </>
+      )}
+
       {(kind === "rife" || kind === "vfg") && (
         <>
           {renderRateControls()}

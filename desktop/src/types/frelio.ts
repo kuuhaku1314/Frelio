@@ -14,7 +14,7 @@ export interface RuleCondition {
   fps_min?: number;
   fps_max?: number;
   bit_depth?: number;
-  requires_backend?: "animejanai" | "vfg" | "vsr" | string;
+  requires_backend?: "animejanai" | "vfg" | "vsr" | "rifecpp" | string;
 }
 
 export interface PipelineRule {
@@ -27,6 +27,7 @@ export interface PipelineNode {
   node:
     | "rife"
     | "vfg"
+    | "rifecpp"
     | "upscale"
     | "vsr"
     | "vsr_denoise"
@@ -48,6 +49,8 @@ export interface PipelineNode {
   factor?: number;
   scene?: number;
   mode?: "low" | "medium" | "high" | string;
+  // RIFE Vulkan
+  level?: "smooth" | "balanced" | "quality" | string;
   // VSR
   source?: "standard" | "high_bitrate" | "streaming" | string;
   quality?: "low" | "medium" | "high" | "ultra" | string;
@@ -180,6 +183,8 @@ export interface CatalogMeta {
   interpolation_factors: number[];
   default_vfg_mode: string;
   vfg_mode_labels: Record<string, string>;
+  default_rifecpp_level: string;
+  rifecpp_level_labels: Record<string, string>;
   default_vsr_quality: string;
   vsr_quality_labels: Record<string, string>;
   default_vsr_source: string;

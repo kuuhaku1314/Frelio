@@ -104,6 +104,21 @@
       ]
     },
     {
+      "id": "rife_vulkan",
+      "name": "只插帧 · Vulkan",
+      "enabled": true,
+      "rules_enabled": true,
+      "rules": [
+        {
+          "enabled": true,
+          "if": {"width_max": 1920, "height_max": 1080, "fps_max": 57.999, "requires_backend": "rifecpp"}
+        }
+      ],
+      "nodes": [
+        {"node": "rifecpp", "level": "quality", "target_fps": 60, "enabled": true}
+      ]
+    },
+    {
       "id": "hd_60",
       "name": "降至 1080p 后插帧",
       "enabled": false,

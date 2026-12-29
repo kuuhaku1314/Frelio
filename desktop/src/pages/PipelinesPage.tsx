@@ -567,13 +567,13 @@ export function PipelinesPage({
         player,
         enabled,
       };
-    } else if (kind === "vfg") {
+    } else if (kind === "vfg" || kind === "rifecpp") {
       const potTaken = selectedPipe.nodes.some(
         (n) => n.enabled !== false && interpolationPlayers(n).has("potplayer")
       );
       node = {
-        node: "vfg",
-        mode: vfgMode,
+        node: kind,
+        ...(kind === "vfg" ? { mode: vfgMode } : { level: boot.catalog.default_rifecpp_level }),
         target_fps: boot.catalog.default_target_fps,
         enabled: !potTaken,
       };
@@ -738,6 +738,11 @@ export function PipelinesPage({
     { ...(preferVfg ? vfgItem : rifeItem), label: `插帧 · ${motionLabel}` },
     preferVfg ? rifeItem : vfgItem,
     {
+      label: "RIFE Vulkan 插帧",
+      hint: boot.hardware.backends.rifecpp?.issue ? "不可用" : "PotPlayer",
+      onClick: () => addNode("rifecpp"),
+    },
+    {
       label: "NVIDIA VSR 超分 2×",
       hint: vsrIssue ? "不可用" : "PotPlayer",
       onClick: () => addNode("vsr"),
@@ -780,7 +785,7 @@ export function PipelinesPage({
       },
     ];
     const motionIdx = selectedPipe.nodes.findIndex(
-      (n) => n.enabled !== false && interpolationPlayers(n).has("potplayer")
+      (n) => n.enabled !== false && n.node !== "rifecpp" && interpolationPlayers(n).has("potplayer")
     );
     if (motionIdx >= 0) {
       const mNode = selectedPipe.nodes[motionIdx];

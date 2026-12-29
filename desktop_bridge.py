@@ -39,6 +39,7 @@ from policy import (
     DEFAULTS,
     DEFAULT_REPAIR_MODELS,
     DEFAULT_TARGET_FPS,
+    DEFAULT_RIFECPP_LEVEL,
     DEFAULT_VFG_MODE,
     VFG_PARALLEL_MODES,
     DEFAULT_VSR_QUALITY,
@@ -51,6 +52,7 @@ from policy import (
     POTPLAYER_OPERATIONS,
     RESERVED_PIPELINE_IDS,
     RESOLUTIONS,
+    RIFECPP_LEVEL_LABELS,
     SD_SIZE,
     VFG_MODE_LABELS,
     VSR_DEFAULT_QUALITY,
@@ -149,7 +151,7 @@ class BridgeState:
     def _hardware_info(self):
         devices = cuda_devices()
         backends = {}
-        for kind in ("animejanai", "vfg", "vsr", "vsr_streaming"):
+        for kind in ("animejanai", "vfg", "vsr", "vsr_streaming", "rifecpp"):
             issue = backend_issue(kind)
             if kind == "animejanai" and not issue:
                 issue = _aji_image_issue()
@@ -239,6 +241,8 @@ class BridgeState:
                 "interpolation_factors": list(INTERPOLATION_FACTORS),
                 "default_vfg_mode": DEFAULT_VFG_MODE,
                 "vfg_mode_labels": VFG_MODE_LABELS,
+                "default_rifecpp_level": DEFAULT_RIFECPP_LEVEL,
+                "rifecpp_level_labels": RIFECPP_LEVEL_LABELS,
                 "default_vsr_quality": DEFAULT_VSR_QUALITY,
                 "vsr_quality_labels": VSR_QUALITY_LABELS,
                 "default_vsr_source": DEFAULT_VSR_SOURCE,
@@ -365,7 +369,8 @@ class BridgeState:
             + (", ".join(f"#{d['ordinal']} {d['name']}" for d in hardware["devices"]) or "无")
         )
         lines.append(f"NVIDIA 驱动: {hardware['driver_version'] or '未读取到'} · CUDA 驱动 API: {hardware['cuda_driver_api'] or '未读取到'}")
-        for kind, title in (("animejanai", "RIFE / AnimeJaNai"), ("vfg", "NVIDIA VFG"), ("vsr", "NVIDIA VSR")):
+        for kind, title in (("animejanai", "RIFE / AnimeJaNai"), ("vfg", "NVIDIA VFG"), ("vsr", "NVIDIA VSR"),
+                            ("rifecpp", "RIFE Vulkan")):
             lines.append(f"{title}: {hardware['backends'][kind]['label']}")
         lines.append(f"统一配置文件: {RULES}")
         if pot.get("delivery_note"):

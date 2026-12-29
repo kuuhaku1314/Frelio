@@ -73,6 +73,16 @@ def _native_failure(log):
     return "增强处理失败，详见诊断"
 
 
+def _rifecpp_state(log):
+    """The plugin writes one line of JSON per second while it makes new frames."""
+    if not log:
+        return "正在准备", "", ""
+    live = json.loads(log)
+    if not live["new_frames"]:
+        return "失败", "", live["error"]
+    return f"{live['level']} · {live['mean_ms']:.1f} ms", live["device"], ""
+
+
 def _vsr_state(entry, log):
     kind = entry["node"]
     quality = entry["quality"].title()
@@ -163,6 +173,7 @@ def _playback_status(raw, modified):
     stage_titles = {
         "depth8": "10-bit 转 8-bit",
         "shader": "GLSL 着色器", "resize": "尺寸缩放", "crop": "画面裁剪", "vs": "VapourSynth",
+        "rifecpp": "RIFE Vulkan",
     }
 
     for stage in raw.get("stages") or ():
@@ -270,6 +281,13 @@ def _playback_status(raw, modified):
                 warnings.append(f"{entry['display_title']}：{issue}")
                 entry["display_title"] += " · 未启用"
                 entry["state"] = "unavailable"
+            elif kind == "rifecpp":
+                note, gpu, issue = _rifecpp_state(_native_log(entry))
+                entry["display_title"] += f" · {note}"
+                if issue:
+                    runtime_failed = True
+                    entry["state"] = "unavailable"
+                    warnings.append(f"RIFE Vulkan：{issue}")
         held = re.search(r"(?m)^Held frames: reused (\d+) of ([1-9]\d*)$", log) if kind == "libaji" else None
         if held:
             entry["display_title"] += f" · 静帧复用 {int(held[1]) / int(held[2]):.0%}"
