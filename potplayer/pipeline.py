@@ -16,6 +16,7 @@ import vapoursynth as vs
 HERE = Path(__file__).resolve().parent
 WORKSPACE = HERE.parent
 STATE = WORKSPACE / "data" / "potplayer"
+BRIDGE = STATE / "frelio_libaji.dll"
 
 if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
@@ -117,17 +118,18 @@ class Runner:
         if issue := backend_issue("rifecpp"):
             raise ValueError(issue)
         backend = "rife.cpp"
+        rate = clip.fps * ratio
         if self.probe:
             # Format negotiation needs the output rate, not a network for every candidate.
-            rate = clip.fps * ratio
             return self.core.std.AssumeFPS(clip, fpsnum=rate.numerator, fpsden=rate.denominator), backend
-        if not hasattr(self.core, "rifecpp"):
-            self.core.std.LoadPlugin(str(engine.RIFECPP.resolve()))
-        # realtime: share of the playing time for the GPU. The plugin takes a faster level before it falls behind.
-        output = self.core.rifecpp.RIFE(clip, factor_num=ratio.numerator, factor_den=ratio.denominator,
-                                        level=spec.get("level", DEFAULT_RIFECPP_LEVEL), realtime=0.7,
-                                        status=str(log))
-        return output, backend
+        # Preserve exactly the probed phase grid. rife.cpp 0.2.1's factor path
+        # can overflow adding adjacent 100 ns fractions. Request pixels by rate
+        # and derive durations from the original intervals, including VFR gaps.
+        retime = self.native_plugin().Retime
+        output = engine.rifecpp_plugin(self.core).RIFE(
+            clip, fps_num=rate.numerator, fps_den=rate.denominator,
+            level=spec.get("level", DEFAULT_RIFECPP_LEVEL), realtime=0.7, status=str(log))
+        return retime(output, source=clip, ratio_num=ratio.numerator, ratio_den=ratio.denominator), backend
 
     def detect_cuts(self, clip, threshold):
         if threshold is None or clip.num_frames < 2:
@@ -144,7 +146,7 @@ class Runner:
 
     def native_plugin(self):
         if not hasattr(self.core, "frelio_aji"):
-            self.core.std.LoadPlugin(str(STATE / "frelio_libaji.dll"))
+            self.core.std.LoadPlugin(str(BRIDGE))
         return self.core.frelio_aji
 
     def log_path(self, kind, index):

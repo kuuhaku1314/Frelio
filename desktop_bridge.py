@@ -24,6 +24,7 @@ from engine import (
     DATA,
     FACTORY_RULES,
     INFERENCE,
+    RIFECPP,
     ROOT,
     USERDATA,
     USER_MODELS,
@@ -33,6 +34,7 @@ from engine import (
     cuda_devices,
     cuda_driver_api,
     model_path,
+    vulkan_devices,
 )
 from mpv_direct import read_snapshot as read_mpv_snapshot
 from policy import (
@@ -155,9 +157,10 @@ class BridgeState:
             issue = backend_issue(kind)
             if kind == "animejanai" and not issue:
                 issue = _aji_image_issue()
-            dev = cuda_device(kind) if not issue else None
             ready_text = "基础检查通过"
-            if dev and len(devices) > 1:
+            if kind == "rifecpp" and not issue:
+                ready_text = " · ".join(vulkan_devices(RIFECPP)[0])
+            elif not issue and len(devices) > 1 and (dev := cuda_device(kind)):
                 ready_text += f" · {dev.name}"
             backends[kind] = {
                 "ready": not bool(issue),
@@ -379,6 +382,8 @@ class BridgeState:
             lines.append(f"\nPotPlayer 异常: {pot['error']}")
         if pot.get("libaji_log"):
             lines.append(f"\n=== PotPlayer 原生 CUDA 日志 ===\n{pot['libaji_log']}")
+        if pot.get("rifecpp_log"):
+            lines.append(f"\n=== PotPlayer RIFE Vulkan 日志 ===\n{pot['rifecpp_log']}")
         if pot.get("raw_status"):
             lines.append(
                 "\n=== Frelio 滤镜状态快照 (data/potplayer/status.json) ===\n"

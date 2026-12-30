@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+from fractions import Fraction
 from unittest.mock import patch
 
 import engine
@@ -18,6 +19,7 @@ except ImportError:
 
 # Another build of the plugin, for example rifecpp.so of the Linux package. Its folder models/ is beside it.
 PLUGIN = Path(os.environ.get("FRELIO_RIFECPP", engine.RIFECPP))
+HAS_RUNTIME = PLUGIN.is_file() and (engine.DATA / "potplayer" / "frelio_libaji.dll").is_file()
 
 
 class RifeCppPolicyTest(unittest.TestCase):
@@ -54,20 +56,36 @@ class RifeCppPolicyTest(unittest.TestCase):
 
 
 class RifeCppStatusTest(unittest.TestCase):
-    def snapshot(self, log):
+    def snapshot(self, log, mixed=False):
         from potplayer import telemetry
 
         stream = {"width": 1920, "height": 1080, "fps": 24}
         stage = {"node": "rifecpp", "backend": "rife.cpp", "input": stream, "output": stream, "log": "rifecpp-1.txt"}
         status = {"profile": "rife_vulkan", "stages": [stage], "input": stream, "output": stream}
-        with patch.object(telemetry, "_native_log", return_value=log):
+        if mixed:
+            status["stages"].insert(0, {"node": "libaji", "models": [
+                {"kind": "upscale", "kernel": "model", "label": "AnimeJaNai"}]})
+        cuda = "GPU: NVIDIA\n1. Applied Model: model; New Video Resolution: 3840x2160\n   native kernels: ok"
+        with patch.object(telemetry, "_native_log", side_effect=lambda e: cuda if e["node"] == "libaji" else log):
             return telemetry._playback_status(status, 1)
 
     def test_page_names_the_card_the_level_and_the_time_of_a_new_frame(self):
         live = self.snapshot('{"new_frames": true, "level": "720/3", "mean_ms": 5.18, "device": "AMD Radeon 780M"}')
         self.assertEqual(live["stages"][0]["display_title"], "RIFE Vulkan · 720/3 · 5.2 ms")
-        self.assertEqual((live["gpu"], live["backend_summary"], live["error"]), ("AMD Radeon 780M", "rife.cpp", ""))
+        self.assertEqual((live["gpu"], live["backend_summary"], live["error"]), ("AMD Radeon 780M", "RIFE Vulkan", ""))
         self.assertEqual(self.snapshot("")["stages"][0]["display_title"], "RIFE Vulkan · 正在准备")
+
+    def test_waiting_and_degradation_are_visible(self):
+        for line in ("", "{", "{}", "null"):
+            self.assertEqual(self.snapshot(line)["output_state"], "target")
+        data = dict(new_frames=True, level="720/3", mean_ms=2, device="AMD")
+        mixed = self.snapshot(json.dumps(data), mixed=True)
+        self.assertEqual(mixed["backend_summary"], "CUDA + RIFE Vulkan")
+        self.assertEqual(mixed["gpu"], "NVIDIA + AMD")
+        limited = self.snapshot(json.dumps(dict(data, left_out=3, processor=True)))
+        self.assertIn("CPU", limited["backend_summary"])
+        self.assertIn("跳过 3", limited["stages"][0]["display_title"])
+        self.assertEqual(limited["output_state"], "target")
 
     def test_page_tells_why_new_frames_have_stopped(self):
         failed = self.snapshot('{"new_frames": false, "error": "device lost"}')
@@ -98,7 +116,56 @@ class RifeCppPlaybackTest(unittest.TestCase):
         self.assertEqual((out.width, out.fps), (94, clip.fps))
         self.assertIn("rifecpp.dll", status["stages"][0]["error"])
 
-    @unittest.skipUnless(PLUGIN.is_file(), "Requires the rife.cpp plugin")
+    def test_no_vulkan_device_is_not_ready(self):
+        with patch.object(engine, "rifecpp_plugin") as plugin:
+            plugin.return_value.Devices.return_value = []
+            names, issue = engine.vulkan_devices.__wrapped__(PLUGIN)
+            self.assertFalse(names)
+            self.assertIn("Vulkan", issue)
+
+    @unittest.skipUnless(HAS_RUNTIME, "Requires rife.cpp and the Frelio bridge")
+    def test_directshow_timestamps_cover_ntsc_vfr_and_the_tail(self):
+        from potplayer import pipeline
+        clock = 10_000_000
+        lengths = [417083, 417084, 417083] * 16
+        lengths[24] *= 4
+        pts = [0]
+        for v in lengths:
+            pts.append(pts[-1] + v)
+
+        def stamp(n, f):
+            out = f.copy()
+            dt = Fraction(lengths[n], clock)
+            out.props.update(dict(_AbsoluteTime=pts[n] / clock, _DurationNum=dt.numerator,
+                                  _DurationDen=dt.denominator, AVSF_SourceFrameNb=n))
+            return out
+
+        with (tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as state,
+              patch.object(pipeline, "STATE", Path(state)), patch.object(engine, "RIFECPP", PLUGIN)):
+            for fmt in (vs.YUV420P8, vs.YUV420P10):
+                source = vs.core.std.BlankClip(width=320, height=180, format=fmt,
+                                               length=len(lengths), fpsnum=clock, fpsden=417083)
+                source = source.std.ModifyFrame(source, stamp)
+                for options in (dict(target_fps=60), dict(target_fps=120), dict(max_fps=60), dict(factor=2.5)):
+                    out, status = self.build(source, **options)
+                    self.assertNotIn("error", status["stages"][0])
+                    probe, _ = self.build(source, probe=True, **options)
+                    self.assertEqual(probe.fps, out.fps)
+                    self.assertGreater(out.fps, source.fps)
+                    elapsed = 0
+                    for n in range(out.num_frames):
+                        pos = n * source.fps / out.fps
+                        i = int(pos)
+                        with out.get_frame(n) as f:
+                            self.assertEqual(f.props["AVSF_SourceFrameNb"], i)
+                            self.assertLessEqual(abs(elapsed - pts[i] - (pos - i) * lengths[i]), 0.5)
+                            dt = Fraction(f.props["_DurationNum"], f.props["_DurationDen"]) * clock
+                            self.assertGreater(dt, 0)
+                            self.assertEqual(dt.denominator, 1)
+                            elapsed += dt
+                    self.assertEqual(elapsed, pts[-1])
+
+    @unittest.skipUnless(HAS_RUNTIME, "Requires rife.cpp and the Frelio bridge")
     def test_new_frames_keep_format_colour_and_playing_time(self):
         from potplayer import pipeline
 

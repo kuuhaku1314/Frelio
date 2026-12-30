@@ -100,13 +100,36 @@ def vfx_runtime_available(kind):
     ))
 
 
+def rifecpp_plugin(core, path=None):
+    if not hasattr(core, "rifecpp"):
+        core.std.LoadPlugin(str((path or RIFECPP).resolve()))
+    return core.rifecpp
+
+
+@lru_cache(maxsize=1)
+def vulkan_devices(plugin_path):
+    """Probe once per runtime, without building an interpolation graph."""
+    try:
+        import vapoursynth as vs
+    except (ImportError, OSError):
+        return (), "无法加载 VapourSynth 运行库"
+    try:
+        names = rifecpp_plugin(vs.core, plugin_path).Devices()
+    except (vs.Error, OSError, AttributeError, TypeError) as error:
+        return (), f"无法枚举 Vulkan 设备：{error}"
+    if isinstance(names, str):
+        names = [names]
+    devices = tuple(str(name) for name in names or () if name)
+    return devices, "" if devices else "没有可用的 Vulkan 显卡，请检查显卡驱动"
+
+
 def backend_issue(kind, device=None):
     if kind == "rifecpp":
         # Vulkan needs no CUDA device. The plugin chooses the GPU itself.
         for path in (RIFECPP, RIFECPP.parent / "models" / RIFECPP_MODEL):
             if not path.is_file():
                 return f"缺少 {path.name}，请重新解压完整发行包"
-        return ""
+        return vulkan_devices(RIFECPP)[1]
     device = device or cuda_device(kind)
     if device is None and not cuda_devices():
         return "未检测到可用的 NVIDIA CUDA 设备"
