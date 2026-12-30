@@ -164,9 +164,15 @@ export function vsrLabel(node: PipelineNode, catalog: CatalogMeta): string {
   return `${base} 1× · ${qLabel}`;
 }
 
+function rifecppLabel(node: PipelineNode, catalog: CatalogMeta): string {
+  const level = node.level || catalog.default_rifecpp_level;
+  return `RIFE Vulkan · ${catalog.rifecpp_level_labels[level] || level}`;
+}
+
 export function nodeCategory(kind: string, catalog: CatalogMeta): { label: string; tone: BadgeTone } {
   if (kind === "rife") return { label: "插帧", tone: "blue" };
   if (kind === "vfg") return { label: "VFG 插帧", tone: "violet" };
+  if (kind === "rifecpp") return { label: "Vulkan 插帧", tone: "blue" };
   if (kind === "upscale") return { label: "超分", tone: "emerald" };
   if (kind in catalog.vsr_node_labels) return { label: "NVIDIA VSR", tone: "violet" };
   if (kind in catalog.default_repair_models) return { label: "修复", tone: "amber" };
@@ -180,7 +186,7 @@ export function nodePlayerScope(node: PipelineNode, catalog: CatalogMeta): strin
     const scope = node.player || "all";
     return scope === "all" ? "双端" : scope === "mpv" ? "mpv" : "PotPlayer";
   }
-  if (node.node === "vfg" || node.node in catalog.potplayer_operations) {
+  if (node.node === "vfg" || node.node === "rifecpp" || node.node in catalog.potplayer_operations) {
     return "PotPlayer";
   }
   return "双端";
@@ -202,6 +208,7 @@ export function nodeDisplayTitle(
     const m = catalog.vfg_mode_labels[node.mode || catalog.default_vfg_mode] || node.mode;
     return `NVIDIA VFG · ${m} · ${rateLabel(node, catalog)}`;
   }
+  if (kind === "rifecpp") return `${rifecppLabel(node, catalog)} · ${rateLabel(node, catalog)}`;
   if (kind in catalog.vsr_node_labels) {
     return vsrLabel(node, catalog);
   }
@@ -244,6 +251,7 @@ export function nodeChainToken(
     const m = catalog.vfg_mode_labels[node.mode || catalog.default_vfg_mode] || node.mode;
     return `NVIDIA VFG · ${m} (${rateLabel(node, catalog)})`;
   }
+  if (kind === "rifecpp") return `${rifecppLabel(node, catalog)} (${rateLabel(node, catalog)})`;
   if (kind in catalog.vsr_node_labels) {
     return vsrLabel(node, catalog);
   }
@@ -266,7 +274,7 @@ export function nodeChainToken(
 }
 
 export function interpolationPlayers(node: PipelineNode): Set<"mpv" | "potplayer"> {
-  if (node.node === "vfg") return new Set(["potplayer"]);
+  if (node.node === "vfg" || node.node === "rifecpp") return new Set(["potplayer"]);
   if (node.node === "rife") {
     const p = node.player || "all";
     if (p === "mpv") return new Set(["mpv"]);
@@ -279,7 +287,7 @@ export function interpolationPlayers(node: PipelineNode): Set<"mpv" | "potplayer
 export function nodesForPlayer(pipe: PipelineConfig, player: "mpv" | "potplayer"): PipelineNode[] {
   return (pipe.nodes || []).filter((n) => {
     if (n.enabled === false) return false;
-    if (n.node === "rife" || n.node === "vfg") {
+    if (n.node === "rife" || n.node === "vfg" || n.node === "rifecpp") {
       return interpolationPlayers(n).has(player);
     }
     return true;

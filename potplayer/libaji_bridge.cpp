@@ -410,12 +410,11 @@ static bool flag(const wchar_t *key, bool fallback = false) {
     return len == 1 ? value[0] == L'1' : fallback;
 }
 
-struct Filter {
-    const VSAPI *vs;
+#include "interpolation_timing.h"
+
+struct Filter : InterpolationTiming {
     VSNode *source = nullptr;
-    VSVideoInfo input{}, output{};
-    int ratioNum = 1;
-    int ratioDen = 1;
+    VSVideoInfo output{};
     std::string library, config, models, rife, stats, vfgPath, evidence;
     int64_t rifeCode = 0;
     std::vector<std::string> spatialModels;
@@ -464,7 +463,7 @@ struct Filter {
     bool ready = false;
     std::string startupError;
 
-    explicit Filter(const VSAPI *api) : vs(api), phases(api), comparedPair(api), spatialCache(api) {}
+    explicit Filter(const VSAPI *api) : InterpolationTiming(api), phases(api), comparedPair(api), spatialCache(api) {}
 
     PairAction classifyPair(const VSFrame *a, const VSFrame *b, bool anotherPhase) {
         if (a != comparedPair.first || b != comparedPair.second) {
@@ -976,41 +975,6 @@ struct Filter {
         }
         vs->mapSetInt(vs->getFramePropertiesRW(destination), "_ChromaLocation", outputChroma, maReplace);
     }
-
-    static constexpr int64_t clockRate = 10'000'000; // DirectShow reference time, in 100 ns ticks.
-
-    int64_t durationTicks(const VSFrame *frame) const {
-        const auto *props = vs->getFramePropertiesRO(frame);
-        const auto num = property(vs, props, "_DurationNum", 0);
-        const auto den = property(vs, props, "_DurationDen", 0);
-        const long double seconds = num > 0 && den > 0 ? static_cast<long double>(num) / den
-                                                      : static_cast<long double>(input.fpsDen) / input.fpsNum;
-        const auto ticks = seconds * clockRate;
-        if (ticks >= std::numeric_limits<int64_t>::max() / 2)
-            throw std::runtime_error("Source frame duration exceeds the supported timestamp range");
-        return std::max<int64_t>(1, std::llround(ticks));
-    }
-
-    int64_t fractionOf(int64_t ticks, int phase) const {
-        return ticks / ratioNum * phase + ((ticks % ratioNum) * phase + ratioNum / 2) / ratioNum;
-    }
-
-    void setTiming(VSFrame *destination, const VSFrame *a, const VSFrame *b, int phase, int endPhase) const {
-        const auto interval = durationTicks(a);
-        const auto offset = fractionOf(interval, phase);
-        // A non-integer FPS ratio can put the next output boundary in the following source interval.
-        const auto end = endPhase <= ratioNum ? fractionOf(interval, endPhase)
-                                             : interval + fractionOf(durationTicks(b), endPhase - ratioNum);
-        const auto duration = std::max<int64_t>(1, end - offset);
-        const auto divisor = std::gcd(duration, clockRate);
-        auto *props = vs->getFramePropertiesRW(destination);
-        vs->mapSetInt(props, "_DurationNum", duration / divisor, maReplace);
-        vs->mapSetInt(props, "_DurationDen", clockRate / divisor, maReplace);
-        int error = 0;
-        const auto start = vs->mapGetFloat(vs->getFramePropertiesRO(a), "_AbsoluteTime", 0, &error);
-        if (!error && std::isfinite(start))
-            vs->mapSetFloat(props, "_AbsoluteTime", start + static_cast<double>(offset) / clockRate, maReplace);
-    }
 };
 
 #include "held_upscale.h"
@@ -1245,6 +1209,8 @@ void VS_CC create(const VSMap *in, VSMap *out, void *, VSCore *core, const VSAPI
 VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin *plugin, const VSPLUGINAPI *api) {
     api->configPlugin("org.frelio.libaji", "frelio_aji", "Frelio AnimeJaNai",
                       VS_MAKE_VERSION(1, 6), VAPOURSYNTH_API_VERSION, 0, plugin);
+    api->registerFunction("Retime", "clip:vnode;source:vnode;ratio_num:int;ratio_den:int;",
+                          "clip:vnode;", createRetime, nullptr, plugin);
     api->registerFunction("VideoSuperRes", "clip:vnode;fallback:vnode;runtime:data;quality:int:opt;device:int:opt;stats:data:opt;reuse_duplicates:int:opt;",
                       "clip:vnode;", createVsr, nullptr, plugin);
     api->registerFunction("Native", "clip:vnode;library:data;config:data;models:data;rife:data;"

@@ -26,6 +26,7 @@ if (-not $SkipBuild -or $VfgWheel) {
 }
 if (-not $SkipBuild) {
     if (!$localAji) { & (Join-Path $project 'tools/Prepare-LibAjiRuntime.ps1') }
+    & (Join-Path $project 'tools/Prepare-RifeCppRuntime.ps1')
     & (Join-Path $project 'tools/Build-LibAji.ps1') -Direct -Destination $native
     & (Join-Path $project 'Build.ps1') -StageOnly
     if (!$DirectBuild) {
@@ -187,6 +188,9 @@ for code in sys.argv[2:]:
         Copy-ReleaseFile "runtime/vapoursynth/$runtimeDll" "runtime/animejanai/cuda/$runtimeDll"
     }
     Copy-ReleaseFile 'LICENSES/CUDA.txt'
+    foreach ($file in 'rifecpp.dll', 'models/rife-4.25.lite-exits.gguf', 'LICENSE', 'NOTICE') {
+        Copy-ReleaseFile "runtime/rifecpp/$file"
+    }
 
     Get-ChildItem -LiteralPath $vsRoot -Recurse -File | ForEach-Object {
         if ($_.FullName -notmatch '\\__pycache__\\' -and $_.Extension -ne '.pdb') {

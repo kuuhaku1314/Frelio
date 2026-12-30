@@ -1,6 +1,7 @@
 """Compile the unified Frelio pipeline internally for PotPlayer's VapourSynth frontend."""
 
 from fractions import Fraction
+from functools import partial
 from hashlib import sha256
 import math
 import os
@@ -15,14 +16,16 @@ import vapoursynth as vs
 HERE = Path(__file__).resolve().parent
 WORKSPACE = HERE.parent
 STATE = WORKSPACE / "data" / "potplayer"
+BRIDGE = STATE / "frelio_libaji.dll"
 
 if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
 
+import engine
 from animejanai import render_slots
 from engine import INFERENCE, MODELS, NVIDIA_VFG, RIFE, USERDATA, atomic_text, backend_issue, cuda_device, model_path, native_model_dirs
 from policy import (
-    DEFAULTS, DEFAULT_VFG_MODE, DEFAULT_VSR_SOURCE, MAX_SLOT_MODELS, MODEL_NODES, RULE_BIT_DEPTHS,
+    DEFAULTS, DEFAULT_RIFECPP_LEVEL, DEFAULT_VFG_MODE, DEFAULT_VSR_SOURCE, MAX_SLOT_MODELS, MODEL_NODES, RULE_BIT_DEPTHS,
     VFG_PARALLEL_MODES, VSR_NODE_LABELS, Plan, Stage, nodes_for_player, resolve_model, resolve_rife, rife_filename, rife_ratio,
     select_pipeline, vsr_default_quality,
 )
@@ -108,6 +111,26 @@ class Runner:
         output_format = clip.format.replace(bits_per_sample=8)
         return self.core.resize.Point(clip, format=output_format.id, dither_type="ordered"), "VapourSynth / zimg"
 
+    def rifecpp(self, clip, spec, *, refresh, log):
+        ratio = rife_ratio(spec, float(clip.fps), refresh)
+        if ratio == 1:
+            return clip, "pass-through"
+        if issue := backend_issue("rifecpp"):
+            raise ValueError(issue)
+        backend = "rife.cpp"
+        rate = clip.fps * ratio
+        if self.probe:
+            # Format negotiation needs the output rate, not a network for every candidate.
+            return self.core.std.AssumeFPS(clip, fpsnum=rate.numerator, fpsden=rate.denominator), backend
+        # Preserve exactly the probed phase grid. rife.cpp 0.2.1's factor path
+        # can overflow adding adjacent 100 ns fractions. Request pixels by rate
+        # and derive durations from the original intervals, including VFR gaps.
+        retime = self.native_plugin().Retime
+        output = engine.rifecpp_plugin(self.core).RIFE(
+            clip, fps_num=rate.numerator, fps_den=rate.denominator,
+            level=spec.get("level", DEFAULT_RIFECPP_LEVEL), realtime=0.7, status=str(log))
+        return retime(output, source=clip, ratio_num=ratio.numerator, ratio_den=ratio.denominator), backend
+
     def detect_cuts(self, clip, threshold):
         if threshold is None or clip.num_frames < 2:
             return clip
@@ -123,7 +146,7 @@ class Runner:
 
     def native_plugin(self):
         if not hasattr(self.core, "frelio_aji"):
-            self.core.std.LoadPlugin(str(STATE / "frelio_libaji.dll"))
+            self.core.std.LoadPlugin(str(BRIDGE))
         return self.core.frelio_aji
 
     def log_path(self, kind, index):
@@ -377,8 +400,10 @@ class Runner:
                     stages.append(stage)
                 i = end - 1
             else:
+                log = self.log_path(kind, i) if kind == "rifecpp" else None
                 operation = {"depth8": self.depth8, "resize": self.resize, "crop": self.crop,
-                             "shader": self.shader, "vs": self.plugin}[kind]
+                             "shader": self.shader, "vs": self.plugin,
+                             "rifecpp": partial(self.rifecpp, refresh=refresh, log=log)}[kind]
                 try:
                     output, backend = operation(clip, spec)
                     if (not isinstance(output, vs.VideoNode) or not output.format or not output.width
@@ -391,6 +416,8 @@ class Runner:
                     if output is not clip:
                         clip = output
                         stages.append({"node": kind, "backend": backend, "input": before, "output": clip_info(clip)})
+                        if log:
+                            stages[-1]["log"] = log.name
             i += 1
 
         source_radius = 0

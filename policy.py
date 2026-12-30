@@ -22,6 +22,8 @@ MIN_TARGET_FPS, MAX_TARGET_FPS = 15, 240
 INTERPOLATION_FACTORS = (2, 2.5, 4)
 DEFAULT_VFG_MODE = "medium"
 VFG_MODE_LABELS = {"low": "低（Low）", "medium": "中（Medium）", "high": "高（High）"}
+DEFAULT_RIFECPP_LEVEL = "quality"
+RIFECPP_LEVEL_LABELS = {"smooth": "流畅", "balanced": "平衡", "quality": "画质"}
 DEFAULT_VSR_QUALITY = "high"
 VSR_QUALITY_LABELS = {"low": "低（Low）", "medium": "中（Medium）", "high": "高（High）", "ultra": "极高（Ultra）"}
 DEFAULT_VSR_SOURCE = "standard"
@@ -45,13 +47,14 @@ NUMERIC_RULE_FIELDS = {
 RULE_BIT_DEPTHS = (8, 10)
 
 MODEL_NODES = {"restore", "upscale", "temporalfix"}
+MOTION_NODES = {"rife", "vfg", "rifecpp"}
 DEFAULT_REPAIR_MODELS = {"restore": "deh264", "temporalfix": "s1"}
 MAX_SLOT_MODELS = 4
 POTPLAYER_OPERATIONS = {
     "resize": "尺寸缩放", "crop": "画面裁剪", "shader": "vs-placebo 着色器",
     "vs": "自定义 VapourSynth", **VSR_NODE_LABELS,
 }
-ALLOWED_NODE_KINDS = MODEL_NODES | POTPLAYER_OPERATIONS.keys() | {"rife", "vfg", "depth8"}
+ALLOWED_NODE_KINDS = MODEL_NODES | POTPLAYER_OPERATIONS.keys() | MOTION_NODES | {"depth8"}
 
 
 @dataclass(frozen=True)
@@ -123,7 +126,7 @@ def resolve_model(spec, models, width, height, settings):
 
 
 def interpolation_players(node):
-    if node["node"] == "vfg":
+    if node["node"] in {"vfg", "rifecpp"}:
         return RIFE_PLAYERS["potplayer"]
     if node["node"] == "rife":
         return RIFE_PLAYERS.get(node.get("player", "all"))
@@ -134,7 +137,7 @@ def nodes_for_player(pipe, player):
     return [
         node for node in pipe["nodes"]
         if node.get("enabled", True)
-        and (node["node"] not in {"rife", "vfg"} or player in interpolation_players(node))
+        and (node["node"] not in MOTION_NODES or player in interpolation_players(node))
     ]
 
 
@@ -208,8 +211,8 @@ def _match_rule(conditions, width, height, fps, bit_depth, player, nodes):
         if (boundary == "min" and actual < value) or (boundary == "max" and actual > value):
             return False, ""
     if required := conditions.get("requires_backend"):
-        if required in {"vfg", "vsr"} and player != "potplayer":
-            return False, f"{required.upper()} 仅支持 PotPlayer"
+        if required in {"vfg", "vsr", "rifecpp"} and player != "potplayer":
+            return False, f"{BACKEND_LABELS[required]} 仅支持 PotPlayer"
         if required == "vsr" and any(node["node"] == "vsr" and node.get("enabled", True)
                                      and node.get("source") == "streaming" for node in nodes):
             required = "vsr_streaming"
@@ -372,7 +375,7 @@ class Policy:
                     raise ValueError(f"流程 {pid} 的节点开关必须为布尔值")
                 if kind in {"shader", "vs"} and not isinstance(node.get("args", {}), dict):
                     raise ValueError(f"流程 {pid} 的节点参数 args 必须是对象")
-                if kind in {"rife", "vfg"}:
+                if kind in MOTION_NODES:
                     players = interpolation_players(node)
                     if players is None:
                         raise ValueError(f"流程 {pid} 包含无效的 RIFE 播放器选项")
@@ -384,6 +387,10 @@ class Policy:
                         model_key = node.get("model", DEFAULTS["rife"])
                         if not isinstance(model_key, str) or not model_key.strip():
                             raise ValueError(f"流程 {pid} 的 RIFE 模型标识无效")
+                    elif kind == "rifecpp":
+                        level = node.get("level", DEFAULT_RIFECPP_LEVEL)
+                        if not isinstance(level, str) or level not in RIFECPP_LEVEL_LABELS:
+                            raise ValueError(f"流程 {pid} 的 RIFE Vulkan 档位须为 smooth、balanced 或 quality")
                     else:
                         mode = node.get("mode", DEFAULT_VFG_MODE)
                         if not isinstance(mode, str) or mode not in VFG_MODE_LABELS:

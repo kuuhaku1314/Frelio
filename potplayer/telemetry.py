@@ -73,6 +73,30 @@ def _native_failure(log):
     return "增强处理失败，详见诊断"
 
 
+def _rifecpp_state(log):
+    """Status is updated once per second. left_out covers the last two seconds."""
+    if not log:
+        return "pending", "正在准备", "", ""
+    try:
+        live = json.loads(log)
+        if live["new_frames"] is False:
+            return "unavailable", "失败", "", str(live.get("error") or "未生成新帧")
+        ms, skipped = live["mean_ms"], live.get("left_out", 0)
+        if (live["new_frames"] is not True or not math.isfinite(ms) or ms < 0
+                or type(skipped) is not int or skipped < 0 or not isinstance(live["device"], str)):
+            raise ValueError
+        state = "cpu" if live.get("processor") else "vulkan"
+        note = f"{live['level']} · {ms:.1f} ms"
+        if state == "cpu":
+            note += " · 已回退 CPU"
+        if skipped:
+            note += f" · 近 2 秒跳过 {skipped} 张补帧"
+            state += "-limited"
+        return state, note, live["device"], ""
+    except (ValueError, TypeError, KeyError, OverflowError):
+        return "pending", "等待有效状态", "", ""
+
+
 def _vsr_state(entry, log):
     kind = entry["node"]
     quality = entry["quality"].title()
@@ -159,10 +183,12 @@ def _playback_status(raw, modified):
     active_backends = []
     vsr_preparing = ""
     vsr_fallback = ""
+    vk_state = vk_log = vk_device = ""
     gpu = ""
     stage_titles = {
         "depth8": "10-bit 转 8-bit",
         "shader": "GLSL 着色器", "resize": "尺寸缩放", "crop": "画面裁剪", "vs": "VapourSynth",
+        "rifecpp": "RIFE Vulkan",
     }
 
     for stage in raw.get("stages") or ():
@@ -270,6 +296,15 @@ def _playback_status(raw, modified):
                 warnings.append(f"{entry['display_title']}：{issue}")
                 entry["display_title"] += " · 未启用"
                 entry["state"] = "unavailable"
+            elif kind == "rifecpp":
+                vk_log = _native_log(entry)
+                vk_state, note, vk_device, issue = _rifecpp_state(vk_log)
+                entry["state"] = vk_state
+                entry["display_title"] += f" · {note}"
+                if issue:
+                    runtime_failed = True
+                    entry["state"] = "unavailable"
+                    warnings.append(f"RIFE Vulkan：{issue}")
         held = re.search(r"(?m)^Held frames: reused (\d+) of ([1-9]\d*)$", log) if kind == "libaji" else None
         if held:
             entry["display_title"] += f" · 静帧复用 {int(held[1]) / int(held[2]):.0%}"
@@ -278,6 +313,8 @@ def _playback_status(raw, modified):
         stages.append(entry)
 
     confirmed = bool(native_stages) and all(state == "cuda-native" for state in native_stages)
+    gpu = " + ".join(dict.fromkeys(name for name in (gpu, vk_device) if name))
+    vk_limited = vk_state.endswith("-limited")
     pass_through = bool(raw.get("pass_through"))
     if warnings:
         if runtime_failed:
@@ -286,6 +323,14 @@ def _playback_status(raw, modified):
             summary, tone = vsr_fallback, "amber"
         else:
             summary, tone = ("原画直通" if pass_through else "部分节点未启用"), "amber"
+    elif vk_state == "pending":
+        summary, tone = "RIFE Vulkan 正在准备", "amber"
+    elif vk_state and (not native_stages or confirmed):
+        cpu = vk_state.startswith("cpu")
+        summary = ("CUDA + " if confirmed else "") + ("RIFE · CPU 回退" if cpu else "RIFE Vulkan")
+        if vk_limited:
+            summary += " · 部分补帧已跳过"
+        tone = "amber" if cpu or vk_limited else "accent"
     elif confirmed:
         names = " + ".join(dict.fromkeys(active_backends))
         summary, tone = f"{names} · CUDA" if names else "CUDA 原生", "accent"
@@ -308,7 +353,8 @@ def _playback_status(raw, modified):
         "rule": raw.get("reason") or "自动匹配",
         "input": raw.get("input") or {},
         "output": raw.get("output") or {},
-        "output_state": "unconfirmed" if runtime_failed else "target" if "pending" in native_stages else "ready",
+        "output_state": ("unconfirmed" if runtime_failed else "target"
+                         if "pending" in native_stages or vk_state == "pending" or vk_limited else "ready"),
         "refresh": refresh,
         "display": raw.get("display") or "",
         "pid": pid,
@@ -323,6 +369,7 @@ def _playback_status(raw, modified):
         "delivery_note": _delivery_note(raw, stages),
         "gpu": gpu,
         "libaji_log": "\n\n".join(logs),
+        "rifecpp_log": vk_log,
         "raw_status": raw,
         "error": warnings[0] if warnings else "",
     }
