@@ -8,9 +8,9 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-import desktop_bridge
-import engine
-from engine import DATA, INFERENCE, RUNTIME, cuda_device
+from frelio import desktop_bridge
+from frelio import engine
+from frelio.engine import DATA, INFERENCE, RUNTIME, cuda_device
 from potplayer import telemetry
 
 

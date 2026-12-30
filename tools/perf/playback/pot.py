@@ -178,7 +178,9 @@ def copy_player(path, out, ax, renderer=None):
             block, count = re.subn(r"(?m)^Path=.*$", lambda _: f"Path={ax}", block)
             if count != 1:
                 raise ValueError("Test profile must use Frelio as an external filter")
-        elif renderer and "71F080AA-8661-4093-B15E-4F6903E77D0A" in block.upper():
+        elif renderer and ("71F080AA-8661-4093-B15E-4F6903E77D0A" in block.upper() or PRIVATE_CLSID in block.upper()):
+            if not private and PRIVATE_CLSID in block.upper():
+                raise ValueError("Use the MPCVR template for a stock renderer comparison")
             if private:
                 block = re.sub(r"(?m)^CLSID=.*$", f"CLSID={PRIVATE_CLSID}", block)
                 block = re.sub(r"(?m)^Name=.*$", "Name=Frelio Video Renderer", block)
@@ -209,7 +211,7 @@ def run(args, work):
     ax = state / "external-filter" / AX
     shutil.copyfile(args.observer, ax)
     copy_player(args.player, player, ax, args.renderer)
-    rules = json.loads((pack / "rules.json").read_bytes())
+    rules = json.loads((pack / "config/rules.json").read_bytes())
     nodes = json.loads(args.nodes)
     rules.update(models={}, enabled=True, active_pipeline="probe", pipelines=[{"id":"probe","name":"Bench","nodes":nodes}])
     (pack / "userdata").mkdir()
@@ -300,6 +302,13 @@ def run(args, work):
                             data = path.read_text(encoding="utf-8",errors="replace")
                             if "Native CUDA failed:" in data:
                                 raise RuntimeError(data)
+                            if stage["node"] == "rifecpp":
+                                live = json.loads(data)
+                                if not live.get("new_frames") or live.get("processor") or live.get("left_out"):
+                                    raise RuntimeError(f"Vulkan interpolation unavailable or throttled: {live}")
+                                if live.get("device") and live.get("level"):
+                                    seen.add(path.name)
+                                    (work / "rifecpp.json").write_text(data, encoding="utf-8")
                             if "native kernels:" in data or "Native kernels:" in data:
                                 seen.add(path.name)
         else:
@@ -331,6 +340,11 @@ def run(args, work):
         if stage.get("error"):
             raise RuntimeError(stage["error"])
         if stage.get("log"):
+            if stage["node"] == "rifecpp":
+                # The plugin removes its transient status on shutdown.
+                if stage["log"] not in seen:
+                    raise RuntimeError("The Vulkan device and active level were not confirmed")
+                continue
             log_text = (state / "logs" / stage["log"]).read_text(encoding="utf-8", errors="replace")
             if not args.reuse_duplicates and ("Held-frame detection: libaji" in log_text or "Exact duplicate:" in log_text):
                 raise RuntimeError("Frame reuse unexpectedly enabled")
@@ -375,7 +389,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--pack",type=Path,required=True,help="Extracted clean Frelio release directory")
     parser.add_argument("--player",type=Path,required=True,help="Portable PotPlayer test directory with x64 INI")
-    parser.add_argument("--observer",type=Path,default=LAB/"observer.ax")
+    parser.add_argument("--observer",type=Path,default=LAB.parents[1]/"native/instrumented/observer.ax")
     parser.add_argument("--vfg-parallel", choices=("auto", "single", "dual"), default="auto")
     parser.add_argument("--reuse-duplicates", action="store_true", help="For comparisons against earlier reuse-on runs")
     parser.add_argument("--renderer",type=Path,help="MpcVideoRenderer64.ax or FrelioVideoRenderer64.ax in the isolated player")
@@ -395,6 +409,7 @@ if __name__ == "__main__":
     parser.add_argument("--seconds",type=float,default=4)
     parser.add_argument("--warmup",type=float,default=2)
     args = parser.parse_args()
+    LAB.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(dir=LAB,prefix="pot-"))
     print(work,flush=True)
     record = run(args,work)

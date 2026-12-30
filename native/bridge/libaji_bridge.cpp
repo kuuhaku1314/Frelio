@@ -1204,11 +1204,20 @@ void VS_CC create(const VSMap *in, VSMap *out, void *, VSCore *core, const VSAPI
     }
 }
 
+void VS_CC surfaceVersion(const VSMap *, VSMap *out, void *, VSCore *, const VSAPI *vs) {
+#ifdef FRELIO_DIRECT
+    vs->mapSetInt(out, "version", 1, maReplace);
+#else
+    vs->mapSetInt(out, "version", 0, maReplace);
+#endif
+}
+
 } // namespace
 
 VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin *plugin, const VSPLUGINAPI *api) {
     api->configPlugin("org.frelio.libaji", "frelio_aji", "Frelio AnimeJaNai",
                       VS_MAKE_VERSION(1, 6), VAPOURSYNTH_API_VERSION, 0, plugin);
+    api->registerFunction("SurfaceVersion", "", "version:int;", surfaceVersion, nullptr, plugin);
     api->registerFunction("Retime", "clip:vnode;source:vnode;ratio_num:int;ratio_den:int;",
                           "clip:vnode;", createRetime, nullptr, plugin);
     api->registerFunction("VideoSuperRes", "clip:vnode;fallback:vnode;runtime:data;quality:int:opt;device:int:opt;stats:data:opt;reuse_duplicates:int:opt;",

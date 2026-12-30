@@ -1,0 +1,64 @@
+{
+  "surfaceAbi": 1,
+  "upstream": {
+    "renderer": "1e8c29292a839d50eda86cda89d62365359ba3f3",
+    "filter": "a07ccda967261832233185f1e1d9979ba12593c0",
+    "baseclasses": "de6f4a9971efcd4f53b2ef94552914c5af25c638",
+    "minhook": "c3fcafdc10146beb5919319d0683e44e3c30d537",
+    "simpleini": "2b09bcb4fe08e8677b023f31bed1259ee076ee05",
+    "inference": "916b7418cb597270e8c296794f75208210c3330e"
+  },
+  "components": {
+    "renderer": {
+      "directory": "Frelio-VideoRenderer",
+      "commit": "5766678c23d58044171d4ce938437d5dca6fd871",
+      "repository": "https://github.com/kuuhaku1314/Frelio-VideoRenderer"
+    },
+    "filter": {
+      "directory": "Frelio-VapourSynth-Filter",
+      "commit": "d83c0d4d057446ccdf9ae1bdd9bf531a12d0701f",
+      "repository": "https://github.com/kuuhaku1314/Frelio-VapourSynth-Filter"
+    },
+    "inference": {
+      "directory": "animejanai-inference",
+      "commit": "0bfa0d8b6d361fc17e01f819996ce544618a5035",
+      "repository": "https://github.com/kuuhaku1314/animejanai-inference"
+    }
+  },
+  "rifecpp": {
+    "url": "https://github.com/playeriv65/rife.cpp/releases/download/v0.2.1/rife.cpp-0.2.1-mpv-windows-x64.zip",
+    "sha256": "FE205FDCECE8CB4A74034A360A9EF5E8AFD10BEA4F24C9A6CAF1AB3DC951545B",
+    "files": {
+      "LICENSE": "CFC7749B96F63BD31C3C42B5C471BF756814053E847C10F3EB003417BC523D30",
+      "models/rife-4.25.lite-exits.gguf": "272865839C49405985E58851E9FFAF49024C0D9509E14DB5138DBD6403C9BEFB",
+      "NOTICE": "FC166F6280CAD685A3766C626DDB27770E3E61540214C221B09B75C036D54C5D",
+      "rifecpp.dll": "4F703BBEFB41EEC99E0245A1ECAEBAB6224BB692021C2FB54DDFFFFD80EB9BC2"
+    }
+  },
+  "ajiArchitectures": "80-real;86-real;89-real;120-real;80-virtual",
+  "simpleIniSha256": "745EE193E8A041B240386050ABC61B884FD41358315C65B63364D451F47186AE",
+  "packages": {
+    "directshow": {
+      "asset": "Frelio-DirectShow-x64.zip",
+      "url": "https://github.com/kuuhaku1314/Frelio-VapourSynth-Filter/releases/download/frelio-v0.5.0/Frelio-DirectShow-x64.zip",
+      "sha256": "42FAD10B9BC5BE57672B508B8C87810B9233BCEFF90534283B2455F96DFB2890"
+    },
+    "inference": {
+      "asset": "Frelio-libaji-x64.zip",
+      "url": "https://github.com/kuuhaku1314/animejanai-inference/releases/download/frelio-v0.5.0/Frelio-libaji-x64.zip",
+      "sha256": "77F47C51A6DC4D6696BC05E5B113F78501C4996FF05F8A596353C0F21694A4D1"
+    }
+  },
+  "upstreamAji": {
+    "url": "https://github.com/the-database/animejanai-inference/releases/download/v0.35.1/aji-windows-x64.zip",
+    "sha256": "E113F45EB0D651941AA2C949F06954613DCC0A948227951467B9D54A8D47FED7",
+    "binaries": {
+      "aji_cuda.dll": "DD3BC141CA57657CB5464CEAE4BFF370A7B92CE4773A96AF3939301085192CAE",
+      "aji.dll": "20B439B2A1181FA5AE60D747C1B90AB356C9883A762DDD42523DB55160D7E078"
+    }
+  },
+  "vfx": {
+    "wheel": "nvidia_vfx-0.2.0.0-cp312-abi3-win_amd64.whl",
+    "sha256": "CEBAA12411F7E22B39293205C5C4D07B8073D14CA1E0E7727EE4375207A36445"
+  }
+}

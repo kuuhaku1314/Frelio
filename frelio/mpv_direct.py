@@ -10,10 +10,10 @@ import shutil
 import sys
 import time
 
-from animejanai import native_groups, render_slots, stage_backends
-from engine import DATA, atomic_text, backend_issue, filter_option, native_model_dirs
-from policy import Policy, Source, Stage
-from potplayer.config import config_path, read_settings
+from frelio.animejanai import native_groups, render_slots, stage_backends
+from frelio.engine import DATA, atomic_text, backend_issue, filter_option, native_model_dirs
+from frelio.policy import Policy, Source, Stage
+from frelio.config import config_path, read_settings
 
 
 MPV_DATA = DATA / "mpv-direct"

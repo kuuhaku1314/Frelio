@@ -18,8 +18,8 @@ from frames import cases, preload, signature
 def test(args):
     root = args.app.resolve()
     sys.path.insert(0, str(root))
-    import engine
-    from policy import Policy, DEFAULTS
+    from frelio import engine
+    from frelio.policy import Policy, DEFAULTS
     from potplayer import pipeline, telemetry
     assert engine.ROOT == root
     vs.core.std.LoadPlugin(str(engine.DATA / "potplayer/frelio_libaji.dll"))

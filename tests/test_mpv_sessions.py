@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import mpv_direct
+from frelio import mpv_direct
 
 
 class MpvSessionTest(unittest.TestCase):

@@ -6,9 +6,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from animejanai import render_slots
-from engine import DATA, FACTORY_RULES, RIFE, backend_issue, model_path
-from policy import DEFAULTS, Policy, Source, rife_ratio
+from frelio.animejanai import render_slots
+from frelio.engine import DATA, FACTORY_RULES, RIFE, ROOT, backend_issue, model_path
+from frelio.policy import DEFAULTS, Policy, Source, rife_ratio
 
 try:
     import vapoursynth as vs
@@ -43,7 +43,7 @@ class PlaybackRateTest(unittest.TestCase):
     def test_mpv_rife_receives_fractional_multiplier(self):
         policy = Policy(FACTORY_RULES)
         policy.pipelines[:] = [{"id": "cadence", "nodes": [{"node": "rife", "factor": 2.5}]}]
-        with patch("policy.model_path", return_value=Path(__file__)):
+        with patch("frelio.policy.model_path", return_value=Path(__file__)):
             plan = policy.resolve(Source(1920, 1080, 24000 / 1001, 60), "cadence", DEFAULTS)
         slot = render_slots({1: ("test", plan)})
         self.assertIn("chain_1_rife_factor_numerator=5\n", slot)
@@ -78,7 +78,7 @@ class InterpolationTimingTest(unittest.TestCase):
         doc = {**policy.document, "pipelines": [{"id": "fused", "nodes": [motion, upscale]},
                                                 {"id": "spatial", "nodes": [upscale]}]}
         with tempfile.TemporaryDirectory() as temp, patch.object(pipeline, "STATE", Path(temp)):
-            runner = pipeline.Runner(doc, FACTORY_RULES.parent, DEFAULTS)
+            runner = pipeline.Runner(doc, ROOT, DEFAULTS)
             fused, _ = runner.build(source, 60, profile="fused")
             spatial, _ = runner.build(source, 60, profile="spatial")
             fused.std.SetVideoCache(mode=0)
@@ -119,7 +119,7 @@ class InterpolationTimingTest(unittest.TestCase):
         doc = Policy(FACTORY_RULES).document
         doc["pipelines"] = [{"id": "test", "nodes": [{"node": "rife", "target_fps": 60, "scene": 0.15}]}]
         with tempfile.TemporaryDirectory() as temp, patch.object(pipeline, "STATE", Path(temp)):
-            out, _ = pipeline.Runner(doc, FACTORY_RULES.parent, DEFAULTS).build(source, 60, profile="test")
+            out, _ = pipeline.Runner(doc, ROOT, DEFAULTS).build(source, 60, profile="test")
             self.assertEqual(out.num_frames, 20)
             elapsed = Fraction(0)
             for n in range(out.num_frames):

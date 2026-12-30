@@ -7,7 +7,7 @@ import math
 from pathlib import Path
 import re
 
-from engine import BACKEND_LABELS, FACTORY_RULES, backend_issue, model_path
+from frelio.engine import BACKEND_LABELS, FACTORY_RULES, backend_issue, model_path
 
 
 MODES = {"auto": "自动", "original": "原画", "rife": "只插帧", "upscale": "只超分", "both": "双增强"}

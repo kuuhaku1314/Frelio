@@ -13,14 +13,19 @@ if source is None:
     raise RuntimeError("Open this script through the Frelio VapourSynth Filter")
 
 from potplayer.display import current_display
-from engine import atomic_text
+from frelio.engine import atomic_text
 
 refresh, device = current_display()
 profile = os.environ.get("FRELIO_POTPLAYER_PROFILE") or None
 probe = bool(globals().get("VpsFilterIsProbe"))
 # Only offered by the AX when the adjacent D3D11 input negotiated Frelio's private ABI.
 packed = globals().get("VpsFilterPackedDepth", 0) if os.getenv("FRELIO_PACKED", "5") == "5" else 0
+abi_mismatch = packed and globals().get("VpsFilterSurfaceAbi") != api["SURFACE_ABI"]
+if abi_mismatch:
+    packed = 0
 result, status = api["run"](source, refresh, profile=profile, probe=probe, packed=packed)
+if abi_mismatch and status["stages"] and status["stages"][-1].get("gpu_delivery"):
+    status["stages"][-1]["delivery_issue"] = api["ABI_MISMATCH_NOTE"]
 VpsFilterPackedOutput = status["stages"][-1].get("terminal_depth", 0) if status["stages"] else 0
 VpsFilterSourceRadius = status["source_radius"]
 VpsFilterDisconnect = status.pop("disconnect")

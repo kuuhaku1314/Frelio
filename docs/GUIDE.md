@@ -4,11 +4,11 @@
 
 ## 支持的显卡
 
-RIFE、AnimeJaNai 和 TemporalFix 的原生内核适用于 GeForce RTX 30、40、50 系。PotPlayer 的 NVIDIA VSR 标准超分支持 RTX 20、30、40、50 系，NVIDIA VFG 插帧支持 RTX 40、50 系。自动规则会检查本机后端。没有可用推理设备时仍可播放原画，PotPlayer 流程也可单独使用裁剪和尺寸缩放。 [AnimeJaNai 硬件支持](https://github.com/the-database/mpv-AnimeJaNai/releases/tag/3.12.0) · [NVIDIA VFX 要求](https://docs.nvidia.com/maxine/vfx/latest/WindowsVFXSDK/GetStartedonWindows.html) · [VFG 硬件要求](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoFrameGeneration.html#hardware-requirements)
+PotPlayer 的 RIFE Vulkan 插帧可使用支持 Vulkan 的显卡。RIFE CUDA、AnimeJaNai 和 TemporalFix 的原生内核适用于 GeForce RTX 30、40、50 系。PotPlayer 的 NVIDIA VSR 标准超分支持 RTX 20、30、40、50 系，NVIDIA VFG 插帧支持 RTX 40、50 系。自动规则会检查本机后端。没有可用推理设备时仍可播放原画，PotPlayer 流程也可单独使用裁剪和尺寸缩放。 [NVIDIA VFX 要求](https://docs.nvidia.com/maxine/vfx/latest/WindowsVFXSDK/GetStartedonWindows.html) · [VFG 硬件要求](https://docs.nvidia.com/maxine/vfx/latest/Filters/VideoFrameGeneration.html#hardware-requirements)
 
 ## PotPlayer 快速开始
 
-1. 将发行包完整解压到固定目录，在该目录运行 `Frelio.exe`。如需从桌面启动，请创建快捷方式。发行包已内置 Python 3.13、VapourSynth R82 和原生 CUDA 推理库，自备 64 位 PotPlayer 即可。桌面界面使用 WebView2。
+1. 将发行包完整解压到固定目录，在该目录运行 `Frelio.exe`。如需从桌面启动，请创建快捷方式。发行包内置滤镜、模型和运行库，请自备 64 位 PotPlayer。桌面界面使用 WebView2。
 2. 在 Frelio 的「设置 → PotPlayer 滤镜与渲染器」点 **一键注册**，在 Windows 提示中确认一次。此操作同时注册 Frelio VapourSynth Filter 和 Frelio Video Renderer。无需手动安装 VapourSynth、MPCVR 或 DirectShow BaseClasses。
 3. 打开 PotPlayer，按 **F5 → 滤镜 → 全局滤镜优先权 → 添加系统滤镜**，添加 **Frelio VapourSynth Filter** 和 **Frelio Video Renderer**。已在列表里的条目无需重复添加。
 4. 按下表设置优先权，点「确定」后重启 PotPlayer，直接打开视频。平常播放无需先启动 Frelio。
@@ -26,10 +26,10 @@ RIFE、AnimeJaNai 和 TemporalFix 的原生内核适用于 GeForce RTX 30、40�
 
 如果曾在「F5 → 视频」里固定渲染器，先改为自动选择。LAV 解码器、分离器和音频滤镜保持原设置。FVR 和原版 MPCVR 的 HDR、色彩和字幕设置各自独立，首次切换后请按需检查。
 
-- **确认生效**　重启 PotPlayer，播放一段命中插帧流程的视频。打开 Frelio 主页，确认「视频渲染器」为 **Frelio Video Renderer**，「画面交付」为 **显存直通**。也可在 PotPlayer 按 Tab 查看当前渲染器。
-- **已选 FVR 但显示普通交付**　检查「设置 → GPU 直连与调度」已开启、RIFE 或 VFG 在流程末尾，并检查是否有中间滤镜。只超分或原画等流程通常使用普通交付。
+- **确认生效**　重启 PotPlayer，播放一段命中插帧流程的视频。打开 Frelio 主页，先看「命中流程」和「推理后端」。PotPlayer 按 Tab 可以确认渲染器名称，滤镜是否在处理画面要看 Frelio 主页。
+- **已选 FVR 但显示普通交付**　RIFE Vulkan、只超分和原画走普通交付。末节点是 RIFE CUDA 或 VFG 时，检查「设置 → GPU 直连与调度」、FVR 的 D3D11 设置和中间滤镜。升级后请从同一目录重新注册两个组件并重启播放器。
 - **字幕**　DirectVobSub 插在两个组件之间时会改用普通交付，主页会提示。可使用 PotPlayer 内置字幕加载同名外挂 SRT、ASS。依赖 PGS 图形字幕时请先确认显示正常，也可以保留原来的字幕滤镜。
-- **VFG 并行**　在「设置」中默认选择「自动」。显存直通且倍率超过 2× 时，按 VFG 输入尺寸、位深和档位估算显存需求。「自动」在输出达到 100 fps 时尝试双实例，并在基础预算外再留 1.5 GiB。「优先双实例」不限输出帧率，只检查基础预算。显存不足或无法查询时使用单实例。若同时运行其他占用显存的应用，可选「仅单实例」。选择不会修改节点的倍率或目标帧率。重新打开视频后生效。首页截图演示了手动选择「优先双实例」的 5090Pro，使用自动模式时该流程通常运行单实例。
+- **VFG 并行**　建议保留「自动」。直通且倍率超过 2× 时，可选「优先双实例」尝试提高吞吐。显存紧张时选「仅单实例」。重新打开视频后生效，主页显示实际使用的实例数。
 - **回退**　如需保留 FVR 但关闭直通，在 Frelio 关闭「GPU 直连与调度」并重新打开视频。如需切回原版 MPCVR，在全局滤镜列表取消勾选 FVR，恢复原渲染器的选择，保留 Frelio VapourSynth Filter，重启播放器。
 - **卸载**　先在 PotPlayer 停用两个 Frelio 条目，退出播放器，再在 Frelio 设置中点「一并注销」。原版 MPCVR 会保留。
 
@@ -37,9 +37,15 @@ RIFE、AnimeJaNai 和 TemporalFix 的原生内核适用于 GeForce RTX 30、40�
 
 ### 驱动与杜比视界
 
-**驱动与诊断**　RIFE、AnimeJaNai 和 TemporalFix 使用原生 CUDA 内核，需要支持 CUDA 13 的 NVIDIA 驱动（[R580 或更新](https://docs.nvidia.com/deploy/cuda-compatibility/latest/minor-version-compatibility.html)）。无需安装 CUDA Toolkit 或 TensorRT。「设置」里的基础检查查看显卡、驱动和运行库文件。打开视频后，在「诊断」查看实际启用的模型和错误详情。
+**驱动与诊断**　RIFE CUDA、AnimeJaNai 和 TemporalFix 使用原生 CUDA 内核，需要支持 CUDA 13 的 NVIDIA 驱动（[R580 或更新](https://docs.nvidia.com/deploy/cuda-compatibility/latest/minor-version-compatibility.html)）。无需安装 CUDA Toolkit 或 TensorRT。「设置」里的基础检查查看显卡、驱动和运行库文件。打开视频后，在「诊断」查看实际启用的模型和错误详情。
 
 **杜比视界片源**建议使用 LAV Video Decoder 和 MPC Video Renderer，保留 10-bit，先用「只插帧」确认效果。在 MPCVR 中启用「Prefer Dolby Vision over PQ and HLG」，通过渲染器的统计信息检查是否识别到 Dolby Vision。Frelio 转发解码器提供的动态元数据，由渲染器按显示设置映射为 HDR 或 SDR。[适用范围和限制](PIPELINE.md#dolby-vision)
+
+### RIFE Vulkan
+
+支持 Vulkan 的显卡可以在 PotPlayer 中使用这一独立插帧节点，无需安装 CUDA。新安装时，前面的 CUDA 流程都未命中且 Vulkan 设备可用，才会尝试「只插帧 · Vulkan」。已有配置请手动添加，先禁用同一播放器的其他插帧节点。
+
+「画质」「平衡」「流畅」限定最高档位。运行档位取决于画面尺寸和算力。主页显示实际设备、档位和新帧耗时，发生 CPU 回退或预算不足跳过补帧时会提示。Vulkan 使用普通交付，切镜及静帧由插件处理。控制面板在播放期间读到有效状态后，会在「诊断」中保留这次记录，直至下一次播放。mpv 不执行此节点。
 
 ### NVIDIA VFG 与 VSR
 
@@ -64,13 +70,13 @@ RIFE、AnimeJaNai 和 TemporalFix 的原生内核适用于 GeForce RTX 30、40�
 
 ## mpv-AnimeJaNai
 
-使用支持 AnimeJaNai 滤镜的 mpv-AnimeJaNai 3.12.6 构建。在 Frelio 的「设置 → mpv-AnimeJaNai」点击「复制配置」，将得到的一行加入日常使用的 `mpv.conf`。脚本路径取自本机的 Frelio 安装目录。
+使用带有原生 `animejanai` 滤镜的 [mpv-AnimeJaNai 最新版](https://github.com/the-database/mpv-AnimeJaNai/releases/latest)。在 Frelio 的「设置 → mpv-AnimeJaNai」点击「复制配置」，将得到的一行加入日常使用的 `mpv.conf`。脚本路径取自本机的 Frelio 安装目录。
 
 ```ini
 script="D:/Apps/Frelio/mpv/frelio.lua"
 ```
 
-如果已有 AnimeJaNai 滤镜条目，先将其停用。重启 mpv 后按平时的方式打开视频。脚本读取和 PotPlayer 共用的 `userdata/rules.json`，在 mpv 中挂载 AnimeJaNai。NVIDIA 机器要在滤镜间直接传递 CUDA 帧，可在播放器配置中使用 `hwdec=nvdec` 和支持 CUDA 互操作的渲染配置，例如 `vo=gpu-next` 搭配 `gpu-api=vulkan`。Frelio 主页显示实际输出和推理后端，mpv 日志会记录所选流程及原生统计。 [已验证的 mpv 构建](https://github.com/the-database/mpv-winbuild/releases/tag/2026-11-15-41868e1757-addons-43698509897)
+如果已有 AnimeJaNai 滤镜条目，先将其停用。重启 mpv 后按平时的方式打开视频。脚本读取和 PotPlayer 共用的 `userdata/rules.json`，在 mpv 中挂载 AnimeJaNai。NVIDIA 机器要在滤镜间直接传递 CUDA 帧，可在播放器配置中使用 `hwdec=nvdec` 和支持 CUDA 互操作的渲染配置，例如 `vo=gpu-next` 搭配 `gpu-api=vulkan`。Frelio 主页显示实际输出和推理后端，mpv 日志会记录所选流程及原生统计。
 
 ## 处理流程
 
@@ -83,26 +89,26 @@ script="D:/Apps/Frelio/mpv/frelio.lua"
 - 「视频位深」可选不限、8-bit 或 10-bit。想为 10-bit 使用较轻的流程，可将这条流程排在通用流程前面，并在规则中选择 10-bit。主页显示进入滤镜的实际位深。
 - 想保留模型档位，也可在「添加节点」选择「10-bit 转 8-bit」，拖到超分和插帧之前。10-bit 视频从该节点起用 8-bit 处理，8-bit 输入会直接跳过。转换会减少可用色阶，HDR 片源保留原有传递曲线。mpv 的 NVDEC 路径在显存内完成 P010 → NV12 转换。
 - 同一份流程可以在不同电脑上使用。要优先使用 VFG，可给第一条流程的规则选择「所需后端 → NVIDIA VFG（PotPlayer）」，下一条配置 RIFE 并选择「AnimeJaNai CUDA」。打开视频时按当前播放器、可见显卡和运行库匹配。硬件满足要求后，实际能跑到的帧率还取决于片源、节点顺序和所选模型。
-- 出厂「双增强」优先在支持 VFG 的 PotPlayer 上先用 AnimeJaNai 超分，再用 NVIDIA VFG High 插到 60 fps。1080p 片源输出 4K。mpv 和没有 VFG 的 PotPlayer 自动匹配「双增强 · RIFE」，使用 RIFE 4.25。高分辨率片源可在 PotPlayer 手动选择「降至 1080p 后插帧」。
+- 出厂「双增强」优先在支持 VFG 的 PotPlayer 上先用 AnimeJaNai 超分，再用 NVIDIA VFG High 插到 60 fps。1080p 片源输出 4K。mpv 和支持原生 RIFE CUDA 但没有 VFG 的 PotPlayer 可匹配「双增强 · RIFE」，使用 RIFE 4.25。高分辨率片源可在 PotPlayer 手动选择「降至 1080p 后插帧」。
 - 「设置 → 新建插帧节点的默认模型」可选已安装的 RIFE 模型或 NVIDIA VFG Low、Medium、High。打开「处理流程 → 添加节点」，首个插帧选项会带入所选模型。已有流程可通过流程菜单切换 PotPlayer 插帧后端，再展开节点调整档位。
 - 低码率 H.264 片源出现方块或轮廓周围的碎点时，新配置可在主页手动选择「修复压缩痕迹」。已有自定义配置可在处理流程中添加「压缩修复 (DeH264 1×)」。DeH264 单独使用时保留源分辨率和帧率。
 - 超分后的线条或纹理在相邻帧间闪动时，可手动添加「时序稳定 (TemporalFix 1×)」并拖到超分后。模型取连续七帧，保留当前尺寸和帧率，需要等待后续三帧。
-- **同一流程里，每个播放器只能启用一个插帧节点。** PotPlayer 的 RIFE 与 VFG 互斥。若希望 mpv 用 RIFE、PotPlayer 用 VFG，在 RIFE 节点的「适用播放器」里选择「仅 mpv」，然后添加 VFG。
+- **同一流程里，每个播放器只能启用一个插帧节点。** PotPlayer 的 RIFE CUDA、RIFE Vulkan 与 VFG 互斥。若希望 mpv 用 RIFE、PotPlayer 用 VFG，在 RIFE 节点的「适用播放器」里选择「仅 mpv」，然后添加 VFG。
 - 插帧可选择固定倍率、固定目标帧率或按显示器刷新率上限分频。选「固定 2.5×」时，23.976 fps 片源输出约 59.94 fps，24.000 fps 片源输出 60 fps。需要两种片源都输出 60 fps 时选「固定目标帧率」。
-- 「设置 → 默认模型与行为 → 重复帧复用」默认开启。PotPlayer 和 mpv 的独立 AnimeJaNai 超分可沿用近似静帧的超分结果。PotPlayer 的 RIFE、VFG、NVIDIA VSR 和单独的逐帧修复只复用完全相同的画面。每个输出时刻照常送帧。改变开关后重新打开视频即可生效。
-- 超分节点可以按源尺寸选模型，也可以手动指定。PotPlayer 的「插帧 → 超分」相邻时在同一个原生节点内执行，中间帧保留在显存。
+- 「设置 → 默认模型与行为 → 重复帧复用」默认开启。PotPlayer 和 mpv 的独立 AnimeJaNai 超分可沿用近似静帧的超分结果。PotPlayer 的 RIFE CUDA、VFG、NVIDIA VSR 和单独的逐帧修复只复用完全相同的画面。每个输出时刻照常送帧。改变开关后重新打开视频即可生效。
+- 超分节点可以按源尺寸选模型，也可以手动指定。PotPlayer 中，RIFE CUDA 或 VFG 后面紧接 AnimeJaNai 空间超分时，可在同一个原生节点中先插帧再超分。
 - 最小化可收起到系统托盘。可在设置中开启登录 Windows 时启动。
 
 模型、配置字段、添加自定义模型与播放器接入方式见 [流程接口](PIPELINE.md#添加自定义模型)。
 
 ## 性能参考
 
-「性能参考」默认展示 v0.4.0 在 RTX 5090 上 PotPlayer 全屏实播的渲染帧率、丢帧和整卡负载，同时提供 4K120 / 4K60 下 VFG 单、双实例的表现。另列的吞吐数据用于对比模型和处理顺序，不含播放器解码、显存直通和显示。
+「性能参考」按播放场景列出 RTX 5090 实测数据。先看与你片源的分辨率、位深和目标帧率相近的一组。
 
 ![PotPlayer 全屏实播的渲染帧率、丢帧和整卡负载参考](images/performance.png)
 
-- **查看实播负载**　「4K120 实播」「4K60 实播」和「原生 4K」展示 v0.4.0 搭配 FVR 显存直通时的实际渲染帧率、丢帧数与整卡功耗。
+- **查看实播负载**　「4K120 实播」「4K60 实播」和「原生 4K」展示搭配 FVR 显存直通时的实际渲染帧率、丢帧数与整卡功耗。
 - **选择并行模式**　建议保留「自动」。如果已经能稳定达到目标帧率，双实例仍会增加显存和启动开销。遇到显存紧张可尝试「仅单实例」。
 - **比较模型**　「组合吞吐」和「单项吞吐」使用预解码视频，包含格式转换和普通交付，不含播放器渲染。高于目标帧率表示该测试有余量，实际播放还受解码、字幕、渲染和其他 GPU 负载影响。
 
-[v0.4.2 升级说明](releases/v0.4.2.md) · [v0.4.0 实播对比](https://github.com/kuuhaku1314/Frelio/releases/tag/v0.4.0)。构建和自备组件见 [从源码构建](BUILD.md)。
+[升级到新目录](#升级到新目录) · [更新记录](https://github.com/kuuhaku1314/Frelio/releases) · [从源码构建](BUILD.md)

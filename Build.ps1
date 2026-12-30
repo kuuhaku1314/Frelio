@@ -11,8 +11,8 @@ try {
     Push-Location $desktop
     try {
         if (-not (Test-Path -LiteralPath (Join-Path $desktop 'node_modules'))) {
-            npm install
-            if ($LASTEXITCODE -ne 0) { throw "npm install exited with $LASTEXITCODE" }
+            npm ci
+            if ($LASTEXITCODE -ne 0) { throw "npm ci exited with $LASTEXITCODE" }
         }
         npm run build
         if ($LASTEXITCODE -ne 0) { throw "Frontend build exited with $LASTEXITCODE" }
@@ -47,7 +47,6 @@ try {
         throw "Expected release executable at $exe"
     }
     Copy-Item -LiteralPath $exe -Destination (Join-Path $package 'Frelio.exe') -Force
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'rules.json') -Destination (Join-Path $package 'rules.json') -Force
     if (-not $StageOnly) {
         Copy-Item -LiteralPath $exe -Destination (Join-Path $PSScriptRoot 'Frelio.exe') -Force
     }

@@ -21,16 +21,18 @@ BRIDGE = STATE / "frelio_libaji.dll"
 if str(WORKSPACE) not in sys.path:
     sys.path.insert(0, str(WORKSPACE))
 
-import engine
-from animejanai import render_slots
-from engine import INFERENCE, MODELS, NVIDIA_VFG, RIFE, USERDATA, atomic_text, backend_issue, cuda_device, model_path, native_model_dirs
-from policy import (
+from frelio import engine
+from frelio.animejanai import render_slots
+from frelio.engine import INFERENCE, MODELS, NVIDIA_VFG, RIFE, USERDATA, atomic_text, backend_issue, cuda_device, model_path, native_model_dirs
+from frelio.policy import (
     DEFAULTS, DEFAULT_RIFECPP_LEVEL, DEFAULT_VFG_MODE, DEFAULT_VSR_SOURCE, MAX_SLOT_MODELS, MODEL_NODES, RULE_BIT_DEPTHS,
     VFG_PARALLEL_MODES, VSR_NODE_LABELS, Plan, Stage, nodes_for_player, resolve_model, resolve_rife, rife_filename, rife_ratio,
     select_pipeline, vsr_default_quality,
 )
-from potplayer.config import read_document, read_settings
+from frelio.config import read_document, read_settings
 
+SURFACE_ABI = 1
+ABI_MISMATCH_NOTE = "显存直通接口版本不匹配，已改用普通交付。请重新注册同一版本的滤镜和渲染器。"
 VFG_SDK_MODES = {"low": 0, "medium": 1, "high": 2}
 VSR_SDK_LOW_MODE = {"standard": 1, "vsr_denoise": 8, "vsr_deblur": 12, "high_bitrate": 16}
 VSR_QUALITY_OFFSET = {"low": 0, "medium": 1, "high": 2, "ultra": 3}
@@ -295,21 +297,32 @@ class Runner:
         if use_vfg or temporal_radius:
             options["probe"] = self.probe
         source = self.detect_cuts(clip, scene) if ratio != 1 else clip
-        packed = terminal and not model_nodes and ratio > 1 and self.packed == clip.format.bits_per_sample
+        terminal_motion = terminal and not model_nodes and ratio > 1
+        negotiated = self.packed == clip.format.bits_per_sample
+        share_requested = share and os.getenv("FRELIO_SURFACES", "1" if negotiated else "0") == "1"
+        if (share_requested or (terminal_motion and negotiated)) and self.surface_compatible is None:
+            # Validate before allocating the upstream cache, once per graph.
+            try:
+                self.surface_compatible = self.native_plugin().SurfaceVersion() == SURFACE_ABI
+            except (vs.Error, OSError, AttributeError):
+                self.surface_compatible = False
+        packed = terminal_motion and negotiated and self.surface_compatible
+        if terminal_motion and negotiated and not packed:
+            stage["delivery_issue"] = ABI_MISMATCH_NOTE
         if packed:
             options["packed"] = 5
             if use_vfg:
                 parallel = self.settings.get("vfg_parallel", DEFAULTS["vfg_parallel"])
                 options["vfg_parallel"] = VFG_PARALLEL_MODES[parallel]
                 stage["vfg_parallel"] = parallel
-        if share and os.getenv("FRELIO_SURFACES", "1" if self.packed == clip.format.bits_per_sample else "0") == "1":
+        if share_requested and self.surface_compatible:
             options["share_output"] = 1
         try:
             output = self.native_plugin().Native(source, **options)
         except (vs.Error, OSError, AttributeError) as error:
             stage.update(backend="unavailable", error=str(error), log=log.name, preflight_blocked=True)
             return clip, stage
-        if terminal and not model_nodes and ratio > 1:
+        if terminal_motion:
             stage["gpu_delivery"] = self.gpu_delivery
         if packed:
             stage["terminal_depth"] = self.packed
@@ -352,6 +365,7 @@ class Runner:
         pipe, reason = select_pipeline(self.document, bit_depth=depth, **source_params)
         profile_id = pipe["id"] if pipe is not None else "original"
         nodes = nodes_for_player(pipe, "potplayer") if pipe is not None else []
+        self.surface_compatible = None
         self.device = None
         if any(n["node"] in MODEL_NODES or n["node"] in {"rife", "vfg"} for n in nodes):
             wants_vfg = any(n["node"] == "vfg" for n in nodes)

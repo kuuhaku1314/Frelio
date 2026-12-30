@@ -112,8 +112,8 @@ def stats(samples):
 def run(args):
     root = args.app.resolve()
     sys.path.insert(0, str(root))
-    import engine
-    from policy import DEFAULTS, Policy
+    from frelio import engine
+    from frelio.policy import DEFAULTS, Policy
     from potplayer import pipeline, telemetry
     assert engine.ROOT == root
     if args.aji:

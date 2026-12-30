@@ -9,9 +9,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import engine
-import policy
-from potplayer import config
+from frelio import engine
+from frelio import policy
+from frelio import config
 
 
 class PortableDataTest(unittest.TestCase):
@@ -107,7 +107,7 @@ class PortableDataTest(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "Windows desktop")
     def test_external_model_registration_survives_desktop_autosave(self):
-        import desktop_bridge
+        from frelio import desktop_bridge
 
         document = {**self.factory, "models": {}}
         rules = self.write("userdata/rules.json", document)
@@ -128,7 +128,7 @@ class PortableDataTest(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "Windows desktop")
     def test_invalid_personal_rules_survive_until_reloaded(self):
-        import desktop_bridge
+        from frelio import desktop_bridge
 
         rules = self.write("userdata/rules.json", {})
         broken = b'{"pipelines":'

@@ -4,8 +4,8 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from engine import CudaDevice
-from policy import DEFAULTS
+from frelio.engine import CudaDevice
+from frelio.policy import DEFAULTS
 
 try:
     import vapoursynth as vs
@@ -26,8 +26,8 @@ class VsrPipelineTest(unittest.TestCase):
         plug = Mock()
         plug.VideoSuperRes.side_effect = lambda clip, **opts: opts["fallback"]
         with (tempfile.TemporaryDirectory() as temp, patch.object(pipeline, "STATE", Path(temp)),
-              patch.object(runner, "native_plugin", return_value=plug), patch("engine.vfx_runtime_available", return_value=True),
-              patch("engine.cuda_devices", return_value=(turing, ampere)) as adapters):
+              patch.object(runner, "native_plugin", return_value=plug), patch("frelio.engine.vfx_runtime_available", return_value=True),
+              patch("frelio.engine.cuda_devices", return_value=(turing, ampere)) as adapters):
             for quality, mode in ((None, 21), ("ultra", 23)):
                 if quality:
                     specs[1]["quality"] = quality

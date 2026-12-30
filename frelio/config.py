@@ -1,10 +1,10 @@
-"""Unified configuration reader & local model catalog for the PotPlayer frontend."""
+"""Unified configuration reader & local model catalog for both player integrations."""
 
 import json
 from pathlib import Path
 
-from engine import DATA, FACTORY_RULES, ROOT, USERDATA, USER_MODELS, atomic_text
-from policy import DEFAULTS, VFG_MODE_LABELS, VFG_PARALLEL_MODES, Policy
+from frelio.engine import DATA, FACTORY_RULES, ROOT, USERDATA, USER_MODELS, atomic_text
+from frelio.policy import DEFAULTS, VFG_MODE_LABELS, VFG_PARALLEL_MODES, Policy
 
 
 UNIFIED_CONFIG = USERDATA / "rules.json"

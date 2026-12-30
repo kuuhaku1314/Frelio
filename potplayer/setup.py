@@ -8,7 +8,7 @@ import re
 from subprocess import list2cmdline
 import winreg
 
-from engine import DATA, ROOT, atomic_text
+from frelio.engine import DATA, ROOT, atomic_text
 
 
 PLAYER_DIR = DATA / "potplayer" / "player"

@@ -25,13 +25,13 @@ def main():
     p.add_argument("--silent", action="store_true")
     args = p.parse_args()
     player = ROOT / "lab-player/PotPlayerMini64.exe"
-    renderer = ROOT / "renderer/MpcVideoRenderer64.ax"
+    renderer = ROOT / "renderer/FrelioVideoRenderer64.ax"
     if not all(x.is_file() for x in (player, player.parent/"PotPlayer64.dll", renderer)):
         raise FileNotFoundError("请先放好独立的 lab-player 播放器副本和 renderer 渲染器。")
     if args.file and not args.file.is_file():
         raise FileNotFoundError(args.file)
     if args.prepare:
-        rules = ROOT / "rules.json"
+        rules = ROOT / "config/rules.json"
         doc = json.loads(rules.read_bytes())
         for name in ("vfg", "rife"):
             key = "lab_" + name
@@ -45,7 +45,7 @@ def main():
                 rules_enabled=True, enabled=name=="rife", rules=[{"enabled":True,"if":cond}],
                 nodes=[{"node":"upscale","model":"balanced","enabled":True},motion]))
         rules.write_text(json.dumps(doc,indent=2,ensure_ascii=False),encoding="utf8")
-        from potplayer.config import read_document
+        from frelio.config import read_document
         read_document()
     prepare_filter()
     # Resolve both external filters relative to this directory, including after a move.
@@ -57,7 +57,7 @@ def main():
         import re
         body = ini.read_text(encoding="utf16")
         for clsid, value in (("B5955464-4567-4A2D-855D-E2A439354DA0", "@FILTER@"),
-                             ("71F080AA-8661-4093-B15E-4F6903E77D0A", "@RENDERER@")):
+                             ("719B1B65-4E5C-4D9A-9436-36D172590B2B", "@RENDERER@")):
             blocks = list(re.finditer(r"(?ms)^\[Override\\\d+\]\n.*?(?=^\[|\Z)", body))
             block = next((m for m in blocks if clsid in m.group().upper()), None)
             if not block:

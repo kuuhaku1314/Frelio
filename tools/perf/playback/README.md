@@ -1,6 +1,6 @@
 # Windows 播放验证
 
-在仓库根目录运行。先按照 [构建文档](../../../docs/BUILD.md) 构建正式 AX，再执行 `./tools/perf/playback/Build-Observer.ps1`。该脚本复制补丁后的 DirectShow 源码到 `build/perf-lab/play/`，仅在私有副本插入观察点。正式 AX、安装目录与滤镜注册保持原状。
+在仓库根目录运行。按照 [构建文档](../../../docs/BUILD.md) 构建正式 AX，再运行 ./tools/Build-DirectShow.ps1 -Observer。观察器在 build/native/instrumented/observer.ax，使用独立播放器副本进行采样。
 
 ## PotPlayer
 
@@ -10,7 +10,7 @@
 
 ```powershell
 $nodes = '[{"node":"upscale","model":"performance"},{"node":"rife","model":"rife425","target_fps":60}]'
-python -X utf8 -B tools/perf/playback/pot.py --pack .\build\test\Frelio --player .\build\test\player --video .\build\test\silent.mp4 --nodes $nodes --width 3840 --fps 60 --warmup 2 --seconds 3 --seek 1 --x 120
+python -X utf8 -B tools/perf/playback/pot.py --pack .\build\test\Frelio --renderer .\build\native\directshow\FrelioVideoRenderer64.ax --player .\build\test\player --video .\build\test\silent.mp4 --nodes $nodes --width 3840 --fps 60 --warmup 2 --seconds 3 --seek 1 --x 120
 ```
 
 脚本复制解压后的测试包和播放器到全新测试目录，使用本次进程的独立 INI、规则和 AX。每轮完成后记录原始日志与 `result.json`，自动关闭本轮播放器。请在有足够存储空间的目录中使用。比较不同版本时固定播放器、同一份观测 AX、片源、屏幕、窗口和规则。播放器的渲染计数来自 [IQualProp](https://learn.microsoft.com/en-us/windows/win32/api/strmif/nn-strmif-iqualprop)，仅表示渲染器报告的绘制帧数。检查 `window.visible`、`window.center_uncovered` 和 `window.foreground`，复核监视器电源及实际刷新率。隐藏窗口不能用于衡量物理屏幕呈现。

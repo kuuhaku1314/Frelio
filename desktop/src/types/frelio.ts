@@ -98,6 +98,7 @@ export interface FrelioSettings {
 }
 
 export interface BackendHardwareState {
+  pending?: boolean;
   ready: boolean;
   issue: string;
   label: string;
@@ -142,6 +143,7 @@ export interface PlayerSnapshot {
 }
 
 export interface TelemetryPayload {
+  rifecpp?: BackendHardwareState;
   renderer?: { ready: boolean; owned: boolean; note: string } | null;
   potplayer: PlayerSnapshot;
   mpv: PlayerSnapshot;

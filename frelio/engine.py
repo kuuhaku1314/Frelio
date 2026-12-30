@@ -10,9 +10,9 @@ import sys
 import uuid
 
 
-ROOT = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
+ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
 ASSETS = Path(getattr(sys, "_MEIPASS", ROOT))
-FACTORY_RULES = ROOT / "rules.json"
+FACTORY_RULES = ROOT / "config" / "rules.json"
 RUNTIME = ROOT / "runtime"
 DATA = ROOT / "data"
 USERDATA = ROOT / "userdata"
@@ -123,13 +123,17 @@ def vulkan_devices(plugin_path):
     return devices, "" if devices else "没有可用的 Vulkan 显卡，请检查显卡驱动"
 
 
+def rifecpp_file_issue():
+    # Retime is in the VS bridge and does not require a CUDA device.
+    for path in (RIFECPP, RIFECPP.parent / "models" / RIFECPP_MODEL, DATA / "potplayer" / "frelio_libaji.dll"):
+        if not path.is_file():
+            return f"缺少 {path.name}，请重新解压完整发行包"
+    return ""
+
+
 def backend_issue(kind, device=None):
     if kind == "rifecpp":
-        # Vulkan needs no CUDA device. The plugin chooses the GPU itself.
-        for path in (RIFECPP, RIFECPP.parent / "models" / RIFECPP_MODEL):
-            if not path.is_file():
-                return f"缺少 {path.name}，请重新解压完整发行包"
-        return vulkan_devices(RIFECPP)[1]
+        return rifecpp_file_issue() or vulkan_devices(RIFECPP)[1]
     device = device or cuda_device(kind)
     if device is None and not cuda_devices():
         return "未检测到可用的 NVIDIA CUDA 设备"
@@ -212,3 +216,9 @@ def native_model_dirs(session, stages):
                 finally:
                     temp.unlink(missing_ok=True)
     return models, rife
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--probe-vulkan"]:
+    import json
+
+    print(json.dumps(vulkan_devices(RIFECPP)))

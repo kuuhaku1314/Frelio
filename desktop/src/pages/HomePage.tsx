@@ -265,7 +265,7 @@ export function HomePage({
             </div>
             <div className="mt-3 text-[13.5px] font-medium text-[#E4E4E7]">等待播放器连接</div>
             <p className="mx-auto mt-1 max-w-[440px] text-[12px] leading-relaxed text-[#7E7E86]">
-              直接在 PotPlayer 或 mpv-AnimeJaNai 中打开任意视频，这里会实时展示真实滤镜分辨率、输出帧率与 CUDA 推理后端状态。
+              直接在 PotPlayer 或 mpv-AnimeJaNai 中打开任意视频，这里会显示滤镜输出分辨率、帧率和实际推理后端。
             </p>
           </div>
         ) : (

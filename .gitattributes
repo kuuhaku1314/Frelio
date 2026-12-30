@@ -1,8 +1,5 @@
 * text=auto
-*.patch text eol=lf whitespace=-blank-at-eol
 *.ico binary
 # Preserve the upstream CUDA license verbatim.
 LICENSES/CUDA.txt -text -whitespace
-# Pinned MPCVR upstream uses mixed source line endings.
-tools/perf/mpcvr/*.patch -text -whitespace
-tools/perf/direct/*.patch -text -whitespace
+LICENSES/VapourSynth-LGPL-2.1.txt -text -whitespace

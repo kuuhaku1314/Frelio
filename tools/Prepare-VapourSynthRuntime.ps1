@@ -1,6 +1,9 @@
+#Requires -Version 7.0
 param([string]$RuntimeRoot = 'runtime')
 
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/VerifiedArchive.ps1"
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 $project = Split-Path $PSScriptRoot -Parent
 $build = Join-Path $project 'build'
 $root = [IO.Path]::GetFullPath((Join-Path $project $RuntimeRoot))
@@ -22,19 +25,13 @@ New-Item -ItemType Directory -Force -Path $build | Out-Null
 
 function Get-RuntimeArchive([string]$Url, [string]$Sha256) {
     $archive = Join-Path $build ([IO.Path]::GetFileName($Url))
-    if (-not (Test-Path -LiteralPath $archive -PathType Leaf)) {
-        Invoke-WebRequest -Uri $Url -OutFile $archive -UseBasicParsing
-    }
-    if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $Sha256) {
-        throw "Unexpected SHA256 for $archive. Remove it and retry."
-    }
+    Get-VerifiedArchive -Uri $Url -Sha256 $Sha256 -Path $archive
     return $archive
 }
 
 $python = Get-RuntimeArchive 'https://www.python.org/ftp/python/3.13.17/python-3.13.17-embed-amd64.zip' '9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38'
 $wheel = Get-RuntimeArchive 'https://files.pythonhosted.org/packages/09/d7/f67e68a7bf35dc24bdff34b30d14baee5b726790c0bed8cba449790dbc33/vapoursynth-82-cp312-abi3-win_amd64.whl' 'dbde9930d4e85de4eb220e05a0314edb7469b9016c5c58a279844b90da4a32b1'
 
-Add-Type -AssemblyName System.IO.Compression.FileSystem
 $stage = Join-Path $build "vapoursynth-$([guid]::NewGuid().ToString('N'))"
 [IO.Compression.ZipFile]::ExtractToDirectory($python, $stage)
 @('python313.zip', '.', 'Lib\site-packages', 'import site') | Set-Content -LiteralPath (Join-Path $stage 'python313._pth') -Encoding ASCII

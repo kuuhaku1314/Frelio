@@ -4,18 +4,14 @@ Windows x64 版 Frelio Video Renderer 基于 MPC Video Renderer。它使用独�
 
 ## 构建
 
-在 Frelio 仓库根目录，用 PowerShell 7、Git、Visual Studio 2022 的 x64 C++ 和 ATL 工具、Windows SDK、CUDA Toolkit 12.9、MinGW-w64 g++ 和带 VapourSynth 头文件的 Python 构建。
+在主仓运行以下命令。正式组件在 build/native/directshow，带观察点的副本在 build/native/instrumented。源码、工具链与目录结构见 [构建说明](../../../docs/BUILD.md)。
 
 ~~~powershell
-./tools/perf/direct/Build.ps1 -Queue -Flip -Timing -Precise -Pulse -PrivateRenderer
+./tools/Build-DirectShow.ps1
+./tools/Build-DirectShow.ps1 -Observer -Trace
 ~~~
 
-输出在屏幕提示的 build/perf-lab/direct/direct-* 子目录里。每次从指定版本的上游源代码创建新工作树，应用 Frelio 的常规补丁，再应用目录内的实验补丁。构建顺序为未插桩的 Frelio AX、MPCVR、可选的观察版 AX。观察版加上测量代码并原样返回基类的质量反馈。未指定 -Observer 时得到两份可运行文件和对应的干净源码工作树。
-
-私有版产物为 `FrelioVideoRenderer64.ax` 和 `frelio_vapoursynth_filter_64.ax`。前者的默认呈现模式为 Auto。在支持的窗口 SDR 配置中，先尝试双缓冲 Flip，失败后使用 Discard。用户选择 Flip 时保留上游逻辑。自建渲染器对以下六项默认开启，仍受设备、媒体、刷新率和交换链条件限制。设置对应环境变量为 `0` 可逐项关闭。
-
-- 显存上传使用 `FRELIO_GPU_EARLY` 和 `FRELIO_GPU_PRIO`。
-- 呈现与调度使用 `FRELIO_MPC_FLIP`、`FRELIO_MPC_TIMING`、`FRELIO_MPC_PRECISE`、`FRELIO_MPC_PULSE`。高精度等待只用于实际创建成功的实验交换链。FVR 的推理反馈使用独立的帧周期与刷新周期，兼容普通刷新率。
+观察器读取 IQualProp 和采样时钟，原样返回基类的质量反馈。跟踪版在编译时启用 FRELIO_TRACE。正式打包拒绝这两种测试产物。
 
 ## 注册身份和隔离检查
 
@@ -42,35 +38,17 @@ Windows x64 版 Frelio Video Renderer 基于 MPC Video Renderer。它使用独�
 
 只沿唯一的已连接视频输出继续查询。出现环路、多个视频输出、枚举失败、超过 12 个下游滤镜或单个滤镜超过 64 个引脚时，保留已知的相邻节点和格式，不推断末端。末端还须通过渲染器标志或 `IQualProp` 接口确认。安装路径与已加载模块均不参与判断。
 
-`private-delivery.patch` 在 FVR 成功处理一张带 GPU 票据的画面后报告交付方式。`Notify(4)` 表示 D3D11 处理器接收了 GPU 画面，`Notify(5)` 表示这张画面回读至 CPU 后交付。普通 CPU 样本没有票据，不发送这两个通知。回调取锁失败时，样本在释放票据时一并补报本次 GPU 或 CPU 交付，渲染线程无需重试或等待。它们与呈现反馈 `Begin`、`Notify(2)` 和 `Notify(3)` 分开统计，均不能作为显示器实际扫描输出的证明。
+交付接口在 FVR 成功处理一张带 GPU 票据的画面后报告交付方式。`Notify(4)` 表示 D3D11 处理器接收了 GPU 画面，`Notify(5)` 表示这张画面回读至 CPU 后交付。普通 CPU 样本没有票据，不发送这两个通知。回调取锁失败时，样本在释放票据时一并补报本次 GPU 或 CPU 交付，渲染线程无需重试或等待。它们与呈现反馈 `Begin`、`Notify(2)` 和 `Notify(3)` 分开统计，均不能作为显示器实际扫描输出的证明。
 
 对声明为隔行的媒体，预上传和 GPU 交付都要求当前样本标记为完整 WEAVE 且无单场或重复场标记。只有确认 GPU 交付的完整样本才会额外允许高刷精确等待，仍须满足交换链和时钟条件。
 
 在 Windows 11 x64 上对可信的本机构建运行下列检查。脚本在独立进程中把注册表根键映射到临时应用配置单元，核对重定向生效后才加载渲染器并调用注册导出。它检查类工厂、筛选器类别、低优先级、重复注册、从新目录接管和旧目录误注销。验证处理 AX 时还会从同一构建目录读取配套渲染器，检查一次注册、换目录接管、部分缺失修复及重复注销。无需管理员权限。此检查只隔离注册表访问，请勿用它加载来源不明的 DLL。
 
 ~~~powershell
-$exp = Resolve-Path 'build/perf-lab/direct/direct-XXXXXXXX' # 替换为构建脚本输出的路径
-python -I tools/perf/direct/verify_registration.py "$exp/FrelioVideoRenderer64.ax"
-python -I tools/perf/direct/verify_registration.py "$exp/frelio_vapoursynth_filter_64.ax"
+$exp = Resolve-Path 'build/native/directshow' # 替换为构建脚本输出的路径
+python -I tests/native/verify_registration.py "$exp/FrelioVideoRenderer64.ax"
+python -I tests/native/verify_registration.py "$exp/frelio_vapoursynth_filter_64.ax"
 ~~~
-
-## 实验副本
-
-不指定 `-PrivateRenderer` 时得到只按文件路径加载的 `MpcVideoRenderer64.ax`，不导出注册函数。该版本保留上游的类标识和选项位置，实验开关默认关闭。请在独立便携播放器中验证，避免改动常用配置。完整的呈现调度实验使用 `./tools/perf/direct/Build.ps1 -Queue -Flip -Timing -Precise -Observer`。
-
-将下例的实验目录和独立 Frelio 副本路径替换为实际位置。副本中应已有同一提交的 Python 文件、运行时和 Frelio 独立配置。AX 必须位于 data/potplayer/external-filter 下，以便从正确的父目录找到已加载的 frelio_libaji.dll。构建实验桥需要 Frelio 构建脚本的 -Direct 选项。
-
-~~~powershell
-$exp = Resolve-Path 'build/perf-lab/direct/direct-XXXXXXXX'
-$app = Resolve-Path 'build/test/Frelio'
-./tools/Build-LibAji.ps1 -Direct -Destination "$app/data/potplayer"
-Copy-Item -LiteralPath "$exp/frelio_vapoursynth_filter_64.ax" -Destination "$app/data/potplayer/external-filter"
-$env:FRELIO_PACKED = '5'
-$env:FRELIO_GPU_EARLY = '1'
-$env:FRELIO_GPU_PRIO = '1'
-~~~
-
-使用 [播放测量工具](../playback/README.md)，额外指定 --observer "$exp/observer.ax" 和 --renderer "$exp/MpcVideoRenderer64.ax"。设置只对当前 PowerShell 和其启动的子进程有效。关闭实验窗口即可。设置 `FRELIO_PACKED=0` 或在设置中关闭「GPU 直连与调度」可使用常规 CPU 视频交付。移除该环境变量会恢复自动协商。设置 FRELIO_MPCVR_STOCK=1 可同时关闭实验上传路径。复现未改动版本需使用原始 DLL、AX 和原始渲染器。
 
 ## 数据路径和回退
 
@@ -82,7 +60,7 @@ $env:FRELIO_GPU_PRIO = '1'
 
 ## 可选的 GPU 等待与直写
 
-以下两个变量只对 `-Queue` 版本有效。先开启单项做对照，再验证组合。统计和时钟策略与基础版相同。
+先开启单项做对照，再验证组合。统计和时钟策略与基础版相同。
 
 - `FRELIO_GPU_FENCE=1` 将 D3D11 共享围栏导入 CUDA 作为外部信号量，按序递增的值让 D3D11 命令队列等待 CUDA 写入。保留原来的 CUDA 事件以保护上游显存，并在重用前检查 D3D11 完成查询。创建共享围栏失败会记录 code=4001，继续使用 CPU 事件等待。
 - `FRELIO_GPU_UAV=1` 尝试给视频处理器的输入纹理创建两个可写视图，直接写亮度和色度平面，省去解包后的一次 CopyResource。若纹理的尺寸、格式、绑定标志或驱动支持不满足要求，仍用中间纹理复制。该选项仍需一次 CUDA 共享纹理传输和两次着色器调度。
@@ -90,12 +68,12 @@ $env:FRELIO_GPU_PRIO = '1'
 
 ## 可选的呈现与调度实验
 
-- `-Flip` 配合 `FRELIO_MPC_FLIP=1` 只在 Windows 10 及以上、MPCVR 自行创建 D3D11 设备、窗口 SDR 且原模式为 DISCARD 时尝试双缓冲 FLIP_DISCARD。失败后使用原有交换链参数。创建成功时尝试将设备最大帧延迟设为 1，交换链释放时恢复原值。独占全屏、外部解码设备与已有 Flip 模式不受该开关影响。
-- `-Timing` 配合 `FRELIO_MPC_TIMING=1` 在 D3D11 显示刷新率至少为 100 Hz、视频帧间隔小于 12.5 ms 且起始时间戳至少为 8 ms 时，用半个刷新周期计算迟到量。保留原有 8 ms 提前准备时间，质量反馈、等待估计与丢帧决策使用新的迟到量。输入样本时间戳、播放时钟和丢帧统计仍由原链路提供。
+- `FRELIO_MPC_FLIP=1` 只在 Windows 10 及以上、MPCVR 自行创建 D3D11 设备、窗口 SDR 且原模式为 DISCARD 时尝试双缓冲 FLIP_DISCARD。失败后使用原有交换链参数。创建成功时尝试将设备最大帧延迟设为 1，交换链释放时恢复原值。独占全屏、外部解码设备与已有 Flip 模式不受该开关影响。
+- `FRELIO_MPC_TIMING=1` 在 D3D11 显示刷新率至少为 100 Hz、视频帧间隔小于 12.5 ms 且起始时间戳至少为 8 ms 时，用半个刷新周期计算迟到量。保留原有 8 ms 提前准备时间，质量反馈、等待估计与丢帧决策使用新的迟到量。输入样本时间戳、播放时钟和丢帧统计仍由原链路提供。
 
 ## 可选的推理调度反馈
 
-在完整呈现实验的构建参数后加 `-Pulse`。同时需要分段记录时再加 `-Observer -PacingTrace`。后者沿用已有的 `.pace` 字段和计数。反馈接口只改动 MPCVR，现有实验 AX 和观察 AX 均可继续使用。
+正式构建已包含呈现反馈。需要分段记录时使用 `-Observer -Trace` 构建单独的测试副本。
 
 使用 `FRELIO_MPC_FLIP=1`、`FRELIO_MPC_TIMING=1`、`FRELIO_MPC_PRECISE=1` 和 `FRELIO_MPC_PULSE=1`。保持前文的 GPU 交付设置。FVR 使用自建 D3D11 设备、启用呈现时间调整且关闭「呈现前等待垂直同步」时，通过样本的 GPU 票据调用可选导出 `FrelioGpuTiming(token, frameUs, refreshUs)`。关闭 `FRELIO_MPC_TIMING` 不会关闭周期测量或推理反馈。缺少时序导出时仍单独统计 GPU 和 CPU 交付。
 
@@ -114,37 +92,11 @@ FRELIO_MPC_TRACE 指向一个可写的独立文件名。渲染器在此文件名
 - CPU 所有权自测可单独编译运行，无需显卡。覆盖 8-bit、10-bit、对齐填充、缓冲区交换、领取后刷新、重复领取、队列溢出、分配失败，以及另一线程在回读期间释放样本并销毁旧图的情况。
 
 ~~~powershell
-New-Item -ItemType Directory -Force build/perf-lab/direct | Out-Null
-g++ -std=c++17 -O2 -static -I "$env:CUDA_PATH/include" tools/perf/direct/LedgerTest.cpp -o build/perf-lab/direct/LedgerTest.exe
-./build/perf-lab/direct/LedgerTest.exe
+New-Item -ItemType Directory -Force build/native | Out-Null
+g++ -std=c++17 -O2 -static -I "$env:CUDA_PATH/include" -I native/scheduling -I native/nvidia tests/native/LedgerTest.cpp -o build/native/LedgerTest.exe
+./build/native/LedgerTest.exe
 ~~~
 
 ## 上游组件
 
 [MPC Video Renderer](https://github.com/Aleksoid1978/VideoRenderer/tree/1e8c29292a839d50eda86cda89d62365359ba3f3) 和 [VapourSynth Filter](https://github.com/CrendKing/avisynth_filter/tree/a07ccda967261832233185f1e1d9979ba12593c0) 分别按其上游许可处理。发布修改后的外部组件时应一并提供各自的许可证、对应源码和构建说明。
-
-## 在 Linux 上检查私有版源码
-
-发行版的配套源码包包含已经打好补丁的工作树。如果要从 Frelio 仓库和上游 Git 提交还原渲染器源码，可在 Frelio 根目录运行下列命令。请保留 `Candidate.patch` 原有的混合换行。该步骤只还原源码，二进制编译仍在 Windows 上完成。
-
-~~~bash
-set -eu
-td="$PWD/tools/perf/direct"
-vr="$(mktemp -d)/renderer"
-git clone -c core.autocrlf=false --no-checkout https://github.com/Aleksoid1978/VideoRenderer.git "$vr"
-git -C "$vr" checkout --detach 1e8c29292a839d50eda86cda89d62365359ba3f3
-git -C "$vr" submodule update --init -- external/BaseClasses external/minhook
-test "$(git -C "$vr/external/BaseClasses" rev-parse HEAD)" = de6f4a9971efcd4f53b2ef94552914c5af25c638
-test "$(git -C "$vr/external/minhook" rev-parse HEAD)" = c3fcafdc10146beb5919319d0683e44e3c30d537
-git -C "$vr" apply --whitespace=nowarn "$td/../mpcvr/Candidate.patch"
-cp "$td/SurfaceAbi.h" "$td/GpuInput.h" "$td/GpuUnpack.h" "$vr/Source/"
-sed -i 's/\r$//' "$vr/Source/VideoRenderer.cpp" "$vr/Source/VideoRenderer.h" \
-    "$vr/Source/dllmain.cpp" "$vr/Source/SurfaceAbi.h" "$vr/Source/GpuInput.h"
-for patch in mpc queue flip timing precise guard pulse private private-delivery; do
-    git -C "$vr" apply --whitespace=nowarn "$td/$patch.patch"
-done
-git -C "$vr" status --short
-echo "$vr"
-~~~
-
-对应的 AX 基于 `CrendKing/avisynth_filter` 的 `a07ccda967261832233185f1e1d9979ba12593c0`，依次应用 `potplayer/frelio-filter.patch`、`tools/perf/direct/ax.patch`、`tools/perf/direct/ax-registration.patch`、`tools/perf/direct/ax-diagnostics.patch` 及私有版专用的 `tools/perf/direct/ax-pair.patch`，再将此目录的 `SurfaceAbi.h` 与 `Terminal.h` 放进 `vapoursynth_filter/src/`。构建脚本还会从 `brofield/simpleini` 的 `2b09bcb4fe08e8677b023f31bed1259ee076ee05` 复制 SimpleIni.h 和本机 VapourSynth 包的开发头文件。配套源码包内附这些构建依赖。

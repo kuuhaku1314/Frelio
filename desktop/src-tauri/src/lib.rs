@@ -21,7 +21,9 @@ fn project_root(exe_dir: &Path, development: bool) -> PathBuf {
         let cwd = std::env::current_dir().ok();
         for start in std::iter::once(exe_dir).chain(cwd.as_deref()) {
             for dir in start.ancestors() {
-                if dir.join("desktop_bridge.py").is_file() && dir.join("rules.json").is_file() {
+                if dir.join("frelio/desktop_bridge.py").is_file()
+                    && dir.join("config/rules.json").is_file()
+                {
                     return dir.to_path_buf();
                 }
             }
@@ -55,16 +57,16 @@ fn resolve_python_exe(root: &Path, development: bool) -> Result<PathBuf, String>
 }
 
 fn bridge_script(root: &Path) -> Result<PathBuf, String> {
-    let script = require_file(root.join("desktop_bridge.py"))?;
+    let script = require_file(root.join("frelio/desktop_bridge.py"))?;
     // Only files imported at startup belong here. Optional playback components
     // have their own diagnostics and must not block the desktop.
     for file in [
-        "rules.json",
-        "engine.py",
-        "policy.py",
-        "animejanai.py",
-        "mpv_direct.py",
-        r"potplayer\config.py",
+        "config/rules.json",
+        "frelio/engine.py",
+        "frelio/policy.py",
+        "frelio/animejanai.py",
+        "frelio/mpv_direct.py",
+        "frelio/config.py",
         r"potplayer\setup.py",
         r"potplayer\telemetry.py",
     ] {
@@ -81,7 +83,7 @@ pub fn run_mpv_plan(plan_args: &[String]) -> i32 {
     let Ok(python) = resolve_python_exe(&root, cfg!(debug_assertions)) else {
         return 1;
     };
-    let script = r#"import sys; sys.path.insert(0, sys.argv[1]); from mpv_direct import write_plan; write_plan(*sys.argv[2:])"#;
+    let script = r#"import sys; sys.path.insert(0, sys.argv[1]); from frelio.mpv_direct import write_plan; write_plan(*sys.argv[2:])"#;
     let status = Command::new(python)
         .creation_flags(CREATE_NO_WINDOW)
         .current_dir(&root)
@@ -432,7 +434,10 @@ mod tests {
         let repo = nested.parent().unwrap().parent().unwrap();
         assert_eq!(project_root(nested, false), nested);
         assert_eq!(project_root(nested, true), repo);
-        assert_eq!(bridge_script(repo).unwrap(), repo.join("desktop_bridge.py"));
+        assert_eq!(
+            bridge_script(repo).unwrap(),
+            repo.join("frelio/desktop_bridge.py")
+        );
     }
 
     #[test]
@@ -440,12 +445,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("Frelio 测试 {}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let bridge = bridge_script(&dir).unwrap_err();
-        let script = dir.join("desktop_bridge.py");
+        let script = dir.join("frelio/desktop_bridge.py");
+        std::fs::create_dir(dir.join("frelio")).unwrap();
         std::fs::write(&script, "").unwrap();
         let rules = bridge_script(&dir).unwrap_err();
         let python = resolve_python_exe(&dir, false).unwrap_err();
         let fallback = resolve_python_exe(&dir, true).unwrap();
         std::fs::remove_file(&script).unwrap();
+        std::fs::remove_dir(dir.join("frelio")).unwrap();
         std::fs::remove_dir(&dir).unwrap();
 
         assert!(bridge.contains(&script.display().to_string()));

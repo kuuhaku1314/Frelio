@@ -5,9 +5,9 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-import desktop_bridge
-from potplayer import config
-from engine import FACTORY_RULES
+from frelio import desktop_bridge
+from frelio import config
+from frelio.engine import FACTORY_RULES
 
 
 class DesktopBridgeTest(unittest.TestCase):
@@ -31,6 +31,38 @@ class DesktopBridgeTest(unittest.TestCase):
 
         state = desktop_bridge.BridgeState()
         return state, rules_file, settings_file
+
+    def test_vulkan_driver_failure_is_isolated(self):
+        import subprocess
+        for error in (subprocess.TimeoutExpired("probe", 4), subprocess.CalledProcessError(1, "probe")):
+            with (self.subTest(error=error), patch.object(desktop_bridge, "rifecpp_file_issue", return_value=""),
+                  patch.object(desktop_bridge.subprocess, "run", side_effect=error) as run):
+                result = desktop_bridge._probe_vulkan()
+                self.assertFalse(result["ready"])
+                self.assertIn("Vulkan", result["issue"])
+                self.assertLessEqual(run.call_args.kwargs["timeout"], 5)
+
+    def test_pending_vulkan_does_not_block_bootstrap(self):
+        from threading import Event
+        from time import sleep
+        release = Event()
+
+        def detect():
+            release.wait(5)
+            return {"label": "GPU", "issue": "", "ready": True}
+        with (TemporaryDirectory() as tmp, patch.object(desktop_bridge, "_probe_vulkan", side_effect=detect) as probe):
+            state, _, _ = self._make_state(Path(tmp))
+            try:
+                self.assertTrue(state.bootstrap()["hardware"]["backends"]["rifecpp"]["pending"])
+                self.assertTrue(state.poll_telemetry()["rifecpp"]["pending"])
+            finally:
+                release.set()
+            for _ in range(100):
+                if not state._vulkan_state().get("pending"):
+                    break
+                sleep(0.01)
+            self.assertTrue(state.poll_telemetry()["rifecpp"]["ready"])
+            probe.assert_called_once()
 
     def test_bootstrap_and_save_rules_atomic_with_external_change_guard(self):
         with TemporaryDirectory() as tmp:

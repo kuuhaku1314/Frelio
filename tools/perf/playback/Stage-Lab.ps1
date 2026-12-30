@@ -20,9 +20,9 @@ if (!$Baseline) {
     $Bridge = (Resolve-Path -LiteralPath $Bridge).Path
 }
 if (Test-Path -LiteralPath $Destination) {throw "Use a fresh destination. $Destination already exists."}
-$required = @("$Stock/Frelio.exe","$Stock/rules.json","$Stock/runtime/vapoursynth/python.exe",
+$required = @("$Stock/Frelio.exe","$Stock/config/rules.json","$Stock/runtime/vapoursynth/python.exe",
                   "$Player/PotPlayerMini64.exe","$Player/PotPlayer64.dll",
-                  "$Pair/MpcVideoRenderer64.ax")
+                  "$Pair/FrelioVideoRenderer64.ax")
 if (!$Baseline) {
     $required += @("$Pair/frelio_vapoursynth_filter_64.ax",
                   "$Inference/aji.dll","$Inference/aji_cuda.dll","$Bridge/frelio_libaji.dll")
@@ -33,7 +33,7 @@ foreach ($path in $required) {
 $dst = (New-Item -ItemType Directory -Path $Destination).FullName
 if ($dst.StartsWith($Stock + '\',[StringComparison]::OrdinalIgnoreCase)) {throw 'The output must be outside the original package.'}
 # Only copy the clean distribution. Never copy user state, history or registry settings.
-foreach ($name in 'assets','docs','LICENSES','mpv','potplayer','runtime','data') {
+foreach ($name in 'assets','config','frelio','docs','LICENSES','mpv','potplayer','runtime','data') {
     Copy-Item -LiteralPath "$Stock/$name" -Destination "$dst/$name" -Recurse
 }
 Get-ChildItem -LiteralPath $Stock -File | Where-Object Extension -In '.exe','.md','.py','.json','' | Copy-Item -Destination $dst
@@ -46,7 +46,7 @@ $null = New-Item -ItemType Directory -Path "$dst/lab-player","$dst/renderer"
 Get-ChildItem -LiteralPath $Player -File | Where-Object {
     $_.Name -eq 'PotPlayerMini64.exe' -or $_.Extension -eq '.dll'
 } | Copy-Item -Destination "$dst/lab-player"
-Copy-Item -LiteralPath "$Pair/MpcVideoRenderer64.ax" -Destination "$dst/renderer"
+Copy-Item -LiteralPath "$Pair/FrelioVideoRenderer64.ax" -Destination "$dst/renderer"
 if ($Baseline) {
     Set-Content -LiteralPath "$dst/stock-mode" -Value 'Use original binaries without experimental flags' -Encoding ASCII
 } else {

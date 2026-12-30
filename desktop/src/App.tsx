@@ -127,7 +127,16 @@ export function App() {
     const tick = async () => {
       try {
         const next = await pollTelemetry();
-        if (active) setTelemetry(next);
+        if (!active) return;
+        setTelemetry(next);
+        const vk = next.rifecpp;
+        if (vk && !vk.pending && boot.hardware.backends.rifecpp?.pending) {
+          setBoot((prev) => {
+            if (!prev) return prev;
+            const backends = { ...prev.hardware.backends, rifecpp: vk };
+            return { ...prev, hardware: { ...prev.hardware, backends } };
+          });
+        }
       } catch {
         // silent retry next tick
       } finally {

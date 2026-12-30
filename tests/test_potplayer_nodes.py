@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from policy import DEFAULTS
+from frelio.policy import DEFAULTS
 
 try:
     import vapoursynth as vs
@@ -35,9 +35,68 @@ class PotPlayerNodeTest(unittest.TestCase):
             self.assertEqual(fixed.width, 94)
             self.assertFalse(status["disconnect"])
 
+    def test_surface_version_mismatch_keeps_native_interpolation_on_normal_delivery(self):
+        from frelio.engine import FACTORY_RULES, CudaDevice
+        from frelio.policy import Policy
+        from potplayer import pipeline, telemetry
+
+        lock = json.loads((FACTORY_RULES.parent / "dependencies.lock.json").read_text(encoding="utf8"))
+        self.assertEqual(pipeline.SURFACE_ABI, lock["surfaceAbi"])
+        doc = Policy(FACTORY_RULES).document
+        doc["pipelines"] = [{"id": "watch", "nodes": [
+            {"node": "upscale", "model": "performance"}, {"node": "rife", "factor": 2}]}]
+        clip = vs.core.std.BlankClip(width=96, height=64, format=vs.YUV420P8, fpsnum=24, fpsden=1)
+        runner = pipeline.Runner(doc, Path("."), {**DEFAULTS, "gpu_delivery": True}, packed=8)
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(pipeline, "STATE", Path(tmp)),
+              patch.object(pipeline, "cuda_device", return_value=CudaDevice("test", (8, 9))),
+              patch.object(pipeline, "backend_issue", return_value=""),
+              patch.object(pipeline, "model_path", return_value=Path(__file__)),
+              patch.object(runner, "native_plugin") as plugin):
+            bridge = plugin.return_value
+            scaled = clip.std.BlankClip(width=192, height=128)
+            for version in (pipeline.SURFACE_ABI, 0, pipeline.SURFACE_ABI + 1, AttributeError()):
+                with self.subTest(version=version):
+                    bridge.reset_mock()
+                    bridge.Native.side_effect = [scaled, scaled.std.AssumeFPS(fpsnum=48, fpsden=1)]
+                    bridge.SurfaceVersion.side_effect = [version]
+                    output, status = runner.build(clip, 60)
+                    self.assertEqual(output.fps, 48)
+                    stage = status["stages"][-1]
+                    matching = version == pipeline.SURFACE_ABI
+                    bridge.SurfaceVersion.assert_called_once()
+                    self.assertEqual("share_output" in bridge.Native.call_args_list[0].kwargs, matching)
+                    self.assertEqual("packed" in bridge.Native.call_args.kwargs, matching)
+                    self.assertEqual("terminal_depth" in stage, matching)
+                    if not matching:
+                        self.assertIn("接口版本不匹配", telemetry._delivery_note(status, [stage]))
+
+    def test_old_filter_missing_abi_never_requests_packed_output(self):
+        import os
+        import runpy
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from potplayer import pipeline, display
+
+        # Keep a real .vpy entry point but replace its graph and status writer.
+        for enabled in (True, False):
+            stage = {"gpu_delivery": enabled}
+            result = SimpleNamespace(set_output=Mock())
+            fake = Mock(return_value=(result, {"stages": [stage], "source_radius": 1, "disconnect": False}))
+            api = dict(vars(pipeline), run=fake)
+            with (self.subTest(enabled=enabled), patch.dict(os.environ, FRELIO_PACKED="5"),
+                  patch.object(display, "current_display", return_value=(60, "test")),
+                  patch("frelio.engine.atomic_text"), tempfile.TemporaryDirectory() as tmp,
+                  patch.object(runpy, "run_path", return_value={**api, "STATE": Path(tmp)})):
+                path = Path(pipeline.__file__).with_name("frelio.vpy")
+                env = {"__file__": str(path), "VpsFilterSource": object(), "VpsFilterPackedDepth": 8}
+                exec(compile(path.read_text(encoding="utf8"), str(path), "exec"), env)
+                self.assertEqual(fake.call_args.kwargs["packed"], 0)
+                self.assertEqual(env["VpsFilterPackedOutput"], 0)
+                self.assertEqual("delivery_issue" in stage, enabled)
+
     def test_native_preparation_failures_preserve_following_nodes(self):
-        from engine import FACTORY_RULES, CudaDevice
-        from policy import Policy
+        from frelio.engine import FACTORY_RULES, CudaDevice
+        from frelio.policy import Policy
         from potplayer import pipeline
 
         doc = Policy(FACTORY_RULES).document
@@ -159,6 +218,12 @@ class PotPlayerNodeTest(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "win32", "Requires Windows filter registration API")
 class PotPlayerStatusTest(unittest.TestCase):
+    def test_renderer_present_without_private_interface(self):
+        from potplayer import telemetry
+        hint = telemetry._delivery_note({"downstream": "Frelio Video Renderer"}, [{"gpu_delivery": True}])
+        self.assertIn("同一版本", hint)
+        self.assertIn("D3D11", hint)
+
     def test_invalid_snapshot_does_not_interrupt_later_reads(self):
         from potplayer import telemetry
 

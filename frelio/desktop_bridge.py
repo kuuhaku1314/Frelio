@@ -7,7 +7,7 @@ portable userdata handling 100% aligned with the existing Python engine.
 from pathlib import Path
 import sys
 
-_ROOT = str(Path(__file__).resolve().parent)
+_ROOT = str(Path(__file__).resolve().parents[1])
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
@@ -15,16 +15,17 @@ import copy
 import ctypes
 from functools import lru_cache
 import json
+import subprocess
+import threading
 import uuid
 
-from engine import (
+from frelio.engine import (
     AJI_LIBRARIES,
     ASSETS,
     BACKEND_LABELS,
     DATA,
     FACTORY_RULES,
     INFERENCE,
-    RIFECPP,
     ROOT,
     USERDATA,
     USER_MODELS,
@@ -34,10 +35,10 @@ from engine import (
     cuda_devices,
     cuda_driver_api,
     model_path,
-    vulkan_devices,
+    rifecpp_file_issue,
 )
-from mpv_direct import read_snapshot as read_mpv_snapshot
-from policy import (
+from frelio.mpv_direct import read_snapshot as read_mpv_snapshot
+from frelio.policy import (
     DEFAULTS,
     DEFAULT_REPAIR_MODELS,
     DEFAULT_TARGET_FPS,
@@ -65,9 +66,9 @@ from policy import (
     Policy,
     registered_filename,
 )
-from potplayer.config import SETTINGS_FILE, UNIFIED_CONFIG as RULES, config_path, read_settings
+from frelio.config import SETTINGS_FILE, UNIFIED_CONFIG as RULES, config_path, read_settings
 from potplayer.setup import change_system_filter_registration, filter_status, renderer_status
-from potplayer.telemetry import read_snapshot as read_potplayer_snapshot
+from potplayer.telemetry import VulkanSession, read_snapshot as read_potplayer_snapshot
 
 
 @lru_cache(maxsize=1)
@@ -108,6 +109,29 @@ def _aji_image_issue():
     return ""
 
 
+def _probe_vulkan():
+    """Keep Vulkan driver startup, faults and DLL handles out of the desktop bridge."""
+    issue = rifecpp_file_issue()
+    if not issue:
+        try:
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", str(ROOT / "frelio" / "engine.py"), "--probe-vulkan"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=4, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            names, issue = json.loads(result.stdout)
+            if not isinstance(issue, str) or not isinstance(names, list):
+                raise ValueError
+            if not issue and names:
+                return {"ready": True, "issue": "", "label": " · ".join(names)}
+            issue = issue or "没有可用的 Vulkan 显卡"
+        except subprocess.TimeoutExpired:
+            issue = "Vulkan 设备检测超时，请检查显卡驱动"
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+            issue = "Vulkan 设备检测失败，请检查显卡驱动和运行库"
+    return {"ready": False, "issue": issue, "label": issue}
+
+
 class BridgeState:
     """In-memory config state with external-modification protection."""
 
@@ -117,7 +141,18 @@ class BridgeState:
         self.saved_rules = b""
         self.personal_models = {}
         self.settings = {}
+        self.vk_session = VulkanSession()
+        self.vk_backend = None
         self._load_initial()
+
+    def _detect_vulkan(self):
+        self.vk_backend = _probe_vulkan()
+
+    def _vulkan_state(self):
+        if self.vk_backend is None:
+            self.vk_backend = {"ready": False, "issue": "", "label": "正在检测", "pending": True}
+            threading.Thread(target=self._detect_vulkan, daemon=True).start()
+        return self.vk_backend
 
     def _load_initial(self):
         try:
@@ -153,14 +188,12 @@ class BridgeState:
     def _hardware_info(self):
         devices = cuda_devices()
         backends = {}
-        for kind in ("animejanai", "vfg", "vsr", "vsr_streaming", "rifecpp"):
+        for kind in ("animejanai", "vfg", "vsr", "vsr_streaming"):
             issue = backend_issue(kind)
             if kind == "animejanai" and not issue:
                 issue = _aji_image_issue()
             ready_text = "基础检查通过"
-            if kind == "rifecpp" and not issue:
-                ready_text = " · ".join(vulkan_devices(RIFECPP)[0])
-            elif not issue and len(devices) > 1 and (dev := cuda_device(kind)):
+            if not issue and len(devices) > 1 and (dev := cuda_device(kind)):
                 ready_text += f" · {dev.name}"
             backends[kind] = {
                 "ready": not bool(issue),
@@ -174,7 +207,7 @@ class BridgeState:
                 {"name": d.name, "capability": [d.capability[0], d.capability[1]], "ordinal": d.ordinal}
                 for d in devices
             ],
-            "backends": backends,
+            "backends": {**backends, "rifecpp": self._vulkan_state()},
         }
 
     def _performance_data(self):
@@ -213,7 +246,7 @@ class BridgeState:
 
     def bootstrap(self):
         ready, note = filter_status()
-        pot = read_potplayer_snapshot()
+        pot = read_potplayer_snapshot(self.vk_session)
         mpv = read_mpv_snapshot()
         return {
             "doc": self.doc,
@@ -263,11 +296,12 @@ class BridgeState:
         }
 
     def poll_telemetry(self):
-        pot = read_potplayer_snapshot()
+        pot = read_potplayer_snapshot(self.vk_session)
         mpv = read_mpv_snapshot()
         return {
             "potplayer": pot,
             "mpv": mpv,
+            "rifecpp": self._vulkan_state(),
             "filter_ready": pot.get("filter_ready", False),
             "filter_note": pot.get("filter_note", ""),
             "renderer": renderer_status(),
@@ -357,7 +391,7 @@ class BridgeState:
             return {"ok": False, "error": str(err)}
 
     def get_diagnostics(self):
-        pot = read_potplayer_snapshot()
+        pot = read_potplayer_snapshot(self.vk_session)
         mpv = read_mpv_snapshot()
         ready, note = filter_status()
         lines = [f"外部滤镜状态: {note}（就绪: {ready}）"]
@@ -383,7 +417,8 @@ class BridgeState:
         if pot.get("libaji_log"):
             lines.append(f"\n=== PotPlayer 原生 CUDA 日志 ===\n{pot['libaji_log']}")
         if pot.get("rifecpp_log"):
-            lines.append(f"\n=== PotPlayer RIFE Vulkan 日志 ===\n{pot['rifecpp_log']}")
+            label = "当前播放" if pot.get("running") else "上次播放"
+            lines.append(f"\n=== PotPlayer RIFE Vulkan 日志（{label}）===\n{pot['rifecpp_log']}")
         if pot.get("raw_status"):
             lines.append(
                 "\n=== Frelio 滤镜状态快照 (data/potplayer/status.json) ===\n"

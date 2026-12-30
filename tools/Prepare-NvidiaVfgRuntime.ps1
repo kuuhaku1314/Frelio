@@ -1,19 +1,22 @@
+#Requires -Version 7.0
 param(
     [string]$Wheel,
     [string]$CudaSdk = $env:CUDA_PATH
 )
 
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 $project = Split-Path $PSScriptRoot -Parent
+$pin = (Get-Content -LiteralPath "$project/config/dependencies.lock.json" -Raw | ConvertFrom-Json).vfx
 $cache = Join-Path $project 'build/third-party/nvidia-vfg'
 if (-not $Wheel) {
-    $Wheel = Join-Path $cache 'nvidia_vfx-0.2.0.0-cp312-abi3-win_amd64.whl'
+    $Wheel = Join-Path $cache $pin.wheel
 }
 if (-not (Test-Path -LiteralPath $Wheel -PathType Leaf)) {
     throw "NVIDIA VFX wheel missing at $Wheel. See docs/BUILD.md for the official download."
 }
 $wheelFile = (Resolve-Path -LiteralPath $Wheel).Path
-if ((Get-FileHash -LiteralPath $wheelFile -Algorithm SHA256).Hash -ne 'CEBAA12411F7E22B39293205C5C4D07B8073D14CA1E0E7727EE4375207A36445') {
+if ((Get-FileHash -LiteralPath $wheelFile -Algorithm SHA256).Hash -ne $pin.sha256) {
     throw 'Use the official NVIDIA nvidia_vfx-0.2.0.0-cp312-abi3-win_amd64.whl.'
 }
 if (-not $CudaSdk -or -not (Test-Path -LiteralPath (Join-Path $CudaSdk 'bin/nvcc.exe'))) {
@@ -31,10 +34,9 @@ $kernel = Join-Path $output 'frelio-vfg-color.fatbin'
 $architectures = foreach ($sm in '75', '80', '86', '89', '120') {
     "--generate-code=arch=compute_$sm,code=sm_$sm"
 }
-& (Join-Path $CudaSdk 'bin/nvcc.exe') --fatbin @architectures -o $kernel (Join-Path $project 'potplayer/vfg_color.cu')
+& (Join-Path $CudaSdk 'bin/nvcc.exe') --fatbin @architectures -o $kernel (Join-Path $project 'native/nvidia/vfg_color.cu')
 if ($LASTEXITCODE -ne 0) { throw 'Building the NVIDIA VFG color conversion kernels failed.' }
 
-Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archive = [IO.Compression.ZipFile]::OpenRead($wheelFile)
 try {
     $libs = @('cudart64_12.dll', 'NVCVImage.dll', 'nvngxruntime.dll', 'nvVFXVideoFrameGeneration.dll',

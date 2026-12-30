@@ -9,8 +9,8 @@ import unittest
 from fractions import Fraction
 from unittest.mock import patch
 
-import engine
-from policy import DEFAULTS, FACTORY_RULES, Policy, nodes_for_player, select_pipeline
+from frelio import engine
+from frelio.policy import DEFAULTS, FACTORY_RULES, Policy, nodes_for_player, select_pipeline
 
 try:
     import vapoursynth as vs
@@ -34,7 +34,7 @@ class RifeCppPolicyTest(unittest.TestCase):
             ("mpv", 24, {"vfg", "animejanai"}, None), ("potplayer", 24, {"vfg", "animejanai", "rifecpp"}, None),
         ):
             with (self.subTest(player=player, fps=fps, missing=missing),
-                  patch("policy.backend_issue", side_effect=lambda kind: "不可用" if kind in missing else "")):
+                  patch("frelio.policy.backend_issue", side_effect=lambda kind: "不可用" if kind in missing else "")):
                 pipe, _ = select_pipeline(self.policy.document, player=player, fps=fps, **source)
                 self.assertEqual(pipe and pipe["id"], profile)
 
@@ -87,6 +87,44 @@ class RifeCppStatusTest(unittest.TestCase):
         self.assertIn("跳过 3", limited["stages"][0]["display_title"])
         self.assertEqual(limited["output_state"], "target")
 
+    def test_invalid_live_metrics_do_not_confirm_the_backend(self):
+        fields = dict(new_frames=True, level="720/3", mean_ms=1.5, device="GPU")
+        for key, value in (("mean_ms", True), ("left_out", True), ("level", 2),
+                           ("processor", "false"), ("device", ""), ("mean_ms", float("inf"))):
+            with self.subTest(key=key):
+                status = self.snapshot(json.dumps({**fields, key: value}))
+                self.assertEqual(status["output_state"], "target")
+
+    def test_last_log_only_belongs_to_the_same_potplayer_graph(self):
+        from potplayer import telemetry
+        session = telemetry.VulkanSession()
+        live = json.dumps(dict(new_frames=True, level="720/3", mean_ms=2, device="GPU", left_out=4))
+        stream = {"width": 1920, "height": 1080, "fps": 24}
+        stage = dict(node="rifecpp", log="first.txt", input=stream, output=stream)
+        raw = dict(pid=21, profile="watch", stages=[stage], input=stream, output=stream)
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(telemetry, "STATE_DIR", Path(tmp)),
+              patch.object(telemetry, "STATUS_FILE", Path(tmp) / "status.json"),
+              patch.object(telemetry, "filter_status", return_value=(True, "")),
+              patch.object(telemetry, "is_potplayer_alive", return_value=True)):
+            log = Path(tmp) / "logs" / stage["log"]
+            log.parent.mkdir()
+            telemetry.STATUS_FILE.write_text(json.dumps(raw))
+            log.write_text(live)
+            self.assertTrue(telemetry.read_snapshot(session)["running"])
+            log.write_text("{")
+            self.assertTrue(telemetry.read_snapshot(session)["running"])
+            log.unlink()
+            ended = telemetry.read_snapshot(session)
+            self.assertFalse(ended["running"])
+            self.assertTrue(ended["rifecpp_ended"])
+            self.assertEqual(ended["rifecpp_log"], live)
+            stage["log"] = "second.txt"
+            telemetry.STATUS_FILE.write_text(json.dumps(raw))
+            preparing = telemetry.read_snapshot(session)
+            self.assertTrue(preparing["running"])
+            self.assertFalse(preparing["rifecpp_log"])
+
     def test_page_tells_why_new_frames_have_stopped(self):
         failed = self.snapshot('{"new_frames": false, "error": "device lost"}')
         self.assertEqual((failed["backend_summary"], failed["output_state"]), ("增强处理失败", "unconfirmed"))
@@ -115,6 +153,35 @@ class RifeCppPlaybackTest(unittest.TestCase):
             out, status = self.build(clip, {"node": "crop", "left": 2})
         self.assertEqual((out.width, out.fps), (94, clip.fps))
         self.assertIn("rifecpp.dll", status["stages"][0]["error"])
+
+    @unittest.skipUnless(PLUGIN.is_file(), "Requires the rife.cpp plugin")
+    def test_missing_retime_bridge_cannot_advertise_interpolated_rate(self):
+        src = vs.core.std.BlankClip(width=96, height=64, format=vs.YUV420P8, fpsnum=24, fpsden=1)
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(engine, "DATA", Path(tmp)),
+              patch.object(engine, "RIFECPP", PLUGIN), patch.object(engine, "vulkan_devices") as devices):
+            for probe in (True, False):
+                out, status = self.build(src, probe=probe, target_fps=60)
+                self.assertEqual(out.fps, src.fps)
+                self.assertIn("frelio_libaji.dll", status["stages"][0]["error"])
+            devices.assert_not_called()
+
+    @unittest.skipUnless(HAS_RUNTIME, "Requires rife.cpp and the Frelio bridge")
+    def test_directshow_long_stream_without_cuda(self):
+        from potplayer import pipeline
+        length = 10_810_800
+        src = vs.core.std.BlankClip(width=256, height=128, format=vs.YUV420P8, length=length,
+                                   fpsnum=10_000_000, fpsden=417083)
+        with (tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp,
+              patch.object(pipeline, "STATE", Path(tmp)), patch.object(engine, "RIFECPP", PLUGIN),
+              patch.object(engine, "cuda_devices", return_value=()),
+              patch.object(pipeline, "cuda_device", return_value=None)):
+            out, status = self.build(src, target_fps=120)
+            self.assertNotIn("error", status["stages"][0])
+            self.assertGreater(out.fps.numerator, 2**31)
+            ratio = out.fps / src.fps
+            self.assertEqual(out.num_frames, -(-length * ratio.numerator // ratio.denominator))
+            with out.get_frame(22) as f:
+                self.assertAlmostEqual(f.props["_DurationNum"] / f.props["_DurationDen"], 1/120, delta=1e-7)
 
     def test_no_vulkan_device_is_not_ready(self):
         with patch.object(engine, "rifecpp_plugin") as plugin:

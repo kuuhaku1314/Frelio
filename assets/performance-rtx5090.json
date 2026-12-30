@@ -1,7 +1,7 @@
 {
-  "conditions": "v0.4.0 · RTX 5090 · 驱动 621.47 · 多架构 CUDA",
+  "conditions": "RTX 5090 · 多架构 CUDA",
   "scheduling": {
-    "conditions": "v0.4.0 · RTX 5090 · 驱动 621.47 · 150 Hz",
+    "conditions": "RTX 5090 · 150 Hz",
     "summary": "1080p → 4K 120 fps · PotPlayer 实播",
     "note": "使用 FVR 显存直通，静帧复用开启。全屏实播预热 4 秒，每组测两轮，每轮 12 秒。按渲染器的绘制和丢弃计数统计，GPU 负载取整卡平均值。",
     "groups": [
@@ -28,7 +28,7 @@
     ]
   },
   "playback": {
-    "conditions": "v0.4.0 · RTX 5090 · 驱动 621.47 · 150 Hz",
+    "conditions": "RTX 5090 · 150 Hz",
     "summary": "1080p → 4K 60 fps · PotPlayer 实播",
     "note": "使用 FVR 显存直通，静帧复用开启。预热 4 秒后取 12 秒，帧率与丢帧取自渲染器。",
     "groups": [
@@ -59,7 +59,7 @@
     ]
   },
   "native4k": {
-    "conditions": "v0.4.0 · RTX 5090 · 驱动 621.47 · 150 Hz",
+    "conditions": "RTX 5090 · 150 Hz",
     "summary": "原生 4K24 → 4K · PotPlayer 实播",
     "note": "UVG Jockey · 3840×2160 · 8-bit。使用 FVR 直连，只插帧。每项预热 4 秒后测 12 秒。",
     "groups": [
@@ -128,7 +128,7 @@
         ]
       }
     ],
-    "conditions": "v0.4.0 · RTX 5090 · 驱动 621.47 · 8-bit SDR · 普通帧交付",
+    "conditions": "RTX 5090 · 8-bit SDR · 普通帧交付",
     "summary": "滤镜吞吐参考 · 不限速，未经过播放器渲染"
   },
   "models": {
@@ -188,7 +188,7 @@
         ]
       }
     ],
-    "conditions": "v0.4.0 · RTX 5090 · 驱动 621.47 · 8-bit SDR · 普通帧交付",
+    "conditions": "RTX 5090 · 8-bit SDR · 普通帧交付",
     "summary": "滤镜吞吐参考 · 不限速，未经过播放器渲染"
   }
 }

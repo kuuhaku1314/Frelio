@@ -3,7 +3,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-import engine
+from frelio import engine
 
 
 class VsrHardwareTests(unittest.TestCase):

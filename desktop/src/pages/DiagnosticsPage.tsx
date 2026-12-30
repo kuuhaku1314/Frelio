@@ -21,7 +21,7 @@ export function DiagnosticsPage({
         <div>
           <h1 className="text-[20px] font-semibold tracking-tight text-[#F4F4F5]">诊断</h1>
           <p className="mt-0.5 text-[12.5px] text-[#7E7E86]">
-            CUDA 运行库、原生滤镜日志与实时状态快照
+            运行库、滤镜日志与实时状态快照
           </p>
         </div>
 

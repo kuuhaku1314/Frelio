@@ -6,9 +6,9 @@ import math
 from pathlib import Path
 import re
 
-from animejanai import native_kernels
-from engine import DATA
-from policy import VSR_NODE_LABELS, VSR_SOURCE_LABELS
+from frelio.animejanai import native_kernels
+from frelio.engine import DATA
+from frelio.policy import VSR_NODE_LABELS, VSR_SOURCE_LABELS
 from potplayer.setup import RENDERER_CLSID, filter_status, is_potplayer_alive
 
 
@@ -44,6 +44,8 @@ def _renderer_info(raw, stages):
 
 
 def _delivery_note(raw, stages):
+    if stages and stages[-1].get("delivery_issue"):
+        return stages[-1]["delivery_issue"]
     if stages and stages[-1].get("terminal_depth") and stages[-1].get("delivery") == "cpu":
         return "已协商直连，当前使用 CPU 回传。请检查可用显存和渲染队列。"
     if not stages or not stages[-1].get("gpu_delivery") or stages[-1].get("terminal_depth"):
@@ -55,7 +57,7 @@ def _delivery_note(raw, stages):
     if "frelio video renderer" in downstream.lower():
         if subtype not in ("NV12", "P010", "unknown"):
             return f"普通交付 · 下游协商格式为 {subtype}。GPU 直连支持 NV12 和 P010。"
-        return "普通交付 · 未协商到 GPU 直连。请检查渲染器的 D3D11 设置。"
+        return "普通交付 · 未协商到 GPU 直连。请检查 D3D11 设置，并确认滤镜与渲染器来自同一版本。"
     return ""
 
 
@@ -82,8 +84,9 @@ def _rifecpp_state(log):
         if live["new_frames"] is False:
             return "unavailable", "失败", "", str(live.get("error") or "未生成新帧")
         ms, skipped = live["mean_ms"], live.get("left_out", 0)
-        if (live["new_frames"] is not True or not math.isfinite(ms) or ms < 0
-                or type(skipped) is not int or skipped < 0 or not isinstance(live["device"], str)):
+        if (live["new_frames"] is not True or type(ms) not in (int, float) or not math.isfinite(ms) or ms < 0
+                or type(skipped) is not int or skipped < 0 or type(live.get("processor", False)) is not bool
+                or not all(isinstance(live[key], str) and live[key].strip() for key in ("device", "level"))):
             raise ValueError
         state = "cpu" if live.get("processor") else "vulkan"
         note = f"{live['level']} · {ms:.1f} ms"
@@ -121,7 +124,30 @@ def _vsr_state(entry, log):
     return ("warming" if fallback else "pending"), ""
 
 
-def read_snapshot():
+class VulkanSession:
+    """Keep the latest valid status for diagnostics, scoped to one playback graph."""
+
+    def __init__(self):
+        self.key = self.last = None
+
+    def observe(self, snapshot):
+        stage = next((s for s in snapshot["stages"] if s.get("node") == "rifecpp" and s.get("log")), None)
+        name = stage["log"] if stage else None
+        key = (snapshot["pid"], name)
+        if key != self.key:
+            self.key, self.last = key, None
+        if not stage or not isinstance(name, str) or Path(name).name != name:
+            return
+        if snapshot.get("rifecpp_log") and stage.get("state") != "pending":
+            self.last = snapshot["rifecpp_log"]
+        elif self.last and not snapshot.get("rifecpp_log") and not (STATE_DIR / "logs" / name).exists():
+            # rife.cpp removes the file when its graph is destroyed. PotPlayer can stay open.
+            snapshot.update(running=False, backend_summary="上次播放已结束", backend_tone="muted",
+                            rifecpp_log=self.last, rifecpp_ended=True)
+            stage.update(state="ended", display_title="RIFE Vulkan · 已结束")
+
+
+def read_snapshot(vulkan_session=None):
     """Return a structured status snapshot directly from Frelio's filter outputs."""
     ready, ready_note = filter_status()
     snapshot = {
@@ -152,6 +178,8 @@ def read_snapshot():
         stat = STATUS_FILE.stat()
         raw = json.loads(STATUS_FILE.read_text(encoding="utf-8-sig"))
         snapshot.update(_playback_status(raw, stat.st_mtime))
+        if vulkan_session is not None:
+            vulkan_session.observe(snapshot)
     except FileNotFoundError:
         pass
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError) as error:

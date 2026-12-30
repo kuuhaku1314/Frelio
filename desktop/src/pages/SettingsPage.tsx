@@ -53,10 +53,12 @@ export function SettingsPage({
   const gpuText =
     hardware.devices.length > 0
       ? hardware.devices.map((d) => d.name).join("  ·  ")
-      : "未检测到 NVIDIA CUDA 设备";
+      : hardware.backends.rifecpp?.ready || hardware.backends.rifecpp?.pending
+        ? hardware.backends.rifecpp.label
+        : "未检测到可用设备";
 
   const backendRows: Array<{ key: string; title: string }> = [
-    { key: "animejanai", title: "RIFE / AnimeJaNai" },
+    { key: "animejanai", title: "RIFE CUDA / AnimeJaNai" },
     { key: "vfg", title: "NVIDIA VFG" },
     { key: "vsr", title: "NVIDIA VSR" },
     { key: "rifecpp", title: "RIFE Vulkan" },
@@ -96,7 +98,9 @@ export function SettingsPage({
             return (
               <div key={key} className="flex items-center justify-between gap-4 px-5 py-3.5">
                 <span className="shrink-0 text-[13px] text-[#E4E4E7]">{title}</span>
-                {ready ? (
+                {st?.pending ? (
+                  <span className="text-xs text-[#B4B4BC]">{st.label}</span>
+                ) : ready ? (
                   <Badge tone="emerald">
                     <CheckCircle2 size={12} /> {st.label}
                   </Badge>
@@ -148,7 +152,7 @@ export function SettingsPage({
             <div>
               <div className="text-[13px] font-medium text-[#ECECEC]">重复帧复用</div>
               <div className="mt-0.5 text-[12px] text-[#84848C]">
-                PotPlayer 的 RIFE、VFG、VSR 和单帧修复可复用完全相同的画面。独立 AnimeJaNai 超分还可复用近似静帧。重新打开视频后生效。
+                PotPlayer 的 RIFE CUDA、VFG、VSR 和单帧修复可复用完全相同的画面。独立 AnimeJaNai 超分还可复用近似静帧。重新打开视频后生效。
               </div>
             </div>
             <Switch
@@ -211,7 +215,7 @@ export function SettingsPage({
               <div>
                 <div className="text-[13px] font-medium text-[#ECECEC]">GPU 直连与调度 · 实验</div>
                 <div className="mt-0.5 text-[12px] text-[#84848C]">
-                  仅用于 Frelio Video Renderer。插帧放在最后时，优先通过显存交付画面。高帧率 VFG 可能占用更多显存。重新打开视频后生效。
+                  仅用于 Frelio Video Renderer。RIFE CUDA 或 VFG 放在最后时，优先通过显存交付画面。高帧率 VFG 可能占用更多显存。重新打开视频后生效。
                 </div>
               </div>
               <Switch checked={settings.gpu_delivery} onChange={(val) => onUpdateSetting("gpu_delivery", val)} />

@@ -4,10 +4,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from animejanai import native_kernels, render_slots
-from engine import DATA, FACTORY_RULES, RIFE, backend_issue, model_path
-from policy import DEFAULTS, Policy
-from potplayer import config, telemetry
+from frelio.animejanai import native_kernels, render_slots
+from frelio.engine import DATA, FACTORY_RULES, RIFE, backend_issue, model_path
+from frelio.policy import DEFAULTS, Policy
+from frelio import config
+from potplayer import telemetry
 
 try:
     import vapoursynth as vs

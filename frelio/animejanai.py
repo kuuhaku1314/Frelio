@@ -4,7 +4,7 @@ from collections import Counter
 from pathlib import Path
 import re
 
-from policy import MAX_SLOT_MODELS, MODEL_NODES, rife_filename
+from frelio.policy import MAX_SLOT_MODELS, MODEL_NODES, rife_filename
 
 
 def native_groups(stages):

@@ -1,71 +1,80 @@
 # 从源码构建
 
-构建目标为 Windows x64。桌面端采用 Tauri 2（Rust + React / Tailwind CSS），需要安装 Rust 工具链与 Node.js（20+），并准备随包的便携版 Python / VapourSynth 运行时。在仓库根目录运行以下命令：
+在 Windows x64 上使用 PowerShell 7，从 Frelio 根目录执行命令。日常使用只需解压完整发行包，参阅 [使用指南](GUIDE.md)。构建脚本不会替你注册滤镜。
 
-```powershell
-./Build.ps1
-```
+## 项目布局
 
-`Build.ps1` 自动构建前端并编译单文件 `Frelio.exe` 放在仓库根目录。使用 `./Build.ps1 -StageOnly` 可将产物仅写到 `build/package/Frelio/`。
+| 目录 | 职责 |
+| --- | --- |
+| `desktop/` | Tauri、React 和 Rust 桌面端 |
+| `frelio/` | Python 后端、配置、规则与播放器控制 |
+| `config/` | 出厂规则和组件依赖清单 |
+| `potplayer/`、`mpv/` | 播放器入口与各自的执行逻辑 |
+| `native/bridge/`、`native/nvidia/`、`native/scheduling/` | VapourSynth 原生桥、NVIDIA 效果、显存交付及调度 |
+| `tests/`、`tools/perf/` | 自动测试和独立播放验证 |
+| `build/`、`runtime/`、`data/`、`userdata/` | 本地构建、运行资源、会话文件与个人配置，均不随源码提交 |
 
-## PotPlayer 滤镜
+默认打包会自动下载匹配的 DirectShow 与 CUDA 推理组件。只有在修改这些组件或从源码重建时，才需要把 [Frelio Video Renderer](https://github.com/kuuhaku1314/Frelio-VideoRenderer)、[Frelio VapourSynth Filter](https://github.com/kuuhaku1314/Frelio-VapourSynth-Filter) 和 [animejanai-inference](https://github.com/kuuhaku1314/animejanai-inference) 的工作树放在主仓旁边。以下命令适用于首次获取源码。
 
-- `tools/Build-LibAji.ps1` 需要 PATH 中的 64 位 MinGW-w64 `g++` 和 CUDA SDK。设置 `CUDA_PATH`，或传入 `-CudaSdk`。脚本下载并校验固定版本的 `aji.h`，产出 `data/potplayer/frelio_libaji.dll`。
-- `tools/Build-PotPlayerFilter.ps1` 需要 Git、Visual Studio 2022 C++ 构建工具、ATL 和 Windows SDK。脚本在 `build/third-party/` 获取固定的上游源码及 SimpleIni，应用仓库里的补丁，产出 `data/potplayer/external-filter/frelio_vapoursynth_filter_64.ax`。
-
-基础滤镜补丁位于 `potplayer/frelio-filter.patch`。滤镜使用独立的名称和类标识，从自身目录的 INI 加载脚本和 VapourSynth 运行库。它将 HDR 色彩标记和格式探测状态传给脚本，按节点所需的时间窗口保留相邻帧。在跳转、关闭或取帧失败时，滤镜会唤醒等待中的线程并处理已发出的回调。
-
-运行 Frelio，在设置中注册滤镜，然后在自备的 PotPlayer 里添加。开发时也可将一个便携版 PotPlayer 放在 `data/potplayer/player/`，准备好 `PotPlayerMini64.exe` 及同名 INI 后执行 `./tools/Start-PotPlayerLibAji.ps1 -Video "D:/videos/example.mp4"`。
-
-在仓库根目录运行 `python -m unittest discover -s tests`。DirectShow 测试使用临时副本加载编译好的 AX，检查片尾帧数、时间戳和格式变化，不修改系统注册。需要 64 位 LAV Filters、MinGW-w64、含 libx264 的 FFmpeg 和便携版 VapourSynth。缺少运行条件的测试会跳过。
-
-### 配套的 DirectShow 构建
-
-上述两个单独构建命令用于普通交付路径。发布打包脚本会单独编译包含 GPU 交付功能的桥接库、处理滤镜和 Frelio Video Renderer，保留原有工作区滤镜。它们需要 Git、MSVC v143、ATL、Windows SDK、CUDA Toolkit 12.9 或更高及带 VapourSynth 头文件的 Python。只构建这部分时可运行
-
-~~~powershell
-./tools/Build-LibAji.ps1 -Direct -Destination build/native/frelio-renderer
-./tools/perf/direct/Build.ps1 -Queue -Flip -Timing -Precise -Pulse -PrivateRenderer
+~~~text
+workspace/
+  Frelio/
+  Frelio-VideoRenderer/
+  Frelio-VapourSynth-Filter/
+  animejanai-inference/
 ~~~
 
-生成的两个 AX 与匹配源码位于命令输出的同一子目录。不要在正常打包时启用观察器或跟踪选项。[独立渲染器与隔离注册测试](https://github.com/kuuhaku1314/Frelio/blob/v0.4.2/tools/perf/direct/README.md)
+~~~powershell
+$lock = Get-Content ./config/dependencies.lock.json -Raw | ConvertFrom-Json -AsHashtable
+foreach ($component in $lock.components.Values) {
+    $dir = Join-Path .. $component.directory
+    git clone --branch frelio $component.repository $dir
+    git -C $dir switch --detach $component.commit
+}
+git -C ../Frelio-VideoRenderer submodule update --init --recursive
+~~~
 
-## 本地运行资源
+[依赖清单](../config/dependencies.lock.json) 记录上游基线、第三方资源摘要、显存交付接口版本和组件包名。只有同时设置了组件的 `url` 和 `sha256` 才启用预构建包。未指定预构建包时使用同级工作树，保留从上游基线到构建提交的 Git 历史。显式传入已构建目录时优先使用该目录。
 
-| 路径 | 内容 |
-| --- | --- |
-| `runtime/vapoursynth/` | 运行 `./tools/Prepare-VapourSynthRuntime.ps1` 下载并校验 64 位 Python 3.13.17 和 VapourSynth R82，旧运行时会备份到 `build/`。 |
-| `runtime/animejanai/cuda/` | 默认构建通过 `./tools/Prepare-LibAjiRuntime.ps1` 从上游 libaji v0.35.1 提取 `aji.dll` 和 `aji_cuda.dll`。请保持该目录独立，避免混入优先加载的 `aji_trt.dll`。 |
-| `runtime/animejanai/onnx/` | 根目录 `rules.json` 所列的超分、修复和时序模型。本地缺少 DeH264 或 TemporalFix 时，打包脚本下载指定的 ONNX 并校验 SHA256。 |
-| `runtime/animejanai/rife/` | `rife_v4.25.onnx` 和 `rife_v4.22_lite.onnx`。 |
-| `runtime/rifecpp/` | RIFE Vulkan 节点的 VapourSynth 插件和模型。`./tools/Prepare-RifeCppRuntime.ps1` 从 rife.cpp 0.2.1 下载并校验。 |
-| `build/third-party/nvidia-vfg/nvidia_vfx-0.2.0.0-cp312-abi3-win_amd64.whl` | 从 [NVIDIA 官方索引](https://pypi.nvidia.com/nvidia-vfx/) 下载的 NVIDIA VFG 与 VSR 构建资源。两种效果共用一套颜色转换内核及 SDK 基础库。 |
-| `data/potplayer/libvs_placebo.dll` | 可选。PotPlayer 的 GLSL 节点使用。 |
+## 构建环境与本地资源
 
-播放器、推理库与模型的来源见 [第三方组件](../THIRD_PARTY_NOTICES.md)。已验证的 mpv 二进制来自 [mpv-winbuild 的 41868e1757 构建](https://github.com/the-database/mpv-winbuild/releases/tag/2026-11-15-41868e1757-addons-43698509897)。
+- 桌面端需要 Rust stable MSVC、Node.js 20+、npm 和 WebView2。只编译桌面端可执行 `./Build.ps1 -StageOnly`，生成 `build/package/Frelio/Frelio.exe`。省略该参数也会复制到项目根目录。运行时还要准备脚本、配置和运行库。
+- 原生组件需要 Git、Visual Studio 2022 C++ x64、ATL、Windows SDK、MinGW-w64 的 g++，以及带 VapourSynth 头文件的 64 位 Python。用 `CUDA_PATH` 指定桥接与 NVIDIA 效果的 CUDA Toolkit。编译推理库还需要 CMake 和 Ninja。已验证的工具链组合为桥接与 NVIDIA 效果使用 CUDA 12.9，推理库使用 CUDA 13.4。若两个目录不同，用 `-Toolkit` 单独指定推理库的工具链。
+- 执行 `./tools/Prepare-VapourSynthRuntime.ps1` 准备便携 Python 和 VapourSynth。已有运行时会备份到 build 目录。
+- 按 [模型清单](../config/rules.json) 在 `runtime/animejanai/onnx/` 准备超分和修复模型，在 `runtime/animejanai/rife/` 准备清单中的 RIFE 模型。缺少 DeH264 和 TemporalFix 时脚本会下载并校验。Vulkan 插件和模型由 `Prepare-RifeCppRuntime.ps1` 准备。来源见 [第三方组件](../THIRD_PARTY_NOTICES.md)。
+- 从 [NVIDIA 官方索引](https://pypi.nvidia.com/nvidia-vfx/) 取得依赖清单中 `vfx.wheel` 指定的文件，放入 `build/third-party/nvidia-vfg/` 或用 `-VfgWheel` 指定。可选 GLSL 节点使用 `data/potplayer/libvs_placebo.dll`。
 
-## 本地打包
+## 生成完整包
 
-### 默认构建（上游推理库）
-
-直接运行下列命令，使用上游公开的 libaji v0.35.1。显式传入 `-UpstreamAji` 效果相同。输出为 `build/release/Frelio-0.4.2-Upstream-Windows-x64.zip`，保留已有的本地优化包。
-
-```powershell
+~~~powershell
 ./tools/Build-Release.ps1
-```
+~~~
 
-### 本地优化构建（多架构推理库）
+输出在 `build/release/`。正式打包要求组件来自已提交的干净工作树。带未提交修改的组件用 `-Review` 在本地验证，文件名会标注 Review。用 `-UpstreamAji` 可改为依赖清单锁定的上游 libaji，对照包标记为 Upstream。播放器由用户自备。可迁移的配置和模型位于 `userdata/`。
 
-使用 `-LibAjiBuild` 显式指定已验证的多架构 libaji 构建目录。将示例路径替换为实际目录，目录中应有 `manifest.json`、`build/CMakeCache.txt`、`build/aji.dll` 和 `build/aji_cuda.dll`。仓库不含这套库的 DLL 或修改版源码。
+打包会核对组件清单、ABI、二进制摘要、隔离注册、源码包和桥接插件。DirectShow 两个 AX 配套分发，离线重建脚本和对应源码位于包内 `sources/Frelio-DirectShow-sources.zip`。保留 `LICENSES/DirectShow/` 及各组件声明。
 
-```powershell
-./tools/Build-Release.ps1 -LibAjiBuild "D:/build/libaji-multi"
-```
+## 单独构建和更新组件
 
-脚本检查清单中的源码树标识、构建的 CUDA 架构和两个 DLL 的 SHA-256，输出为 `build/release/Frelio-0.4.2-Windows-x64.zip`。应用性能参考页的实测数据使用这套多架构优化库。默认上游构建的表现可能有所不同。`-LibAjiBuild` 与 `-UpstreamAji` 不能同时使用。
+~~~powershell
+./tools/Build-DirectShow.ps1 -Destination build/components/directshow
+pwsh -NoProfile -File ../animejanai-inference/Build-Frelio.ps1 -Destination build/components/inference
+./tools/Pack-Components.ps1 -Review -DirectBuild build/components/directshow -LibAjiBuild build/components/inference
+./tools/Build-Release.ps1 -Review -DirectBuild build/components/directshow -LibAjiBuild build/components/inference
+~~~
 
-### 两种构建共用的资源
+`Pack-Components.ps1` 只在本地生成两份组件 ZIP 和 `packages.json`。使用 `-Review` 时输出带 Review 后缀的压缩包和 `packages-review.json`。对外分发时省略两个打包命令的 `-Review`。将固定的下载地址、摘要和对应组件的 `commit` 写入主仓依赖清单。已锁定的包缓存在 `build/components/cache/`。本地未提交的改动在组件清单中标记为 modified，提交号只表示工作树基线。
 
-每个压缩包只装入一套推理库，并包含 VFG 与 VSR 运行库、CUDA 格式转换内核及 NVIDIA 随附的许可文件。可用 `-VfgWheel` 指定 wheel 的本地路径。构建产物已就绪时可追加 `-SkipBuild -DirectBuild <配套构建目录>`，脚本从该目录收集两个 AX 与对应源码。`sources/Frelio-DirectShow-sources.zip` 提供修改后的源码、依赖头文件及离线重建脚本，`LICENSES/DirectShow/` 保存许可与变更记录。播放器由使用者自备。
+只修改 Python 或文档时，若已有相同版本的前端、桥接、模型及运行库，可在最后一条命令加 `-SkipBuild`。重编桥接可单独执行 `./tools/Build-LibAji.ps1 -Direct -Destination build/native/frelio-renderer`。使用 `-Observer` 或 `-Trace` 生成的测试 AX 不能打入发行包。
 
-`userdata/` 保存可复制到下一版的个人规则、设置和模型。发行包只建立空的个人模型目录，内置 ONNX 按根目录 `rules.json` 的清单打包。滤镜状态和会话缓存位于 `data/`。脚本下载的第三方源码、编译中间文件和本地测试记录位于 `build/`。
+## 核验
+
+从主仓切到解压后的 Frelio 目录，运行主仓的测试以验证实际打包内容。请将示例路径换成解压目录。
+
+~~~powershell
+$tests = (Resolve-Path ./tests).Path
+Push-Location D:/Apps/Frelio
+try { python -B -X utf8 -m unittest discover -s $tests -v } finally { Pop-Location }
+~~~
+
+部分测试还需要 64 位 LAV Filters、含 libx264 的 FFmpeg、MinGW-w64 和显卡，条件不足时会跳过。另见 源码仓库中的 [DirectShow 隔离注册与原生测试](https://github.com/kuuhaku1314/Frelio/tree/main/tools/perf/direct) 和 [真实播放采样](https://github.com/kuuhaku1314/Frelio/tree/main/tools/perf/playback)。提交前可在主仓执行 `cargo test --manifest-path desktop/src-tauri/Cargo.toml --locked`。

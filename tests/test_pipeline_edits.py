@@ -5,9 +5,9 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from engine import FACTORY_RULES
-from mpv_direct import depth8_filter, pixel_bit_depth, playback_groups, write_plan
-from policy import (
+from frelio.engine import FACTORY_RULES
+from frelio.mpv_direct import depth8_filter, pixel_bit_depth, playback_groups, write_plan
+from frelio.policy import (
     DEFAULTS,
     DEFAULT_VFG_MODE,
     DEFAULT_VSR_QUALITY,
@@ -31,7 +31,7 @@ class PipelinePolicyTest(unittest.TestCase):
     def test_fps_boundaries_allow_directshow_tick_rounding_without_changing_the_rate(self):
         pro = self._pipe("rtx5090_pro")
         pro["enabled"] = True
-        with patch("policy.backend_issue", return_value=""):
+        with patch("frelio.policy.backend_issue", return_value=""):
             for limit, ticks in ((24, 416666), (23.976, 417083), (30, 333333)):
                 pro["rules"][0]["if"].update(fps_min=limit, fps_max=limit)
                 for period, expected in ((ticks, True), (ticks + 1, True), (ticks - 2, False), (ticks + 3, False)):
@@ -86,7 +86,7 @@ class PipelinePolicyTest(unittest.TestCase):
         pipe["nodes"] = [{"node": "upscale"}, {"node": "depth8"}, {"node": "depth8"},
                          {"node": "rife", "model": "rife425", "factor": 2}]
         for bits, groups in ((10, [["upscale"], ["depth8"], ["rife"]]), (8, [["upscale", "rife"]])):
-            with self.subTest(bits=bits), patch("policy.model_path") as path:
+            with self.subTest(bits=bits), patch("frelio.policy.model_path") as path:
                 path.return_value.is_file.return_value = True
                 plan = self.policy.resolve(Source(1920, 1080, 24, 60, bits), pipe["id"], {})
                 self.assertEqual([[s.kind for s in g] for g in playback_groups(plan.stages)], groups)
@@ -103,9 +103,9 @@ class PipelinePolicyTest(unittest.TestCase):
             doc["models"] = {}
             doc["pipelines"] = [{"id": "convert", "nodes": [{"node": "depth8"}, {"node": "upscale"}]}]
             rules.write_text(json.dumps(doc), encoding="utf-8")
-            with (patch("mpv_direct.MPV_DATA", base), patch("mpv_direct.config_path", return_value=rules),
-                  patch("mpv_direct.read_settings", return_value=DEFAULTS), patch("mpv_direct.backend_issue", return_value=""),
-                  patch("mpv_direct.native_model_dirs", return_value=(base, base)), patch("policy.model_path") as model):
+            with (patch("frelio.mpv_direct.MPV_DATA", base), patch("frelio.mpv_direct.config_path", return_value=rules),
+                  patch("frelio.mpv_direct.read_settings", return_value=DEFAULTS), patch("frelio.mpv_direct.backend_issue", return_value=""),
+                  patch("frelio.mpv_direct.native_model_dirs", return_value=(base, base)), patch("frelio.policy.model_path") as model):
                 model.return_value.is_file.return_value = True
                 for fmt, active in (("p010", True), ("nv12", False)):
                     write_plan("0-1-1", 1920, 1080, 24, 60, fmt, "cuda")
@@ -122,7 +122,7 @@ class PipelinePolicyTest(unittest.TestCase):
             ("mpv", True, "both_rife", "rife"),
         ]:
             with self.subTest(player=player, has_vfg=has_vfg), patch(
-                "policy.backend_issue", side_effect=lambda kind: "VFG 不可用" if kind == "vfg" and not has_vfg else ""
+                "frelio.policy.backend_issue", side_effect=lambda kind: "VFG 不可用" if kind == "vfg" and not has_vfg else ""
             ):
                 pipe, _ = select_pipeline(self.policy.document, player=player, width=1920, height=1080, fps=24)
                 self.assertEqual(pipe["id"], profile)
@@ -221,12 +221,12 @@ class PipelinePolicyTest(unittest.TestCase):
                 self.policy.document, width=source.width, height=source.height, fps=source.fps, player=player
             )[0]["id"]
 
-        with patch("policy.backend_issue", return_value="") as available:
+        with patch("frelio.policy.backend_issue", return_value="") as available:
             self.assertEqual(match("potplayer"), "nvidia")
             available.assert_called_once_with("vsr")
             self.assertEqual(match("mpv"), "other")
             available.assert_called_once_with("vsr")
-        with patch("policy.backend_issue", return_value="缺少 VSR 运行库"):
+        with patch("frelio.policy.backend_issue", return_value="缺少 VSR 运行库"):
             self.assertEqual(match("potplayer"), "other")
         for kind, label in VSR_NODE_LABELS.items():
             specific["nodes"][0]["node"] = kind
@@ -254,7 +254,7 @@ class PipelinePolicyTest(unittest.TestCase):
         del node["quality"]
         params = {"width": 1920, "height": 1080, "fps": 24, "player": "potplayer"}
         with patch(
-            "policy.backend_issue", side_effect=lambda key: "需要 RTX 30 系" if key == "vsr_streaming" else ""
+            "frelio.policy.backend_issue", side_effect=lambda key: "需要 RTX 30 系" if key == "vsr_streaming" else ""
         ) as issue:
             self.assertIs(select_pipeline(self.policy.document, **params)[0], second)
             issue.assert_called_once_with("vsr_streaming")

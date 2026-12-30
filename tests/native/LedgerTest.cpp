@@ -93,7 +93,7 @@ struct Cuda {
 struct CurrentContext { CurrentContext(Cuda&, CUcontext) {} };
 void check(CUresult status, const char*) { assert(status == CUDA_SUCCESS); }
 #include "Ledger.h"
-#include "../../../potplayer/vfg_budget.h"
+#include "vfg_budget.h"
 
 void exercise(bool tenBit, bool exchange) {
     VSAPI vs;

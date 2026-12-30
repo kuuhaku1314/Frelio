@@ -1,17 +1,16 @@
+#Requires -Version 7.0
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/VerifiedArchive.ps1"
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 $project = Split-Path $PSScriptRoot -Parent
+$pin = (Get-Content -LiteralPath "$project/config/dependencies.lock.json" -Raw | ConvertFrom-Json).upstreamAji
 $cache = (New-Item -ItemType Directory -Force (Join-Path $project 'build/third-party/libaji')).FullName
-$archive = Join-Path $cache 'aji-windows-x64-0.35.1.zip'
-if (-not (Test-Path -LiteralPath $archive)) {
-    Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/the-database/animejanai-inference/releases/download/v0.35.1/aji-windows-x64.zip' -OutFile $archive
-}
-if ((Get-FileHash -LiteralPath $archive).Hash -ne 'E113F45EB0D651941AA2C949F06954613DCC0A948227951467B9D54A8D47FED7') {
-    throw "Unexpected libaji archive. Remove $archive and retry."
-}
+$archive = Join-Path $cache ($pin.sha256 + ".zip")
+Get-VerifiedArchive -Uri $pin.url -Sha256 $pin.sha256 -Path $archive
 
 # Keep the dispatcher and the CUDA-only backend together. Never mix in aji_trt.
 $dest = (New-Item -ItemType Directory -Force (Join-Path $project 'runtime/animejanai/cuda')).FullName
-Add-Type -AssemblyName System.IO.Compression.FileSystem
+
 $zip = [IO.Compression.ZipFile]::OpenRead($archive)
 try {
     foreach ($name in 'aji.dll', 'aji_cuda.dll') {
